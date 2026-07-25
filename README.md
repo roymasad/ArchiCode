@@ -4,6 +4,11 @@ ArchiCode is a local, graph-native software engineering harness for investigatin
 
 The architecture graph is the living source of truth and the shared language between engineer and agents. Research conversations, implementation plans, source changes, tests, run history, and review decisions all stay connected to that durable model instead of disappearing into separate tools or ephemeral chat transcripts.
 
+TLDR version:
+It is the same as Codex, Claude Code or Opencode, but with a helpful synced architectural graph that reflects the project's system design. And instead of strapping or connecting a graph blindly to a coding harness, in ArchiCode the graph and chat harness are designed to co-exist naturally in this ecosystem from the start. 
+
+The loop 
+
 **Investigate → Research → Plan → Build → Debug → Verify → Resync**
 
 ![ArchiCode architecture canvas with grouped capabilities and a selected knowledge-map feature](docs/assets/archicode-overview.png)
