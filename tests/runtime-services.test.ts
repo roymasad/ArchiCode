@@ -17,12 +17,13 @@ async function waitForRuntimeUrl(root: string, serviceId: string): Promise<strin
 }
 
 describe("runtime services", () => {
-  it("starts runtime commands hidden on Windows while preserving managed stdout pipes", () => {
-    const options = runtimeServiceSpawnOptions("/tmp/project");
+  it("starts runtime commands hidden on Windows while preserving managed stdout pipes", async () => {
+    const options = await runtimeServiceSpawnOptions("/tmp/project");
 
     expect(options.shell).toBe(true);
     expect(options.windowsHide).toBe(true);
     expect(options.detached).toBe(process.platform !== "win32");
+    expect((options.env as NodeJS.ProcessEnv).PATH).toBeTruthy();
   });
 
   it("stops ArchiCode-owned runtime processes during app shutdown", async () => {

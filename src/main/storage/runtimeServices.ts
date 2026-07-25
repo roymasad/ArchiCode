@@ -10,6 +10,7 @@ import { stripAnsiEscapes } from "../../shared/terminalText";
 import { evaluateFilesystemScope, normalizeForCompare } from "./contextBuilder";
 import { loadProject } from "./projectStore";
 import { exists, id, iso } from "./persistence";
+import { resolveRuntimeExecutablePath } from "../providers/localCli";
 
 type ActiveRuntimeService = {
   service: RuntimeService;
@@ -245,12 +246,13 @@ export async function runManagedPreflightCommand(
   command: string,
   cwd: string,
   onOutput: (stream: "stdout" | "stderr", text: string) => void,
-  env: NodeJS.ProcessEnv = process.env
+  env?: NodeJS.ProcessEnv
 ): Promise<number | null> {
+  const spawnEnv = env ?? { ...process.env, PATH: await resolveRuntimeExecutablePath() };
   const child = spawn(command, {
     cwd,
     shell: true,
-    env,
+    env: spawnEnv,
     detached: process.platform !== "win32"
   });
   child.stdout.on("data", (chunk: Buffer) => onOutput("stdout", chunk.toString()));
@@ -273,8 +275,9 @@ async function executeRuntimeProfileStep(
   timeoutMs: number,
   onOutput?: (stream: "stdout" | "stderr", text: string) => void
 ): Promise<RuntimeProfileStepResult> {
+  const spawnOptions = await runtimeServiceSpawnOptions(cwd);
   return new Promise((resolve) => {
-    const child = spawn(command, runtimeServiceSpawnOptions(cwd));
+    const child = spawn(command, spawnOptions);
     let output = "";
     let settled = false;
     const capture = (stream: "stdout" | "stderr", chunk: Buffer): void => {
@@ -456,8 +459,9 @@ export async function waitForRuntimeServiceReady(
 }
 
 export async function runStopCommand(command: string, cwd: string): Promise<void> {
+  const env = { ...process.env, PATH: await resolveRuntimeExecutablePath() };
   await new Promise<void>((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: process.env, windowsHide: true });
+    const child = spawn(command, { cwd, shell: true, env, windowsHide: true });
     let settled = false;
     const finish = (): void => {
       if (settled) return;
@@ -473,11 +477,12 @@ export async function runStopCommand(command: string, cwd: string): Promise<void
   });
 }
 
-export function runtimeServiceSpawnOptions(cwd: string): SpawnOptionsWithoutStdio {
+export async function runtimeServiceSpawnOptions(cwd: string): Promise<SpawnOptionsWithoutStdio> {
   return {
     cwd,
     shell: true,
-    env: process.env,
+    // Keep every runtime launch on the login-shell PATH; Finder/Dock launches inherit launchd's minimal PATH.
+    env: { ...process.env, PATH: await resolveRuntimeExecutablePath() },
     detached: process.platform !== "win32",
     windowsHide: true
   };
@@ -694,7 +699,7 @@ export async function startRuntimeService(input: {
     const active = activeRuntimeServices.get(serviceId);
     activeRuntimeServices.set(serviceId, { ...active, service, initiallyOccupiedPorts: active?.initiallyOccupiedPorts ?? initiallyOccupiedPorts });
 
-    const child = spawn(command, runtimeServiceSpawnOptions(cwdInfo.cwd));
+    const child = spawn(command, await runtimeServiceSpawnOptions(cwdInfo.cwd));
     const current = activeRuntimeServices.get(serviceId) ?? { service };
     current.service = runtimeServiceSchema.parse({ ...current.service, status: "running", pid: child.pid });
     current.child = child;

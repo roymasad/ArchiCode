@@ -2443,9 +2443,10 @@ export function ProjectToolbar({
                       <RefreshCw size={14} />
                       <span>{t("Restart")}</span>
                     </Button>
-                    <Button type="button" size="sm" onClick={() => void stopRuntimeService(service.id)} disabled={!running}>
+                    {/* Failed/stopped services must stay dismissible; disabling this used to leave failed entries stuck. */}
+                    <Button type="button" size="sm" onClick={() => void stopRuntimeService(service.id)}>
                       <X size={14} />
-                      <span>{t("Stop")}</span>
+                      <span>{running ? t("Stop") : t("Dismiss")}</span>
                     </Button>
                   </div>
                 </article>

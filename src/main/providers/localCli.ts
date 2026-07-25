@@ -2762,6 +2762,26 @@ export async function resolveFromUserShell(command: string): Promise<{ command?:
   });
 }
 
+let cachedRuntimeExecutablePath: string | undefined;
+
+/**
+ * Resolves the PATH runtime services should spawn with. When ArchiCode is launched from
+ * Finder/Dock (rather than a terminal), the process inherits launchd's minimal PATH, which
+ * lacks Homebrew and nvm bin dirs — so `npm`/`node` resolve to nothing and dev servers exit
+ * with code 127. We probe the user's login shell once to recover their real PATH, then cache
+ * it for the rest of the session.
+ */
+export async function resolveRuntimeExecutablePath(): Promise<string> {
+  if (cachedRuntimeExecutablePath) return cachedRuntimeExecutablePath;
+  if (process.platform !== "darwin") {
+    cachedRuntimeExecutablePath = augmentedExecutablePath();
+    return cachedRuntimeExecutablePath;
+  }
+  const { path: shellPath } = await resolveFromUserShell("node");
+  cachedRuntimeExecutablePath = augmentedExecutablePath(shellPath);
+  return cachedRuntimeExecutablePath;
+}
+
 export async function resolveLocalCommand(command: string): Promise<{ command: string; env: NodeJS.ProcessEnv }> {
   const cached = localCommandCache.get(command);
   if (cached) return cached;
