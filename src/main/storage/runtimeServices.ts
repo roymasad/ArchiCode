@@ -458,6 +458,35 @@ export async function waitForRuntimeServiceReady(
   throw new Error(`Runtime service "${service?.label ?? serviceId}" did not become ready before the timeout.${conflictPorts.length ? ` Configured port${conflictPorts.length === 1 ? "" : "s"} ${conflictPorts.join(", ")} belonged to another listener before launch, and this process did not report a usable fallback URL. Stop that listener with approval or configure a different port.` : ""}${missingExplicitReadiness ? " Configure runtimeReadyPattern, healthCommand, or an app URL for reliable desktop/native readiness." : ""}`);
 }
 
+/**
+ * Resolves the dependency install step a runtime launch needs, or undefined when the project is
+ * already installed. The toolbar Run path spawns the profile's run command directly with no install
+ * step, so a project whose dependencies are genuinely absent (no node_modules — e.g. a fresh clone,
+ * or an implementation run whose own `npm install` never completed) fails with `sh: <bin>: command
+ * not found` and exit 127 from the package script.
+ *
+ * This is a DEFENSIVE preflight, not the fix for a launchd PATH problem: a missing interpreter
+ * (npm/node not on PATH) and a missing dependency (vite not in node_modules) both surface as the
+ * same opaque exit 127, so they are easy to conflate — PATH is handled separately by
+ * runtimeServiceSpawnOptions / resolveRuntimeExecutablePath. runEngine already prepends installs for
+ * its verification commands; runtime launches now get the same guarantee.
+ *
+ * Imported lazily because commandInference -> runEngine -> runtimeServices is an import cycle, and
+ * a static import can leave the binding uninitialised at module load.
+ */
+export async function runtimeDependencyInstallCommand(cwd: string, command: string): Promise<string | undefined> {
+  try {
+    const { dependencyInstallPlanForCommand, commandAlreadyIncludesSetup } = await import("./commandInference");
+    const plan = await dependencyInstallPlanForCommand(cwd, command);
+    if (!plan.installCommand || plan.ready || plan.confidence !== "high") return undefined;
+    if (commandAlreadyIncludesSetup(command, plan.installCommand)) return undefined;
+    return plan.installCommand;
+  } catch {
+    // Never block a launch because the dependency probe itself failed.
+    return undefined;
+  }
+}
+
 export async function runStopCommand(command: string, cwd: string): Promise<void> {
   const env = { ...process.env, PATH: await resolveRuntimeExecutablePath() };
   await new Promise<void>((resolve) => {
@@ -642,6 +671,17 @@ export async function startRuntimeService(input: {
       const setupExitCode = await runManagedPreflightCommand(setupCommand, cwdInfo.cwd, update);
       if (setupExitCode !== 0) return fail(`Setup command exited with code ${setupExitCode ?? "unknown"}.`);
       system("Setup command completed.");
+    }
+
+    const installCommand = await runtimeDependencyInstallCommand(cwdInfo.cwd, commandTemplate);
+    if (installCommand) {
+      await assertAllowed(installCommand);
+      system(`Dependencies are not installed yet. Installing before launch: ${installCommand}`);
+      const installExitCode = await runManagedPreflightCommand(installCommand, cwdInfo.cwd, update);
+      if (installExitCode !== 0) {
+        return fail(`Dependency install "${installCommand}" exited with code ${installExitCode ?? "unknown"}. Install dependencies manually, then start the runtime again.`);
+      }
+      system("Dependency install completed.");
     }
 
     let targetReady = false;

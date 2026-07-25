@@ -97,6 +97,7 @@ import { createProjectSkill as writeProjectSkill, listProjectSkills as readProje
 import { callMcpTool, enabledMcpServers, importMcpServers, listMcpRegistryServers, mcpServerFromRegistryEntry, providerMcpTools, refreshMcpServerCapabilities, type ProviderMcpTool } from "../mcp";
 import { archicodeInternalTools, callArchicodeInternalTool, createArchicodeInternalMcpServer, isArchicodeInternalTool, type InternalConsoleCommandResult } from "../internalTools";
 import { type ShellCommandRisk, buildSubprocessEnv, classifyCommandRisk, commandAllowedBySettings, isKnownBinary } from "../../shared/execution";
+import { resolveRuntimeExecutablePath } from "../providers/localCli";
 import { assessAgentCommandSafety, type AgentCommandAuthorization } from "../actionSafety";
 import { createConsecutiveToolCallLoopDetector } from "../agentRuntime";
 import { deriveContextBudgetPlan, estimateTextTokens } from "../../shared/contextBudget";
@@ -272,6 +273,25 @@ import {
 
 
 registerAllMicroRunAgents();
+
+/**
+ * Scrubbed process env for spawned build/run/verification commands, with the login-shell PATH
+ * injected so `npm`/`node` resolve even when ArchiCode was launched from Finder/Dock — where the
+ * process inherits launchd's minimal PATH (no Homebrew, no nvm) and package commands otherwise die
+ * with `sh: npm: command not found` / exit 127.
+ *
+ * Plain `buildSubprocessEnv` scrubs secrets but passes PATH through untouched, so every AI-run
+ * build/verification/app-run spawn in this file must go through here instead. This is a distinct
+ * spawn path from the runtime launcher in runtimeServices.ts (`resolveRuntimeExecutablePath` is the
+ * shared resolver); both had the same launchd-PATH bug and had to be fixed independently — the
+ * failing `npm install && npm exec vue-tsc` in a run's verification step lives on this path.
+ *
+ * PATH is placed first so a command-specific PATH in `extra` still wins.
+ */
+async function resolvedSubprocessEnv(extra: Record<string, string> = {}): Promise<NodeJS.ProcessEnv> {
+  return buildSubprocessEnv(process.env, { PATH: await resolveRuntimeExecutablePath(), ...extra });
+}
+
 export const SOURCE_PROPOSAL_MAX_BYTES = 300_000;
 const SOURCE_DIFF_MAX_FILE_BYTES = 400_000;
 const AUTO_VERIFICATION_DEBUG_MAX_ATTEMPTS = 6;
@@ -1999,7 +2019,7 @@ async function runTargetedImplementationVerification(
   }
 
   const beforeVerification = await collectSourceSnapshot(projectRoot);
-  const env = buildSubprocessEnv(process.env, { CI: "true" });
+  const env = await resolvedSubprocessEnv({ CI: "true" });
   const child = spawn(command, {
     cwd: projectRoot,
     shell: true,
@@ -2216,6 +2236,7 @@ async function applyBuildSetupCommands(projectRoot: string, run: Run, settings: 
   if (!plans.length) return run;
   const env = {
     ...process.env,
+    PATH: await resolveRuntimeExecutablePath(),
     ...Object.fromEntries(run.env.map((item) => [item.name, item.value ?? ""]))
   };
   let current = run;
@@ -2419,6 +2440,7 @@ async function executeRunProfile(projectRoot: string, run: Run): Promise<void> {
 
   const env = {
     ...process.env,
+    PATH: await resolveRuntimeExecutablePath(),
     ...Object.fromEntries(run.env.map((item) => [item.name, item.value ?? ""]))
   };
   const cwd = run.cwd || projectRoot;
@@ -5732,11 +5754,12 @@ export async function runInternalConsoleCommand(projectRoot: string, settings: P
   if (options?.signal?.aborted) {
     return { command, cwd: relativeCwd || ".", risk, status: "failed", exitCode: null, message: "Command cancelled before it started." };
   }
+  const consoleEnv = await resolvedSubprocessEnv({ CI: "true" });
   return new Promise((resolve) => {
     const child = spawn(command, {
       cwd,
       shell: true,
-      env: buildSubprocessEnv(process.env, { CI: "true" })
+      env: consoleEnv
     });
     let stdout = "";
     let stderr = "";
@@ -7528,7 +7551,7 @@ async function executeCommandStreaming(projectRoot: string, run: Run): Promise<v
   }
   await writeRun(projectRoot, commandRun);
 
-  const env = buildSubprocessEnv(process.env, {
+  const env = await resolvedSubprocessEnv({
     ...(commandRun.phase === "verifying" ? { CI: "true" } : {}),
     ...Object.fromEntries(commandRun.env.map((item) => [item.name, item.value ?? ""]))
   });
@@ -8158,7 +8181,7 @@ async function executeCommand(projectRoot: string, run: Run, command: string): P
   const child = spawn(effectiveCommand, {
     cwd: projectRoot,
     shell: true,
-    env: buildSubprocessEnv(process.env)
+    env: await resolvedSubprocessEnv()
   });
 
   const logs = [...commandRun.logs];
