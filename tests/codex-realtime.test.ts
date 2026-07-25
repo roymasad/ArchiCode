@@ -115,7 +115,11 @@ describe("OpenAI Realtime Research context", () => {
       compactContext: JSON.stringify({ project: { name: "Voice Project" }, graph: { flows: ["Checkout"] } }),
       contextPlan,
       history: [{ question: "Who uses it?", answer: "Operators use it." }],
-      languageInstruction: "Write all user-facing content in English.",
+      languageInstruction: [
+        "ARCHICODE OUTPUT LANGUAGE:",
+        "The saved briefing is in English (en).",
+        "Unless the user explicitly requests another response language, speak in English."
+      ].join(" "),
       session: {
         title: "Atlas · Project in five cards",
         scope: { type: "project", projectId: "project-voice" },
@@ -126,6 +130,7 @@ describe("OpenAI Realtime Research context", () => {
 
     expect(prompt).toContain("You are Atlas");
     expect(prompt).toContain("distinct from Archi");
+    expect(prompt).toContain("Unless the user explicitly requests another response language");
     expect(prompt).toContain("exactly one concise opening of two or three natural sentences");
     expect(prompt).toContain("name the project briefing that is open");
     expect(prompt).toContain("what this presentation will help the user understand");

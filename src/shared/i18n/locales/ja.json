@@ -2759,6 +2759,7 @@
   "Used only for Atlas discussions inside generated briefings.": "生成されたブリーフィング内での Atlas との対話にのみ使用されます。",
   "Atlas Realtime is not ready: {{message}}": "Atlas Realtime を利用できません: {{message}}",
   "ash — male (Atlas default)": "ash — 男性（Atlas のデフォルト）",
+  "marin — female (Archi default)": "marin — 女性（Archi のデフォルト）",
   "AI agents": "AI エージェント",
   "Meet ArchiCode’s AI team": "ArchiCode の AI チーム",
   "Each agent has a focused role, so you always know who is helping and what kind of work to expect.": "各エージェントには明確な役割があり、誰が何を支援しているかをいつでも把握できます。",

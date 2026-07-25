@@ -163,6 +163,59 @@ describe("project briefing", () => {
     }
   });
 
+  it("exports a PowerPoint package Microsoft Office opens without repairing it", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-briefing-office-"));
+    const target = path.join(root, "briefing.pptx");
+    try {
+      await exportProjectBriefing(briefing("project:project-archicode"), "pptx", target);
+      const archive = await JSZip.loadAsync(await readFile(target));
+
+      // ISO/IEC 29500 CT_Presentation orders the notes master before the slide list.
+      const presentation = await archive.file("ppt/presentation.xml")!.async("text");
+      expect(presentation.indexOf("<p:notesMasterIdLst>")).toBeGreaterThan(-1);
+      expect(presentation.indexOf("<p:notesMasterIdLst>")).toBeLessThan(presentation.indexOf("<p:sldIdLst>"));
+
+      // The notes master owns a theme instead of sharing the slide master's.
+      const notesMasterRels = await archive.file("ppt/notesMasters/_rels/notesMaster1.xml.rels")!.async("text");
+      expect(notesMasterRels).toContain("../theme/theme2.xml");
+      expect(archive.file("ppt/theme/theme2.xml")).not.toBeNull();
+      expect(await archive.file("[Content_Types].xml")!.async("text")).toContain("/ppt/theme/theme2.xml");
+
+      const slide = await archive.file("ppt/slides/slide1.xml")!.async("text");
+      expect(slide).toContain("<a:solidFill><a:srgbClr val=\"0D1519\"/></a:solidFill><a:effectLst/>");
+      expect(slide).not.toContain("</p:spPr></p:sp>");
+
+      // PowerPoint stores the manifest first and never stores folder entries.
+      const entryNames = Object.keys(archive.files);
+      expect(entryNames[0]).toBe("[Content_Types].xml");
+      expect(entryNames[1]).toBe("_rels/.rels");
+      expect(entryNames.filter((name) => archive.files[name].dir)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("escapes deck text that would otherwise break the slide XML", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-briefing-escape-"));
+    const target = path.join(root, "briefing.pptx");
+    try {
+      const base = briefing("project:project-archicode");
+      const deck = projectBriefingSchema.parse({
+        ...base,
+        title: 'Tom & Jerry <script>',
+        slides: base.slides.map((slide) => ({ ...slide, title: 'A "quoted" title & <tag>' }))
+      });
+      await exportProjectBriefing(deck, "pptx", target);
+      const archive = await JSZip.loadAsync(await readFile(target));
+      const slide = await archive.file("ppt/slides/slide1.xml")!.async("text");
+
+      expect(slide).toContain("A &quot;quoted&quot; title &amp; &lt;tag&gt;");
+      expect(slide).not.toContain("<tag>");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("builds one printable PDF page per briefing card with visible evidence", () => {
     const html = briefingExportHtml(briefing("project:project-archicode"));
 

@@ -1894,7 +1894,7 @@ export function ProjectToolbar({
   }));
   const codexRealtimeVoiceOptions = codexRealtimeV2Voices.map((voice) => ({
     value: voice,
-    label: voice
+    label: voice === defaultCodexRealtimeV2Voice ? t("marin — female (Archi default)") : voice
   }));
   const atlasRealtimeVoiceOptions = codexRealtimeV2Voices.map((voice) => ({
     value: voice,

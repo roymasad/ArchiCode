@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as pty from "node-pty";
 import type { IPty } from "node-pty";
 import { reconcileProjectRoots } from "./recentProjects";
-import { setMainLocale, tMain } from "./i18n";
+import { llmOutputLanguageDirective, setMainLocale, tMain } from "./i18n";
 import { isLocalePreference, resolveSupportedLocale, type LocalePreference, type LocaleState } from "../shared/i18n/locale";
 import { authorAcceptanceTestsScoped, clearNodeAcceptanceTests, enhanceNodeField, generateGitCommitMessage, runNodeAcceptanceChecks } from "./storage/acceptanceChecks";
 import { listAgentInstructionFiles, readAgentInstructionFile, readAgentMemory, writeAgentInstructionFile, writeAgentMemory } from "./storage/agentFiles";
@@ -103,7 +103,7 @@ import {
   readProjectFileDiff
 } from "./projectTools";
 import { getGraphNodeHistory, listGraphHistory, listHistoricalProjectFiles, loadHistoricalGraphBundle, readHistoricalProjectFile } from "./graphHistory";
-import { askProjectBriefingQuestion, generateProjectBriefing, listProjectBriefings, loadProjectBriefing, projectBriefingLanguageInstruction } from "./projectBriefing";
+import { askProjectBriefingQuestion, generateProjectBriefing, listProjectBriefings, loadProjectBriefing } from "./projectBriefing";
 import { exportProjectBriefing, type ProjectBriefingExportFormat } from "./projectBriefingExport";
 import { previewGraphBranches } from "./graphBranchPreview";
 import {
@@ -777,7 +777,9 @@ async function codexRealtimeResearchPrompt(input: CodexRealtimeStartInput): Prom
       compactContext,
       contextPlan,
       history: input.briefing?.history ?? [],
-      languageInstruction: projectBriefingLanguageInstruction(briefing.locale),
+      // The generated deck remains fixed to its saved locale, but Atlas is a
+      // live conversation and must honor an explicit request to switch.
+      languageInstruction: llmOutputLanguageDirective(briefing.locale),
       session: researchSession,
       slideIndex: input.briefing?.slideIndex ?? 0
     });

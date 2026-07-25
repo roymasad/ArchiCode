@@ -1,27 +1,16 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import JSZip from "jszip";
-import type PptxGenJSImport from "pptxgenjs";
-import type { ProjectBriefing, ProjectBriefingVisualItem } from "../shared/projectBriefing";
+import type { ProjectBriefing } from "../shared/projectBriefing";
+import { buildProjectBriefingPptx } from "./projectBriefingPptx";
 
 export type ProjectBriefingExportFormat = "pdf" | "pptx";
 
-const requireFromProjectBriefingExport = createRequire(import.meta.url);
-const PptxGenJS = requireFromProjectBriefingExport("pptxgenjs") as typeof PptxGenJSImport;
 const contentTypeOverridePattern = /<Override\b[^>]*\bPartName="\/([^"]+)"[^>]*\/>/g;
-const slideMasterOverridePattern = /<Override\b[^>]*\bPartName="\/(ppt\/slideMasters\/slideMaster\d+\.xml)"[^>]*\/>/g;
-
-const tones: Record<ProjectBriefingVisualItem["tone"], { fill: string; line: string }> = {
-  cyan: { fill: "173C46", line: "22D3EE" },
-  violet: { fill: "302C49", line: "A78BFA" },
-  green: { fill: "203D31", line: "4ADE80" },
-  amber: { fill: "41391D", line: "FBBF24" },
-  rose: { fill: "45252D", line: "FB7185" },
-  neutral: { fill: "263239", line: "8F9AA2" }
-};
+const notesMasterIdListPattern = /<p:notesMasterIdLst>[\s\S]*?<\/p:notesMasterIdLst>/;
+const slideIdListPattern = /<p:sldIdLst[\s/>]/;
 
 function escapeHtml(value: string): string {
   return value
@@ -119,121 +108,8 @@ async function exportPdf(briefing: ProjectBriefing, targetFilePath: string): Pro
   }
 }
 
-function itemPositions(count: number): Array<{ x: number; y: number; w: number; h: number }> {
-  const columns = Math.min(count, count <= 4 ? count : Math.ceil(count / 2));
-  const rows = Math.ceil(count / columns);
-  const frame = { x: 0.55, y: 2.25, w: 7.2, h: 3.65 };
-  const gapX = 0.18;
-  const gapY = 0.18;
-  const width = (frame.w - gapX * (columns - 1)) / columns;
-  const height = Math.min(1.65, (frame.h - gapY * (rows - 1)) / rows);
-  const usedHeight = height * rows + gapY * (rows - 1);
-  const startY = frame.y + (frame.h - usedHeight) / 2;
-  return Array.from({ length: count }, (_, index) => ({
-    x: frame.x + (index % columns) * (width + gapX),
-    y: startY + Math.floor(index / columns) * (height + gapY),
-    w: width,
-    h: height
-  }));
-}
-
-async function normalizePptxForMicrosoftOffice(targetFilePath: string): Promise<void> {
-  const archive = await JSZip.loadAsync(await readFile(targetFilePath));
-  const contentTypesEntry = archive.file("[Content_Types].xml");
-  if (!contentTypesEntry) throw new Error("The generated PowerPoint package has no content-type manifest.");
-
-  const contentTypes = await contentTypesEntry.async("text");
-  const normalizedContentTypes = contentTypes.replace(
-    slideMasterOverridePattern,
-    (declaration, declaredPart: string) => archive.file(declaredPart) ? declaration : ""
-  );
-
-  if (normalizedContentTypes === contentTypes) return;
-  archive.file("[Content_Types].xml", normalizedContentTypes);
-  const normalizedPackage = await archive.generateAsync({
-    type: "nodebuffer",
-    compression: "DEFLATE",
-    compressionOptions: { level: 6 }
-  });
-  await writeFile(targetFilePath, normalizedPackage);
-}
-
 async function exportPptx(briefing: ProjectBriefing, targetFilePath: string): Promise<void> {
-  const pptx = new PptxGenJS();
-  pptx.layout = "LAYOUT_WIDE";
-  pptx.author = "ArchiCode";
-  pptx.company = "ArchiCode";
-  pptx.subject = briefing.subtitle;
-  pptx.title = briefing.title;
-  pptx.theme = {
-    headFontFace: "Aptos Display",
-    bodyFontFace: "Aptos"
-  };
-
-  for (const [slideIndex, briefingSlide] of briefing.slides.entries()) {
-    const slide = pptx.addSlide();
-    slide.background = { color: "0D1519" };
-    slide.addShape(pptx.ShapeType.ellipse, { x: 0, y: 0, w: 3.85, h: 3.15, fill: { color: "14333B", transparency: 38 }, line: { color: "14333B", transparency: 100 } });
-    slide.addShape(pptx.ShapeType.ellipse, { x: 10.58, y: 5.08, w: 2.75, h: 2.42, fill: { color: "2D2744", transparency: 36 }, line: { color: "2D2744", transparency: 100 } });
-    slide.addText(briefingSlide.kicker.toUpperCase(), { x: 0.58, y: 0.35, w: 5.8, h: 0.22, fontFace: "Aptos", fontSize: 10, bold: true, color: "83DBEA", charSpacing: 1.2, margin: 0 });
-    slide.addText(`${slideIndex + 1} / ${briefing.slides.length}`, { x: 11.75, y: 0.35, w: 0.95, h: 0.22, fontFace: "Aptos", fontSize: 10, color: "96A3AA", align: "right", margin: 0 });
-    slide.addText(briefingSlide.title, { x: 0.58, y: 0.7, w: 7.05, h: 1.05, fontFace: "Aptos Display", fontSize: 35, bold: true, color: "F4F7F8", breakLine: false, margin: 0, valign: "middle", fit: "shrink" });
-    slide.addText(briefingSlide.body, { x: 8.25, y: 1.25, w: 4.42, h: 2.25, fontFace: "Aptos", fontSize: 20, color: "B9C3C9", breakLine: false, margin: 0.02, valign: "top", fit: "shrink", paraSpaceAfter: 8, lineSpacingMultiple: 1.05 });
-
-    const positions = itemPositions(briefingSlide.visual.items.length);
-    const positionsById = new Map(briefingSlide.visual.items.map((item, index) => [item.id, positions[index]]));
-    for (const connection of briefingSlide.visual.connections) {
-      const from = positionsById.get(connection.from);
-      const to = positionsById.get(connection.to);
-      if (!from || !to) continue;
-      slide.addShape(pptx.ShapeType.line, {
-        x: from.x + from.w / 2,
-        y: from.y + from.h / 2,
-        w: to.x + to.w / 2 - (from.x + from.w / 2),
-        h: to.y + to.h / 2 - (from.y + from.h / 2),
-        line: { color: "5C9EAA", width: 1.6, endArrowType: "triangle", transparency: 18 }
-      });
-    }
-    for (const [itemIndex, item] of briefingSlide.visual.items.entries()) {
-      const position = positions[itemIndex];
-      const tone = tones[item.tone];
-      slide.addShape(pptx.ShapeType.roundRect, {
-        ...position,
-        rectRadius: 0.08,
-        fill: { color: tone.fill, transparency: 4 },
-        line: { color: tone.line, width: 1.2, transparency: 12 },
-        shadow: { type: "outer", color: "000000", opacity: 0.18, blur: 2, angle: 45, offset: 1 }
-      });
-      slide.addText(item.kind.toUpperCase(), { x: position.x + 0.15, y: position.y + 0.14, w: position.w - 0.3, h: 0.17, fontFace: "Aptos", fontSize: 8, bold: true, color: tone.line, charSpacing: 0.8, margin: 0 });
-      slide.addText(item.label, { x: position.x + 0.15, y: position.y + 0.42, w: position.w - 0.3, h: 0.46, fontFace: "Aptos Display", fontSize: 17, bold: true, color: "F4F7F8", margin: 0, valign: "middle", fit: "shrink" });
-      if (item.detail) {
-        slide.addText(item.detail, { x: position.x + 0.15, y: position.y + 0.95, w: position.w - 0.3, h: Math.max(0.28, position.h - 1.08), fontFace: "Aptos", fontSize: 10, color: "B9C3C9", margin: 0, fit: "shrink" });
-      }
-    }
-
-    slide.addShape(pptx.ShapeType.line, { x: 8.25, y: 4.06, w: 4.42, h: 0, line: { color: "34434B", width: 1 } });
-    slide.addText("EVIDENCE", { x: 8.25, y: 4.23, w: 1.2, h: 0.18, fontFace: "Aptos", fontSize: 9, bold: true, color: "83DBEA", charSpacing: 1, margin: 0 });
-    const evidenceText = briefingSlide.evidence
-      .slice(0, 3)
-      .map((item) => `• ${item.label}: ${item.excerpt}`)
-      .join("\n");
-    slide.addText(evidenceText, { x: 8.25, y: 4.55, w: 4.42, h: 1.35, fontFace: "Aptos", fontSize: 10, color: "96A3AA", breakLine: false, margin: 0, fit: "shrink", bullet: false });
-    slide.addText(briefing.title, { x: 0.58, y: 7.08, w: 5.2, h: 0.16, fontFace: "Aptos", fontSize: 8, color: "69777E", margin: 0 });
-    slide.addText("Generated by ArchiCode", { x: 10.5, y: 7.08, w: 2.17, h: 0.16, fontFace: "Aptos", fontSize: 8, color: "69777E", align: "right", margin: 0 });
-    slide.addNotes([
-      briefingSlide.narration,
-      "",
-      "[Sources]",
-      ...briefingSlide.evidence.map((item) => `- ${item.reference} — ${item.label}: ${item.excerpt}`),
-      "[/Sources]"
-    ].join("\n"));
-  }
-
-  await pptx.writeFile({ fileName: targetFilePath, compression: true });
-  // PptxGenJS 4.0.1 declares one slide master per slide in [Content_Types].xml
-  // while emitting only slideMaster1.xml. Keynote tolerates those phantom parts,
-  // but Microsoft PowerPoint may reject the package instead of repairing it.
-  await normalizePptxForMicrosoftOffice(targetFilePath);
+  await writeFile(targetFilePath, await buildProjectBriefingPptx(briefing));
 }
 
 async function validatePptxPackage(targetFilePath: string): Promise<void> {
@@ -254,6 +130,24 @@ async function validatePptxPackage(targetFilePath: string): Promise<void> {
   const danglingParts = declaredParts.filter((part) => !archive.file(part));
   if (danglingParts.length > 0) {
     throw new Error(`The generated PowerPoint package references missing parts: ${danglingParts.join(", ")}.`);
+  }
+
+  const presentation = await archive.file("ppt/presentation.xml")!.async("text");
+  const notesMasterIdListIndex = presentation.search(notesMasterIdListPattern);
+  const slideIdListIndex = presentation.search(slideIdListPattern);
+  if (notesMasterIdListIndex >= 0 && slideIdListIndex >= 0 && notesMasterIdListIndex > slideIdListIndex) {
+    throw new Error("The generated PowerPoint presentation part lists the notes master after the slides, which Microsoft PowerPoint rejects.");
+  }
+
+  // The container layout matters as much as the XML: PowerPoint expects the manifest first
+  // and never stores folder entries.
+  const entryNames = Object.keys(archive.files);
+  const folderEntries = entryNames.filter((name) => archive.files[name].dir);
+  if (folderEntries.length > 0) {
+    throw new Error(`The generated PowerPoint package stores folder entries: ${folderEntries.join(", ")}.`);
+  }
+  if (entryNames[0] !== "[Content_Types].xml") {
+    throw new Error(`The generated PowerPoint package starts with ${entryNames[0]} instead of its content-type manifest.`);
   }
 }
 
