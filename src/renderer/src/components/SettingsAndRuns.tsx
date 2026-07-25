@@ -1,6 +1,6 @@
 import { formatDateTime } from "@renderer/i18n";
 import { t } from "@renderer/i18n";
-import { AlertTriangle, Bot, Check, CheckCircle2, ChevronDown, ChevronUp, ClipboardList, FileDiff, GitBranch, Loader2, MessageSquare, MoreHorizontal, MoveUpRight, Terminal } from "lucide-react";
+import { AlertTriangle, Bot, Check, CheckCircle2, ChevronDown, ChevronUp, ClipboardList, FileDiff, GitBranch, ListChecks, Loader2, MessageSquare, MoreHorizontal, MoveUpRight, Terminal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { ReactNode } from "react";
@@ -389,7 +389,7 @@ export function SettingsAndRuns({ open, height, onToggleOpen, panelAction, showC
               className={queueIsLive ? "is-queue-live" : undefined}
               aria-label={queueIsLive ? t("Queue, active run in progress") : t("Queue")}
             >
-              <Terminal size={14} />
+              <ListChecks size={14} />
               {t("Queue")}{" "}{queueIsLive ? <span className="queue-live-chip" aria-hidden="true"><span className="queue-live-dot" /> {" "}{t("Live")}</span> : null}
             </TabsTrigger>
             <TabsTrigger

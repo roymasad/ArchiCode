@@ -96,8 +96,12 @@ describe("renderer UI system", () => {
     const toolbar = readProjectToolbarSource();
     const identities = readFileSync(resolve(repoRoot, "src/shared/agentIdentities.ts"), "utf8");
 
-    expect(toolbar).toContain('<span>{t("AI Implement")}</span>');
-    expect(toolbar).toContain('<span>{t("AI Debug")}</span>');
+    // Buttons carry the bare verb; the "AI" qualifier moves to the tooltip and
+    // stays on the aria-label for screen-reader context.
+    expect(toolbar).toContain('<span>{t("Implement")}</span>');
+    expect(toolbar).toContain('<span>{t("Debug")}</span>');
+    expect(toolbar).toContain('aria-label={t("AI Implement scope")}');
+    expect(toolbar).toContain('aria-label={t("AI Debug")}');
     expect(toolbar).toContain("gaiaAgent.title");
     expect(toolbar).toContain("pandoraAgent.title");
     expect(identities).toContain('title: "Gaia — Build & Implementation"');
@@ -655,7 +659,7 @@ describe("renderer UI system", () => {
     expect(scopeCapsuleStyles).toContain("border-color: transparent;");
     expect(css).toContain(".research-scope-badge:focus-visible");
     expect(css).toContain(".research-session-controls .ui-switch-row > span");
-    expect(css).toContain("font-size: 11px;");
+    expect(css).toContain("font-size: var(--text-xs);");
   });
 
   it("hides the chat artifact counter when the selected chat has no artifacts", () => {
@@ -1732,7 +1736,7 @@ describe("renderer UI system", () => {
     expect(canvas).toContain('className="flow-group-label"');
     expect(canvas).toContain('className="flow-group-label-name"');
     expect(css).toContain("pointer-events: auto;");
-    expect(css).toContain("font-size: 22px;");
+    expect(css).toContain("font-size: var(--text-lg);");
     expect(css).toContain(".flow-group-label-name");
     expect(css).toContain("user-select: none;");
     expect(css).toContain("touch-action: none;");
@@ -1987,13 +1991,15 @@ describe("renderer UI system", () => {
     expect(sidebar).toContain("centerSidebarNodeOnCanvas");
     expect(sidebar).toContain('navigateToGraphTarget({ kind: "node", flowId: flow.id, nodeId })');
     expect(sidebar).toContain("onDoubleClick={() => centerSidebarNodeOnCanvas(node.id)}");
-    expect(css).toContain(':root[data-theme="dark"] .project-sidebar .node-list-row.has-custom-color');
-    expect(css).toContain("var(--node-list-accent) 60%, var(--border)");
-    expect(css).toContain("var(--node-list-accent) 78%, var(--border)");
+    // A node's custom color reads as a left marker on the row rather than a
+    // border ring, so it stays visible in both themes without per-theme
+    // border compensation.
+    expect(css).toContain(".node-list-row.has-custom-color");
+    expect(css).toContain("inset 3px 0 0 var(--node-list-accent)");
     expect(css).toContain(".sidebar-node-list .node-list-row");
-    expect(css).toContain("gap: 4.8px");
-    expect(css).toContain("min-height: 43px");
-    expect(css).toContain("padding: 6px 8px");
+    // Rows are sized from the shared scale, not ad-hoc pixel values.
+    expect(css).toContain("padding: var(--space-2)");
+    expect(css).toContain("border-radius: var(--radius-sm)");
     expect(canvas).toContain("canvas-scope-breadcrumb");
     expect(canvas).toContain("flowScopeBreadcrumb");
     expect(css).toContain(".subflow-nav-row.subflow-depth-1");

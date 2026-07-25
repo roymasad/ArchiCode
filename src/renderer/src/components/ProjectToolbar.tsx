@@ -800,26 +800,26 @@ export function ProjectToolbar({
   const providerStatusOk = Boolean(enabledProvider && activeProviderHealth?.ok !== false);
   const providerStatusClass = providerStatusOk ? "is-ok" : "is-bad";
   const implementTooltip = runChangeBlocked
-    ? `${gaiaAgent.title}. A run is already active or waiting for review.`
+    ? `${t("AI Implement")} — ${gaiaAgent.title}. A run is already active or waiting for review.`
     : buildCommand
-      ? `${gaiaAgent.title}. Choose Project, Flow, or Nodes scope, then plan, code, test, and verify with: ${buildCommand}`
-      : `${gaiaAgent.title}. Choose Project, Flow, or Nodes scope, then plan, code, and identify the right tests/verification.`;
+      ? `${t("AI Implement")} — ${gaiaAgent.title}. Choose Project, Flow, or Nodes scope, then plan, code, test, and verify with: ${buildCommand}`
+      : `${t("AI Implement")} — ${gaiaAgent.title}. Choose Project, Flow, or Nodes scope, then plan, code, and identify the right tests/verification.`;
   const buildTooltip = buildCommand
     ? `Run configured build command: ${buildCommand}`
     : "Ask AI to detect the build or verification target and troubleshoot setup.";
   const debugTooltip = runChangeBlocked
-    ? `${pandoraAgent.title}. AI Debug is unavailable while another AI run is active or waiting for review.`
+    ? `${t("AI Debug")} — ${pandoraAgent.title}. Unavailable while another AI run is active or waiting for review.`
     : debugSignalCount
-      ? `${pandoraAgent.title}. Review flow logic, or debug ${debugSignalCount} flagged bug/failure signal${debugSignalCount === 1 ? "" : "s"}.`
-      : `${pandoraAgent.title}. Review flow logic in chat, report a bug, or wait for a failed run/runtime before starting AI Debug.`;
+      ? `${t("AI Debug")} — ${pandoraAgent.title}. Review flow logic, or debug ${debugSignalCount} flagged bug/failure signal${debugSignalCount === 1 ? "" : "s"}.`
+      : `${t("AI Debug")} — ${pandoraAgent.title}. Review flow logic in chat, report a bug, or wait for a failed run/runtime before starting.`;
   const runTooltip = runProfiles.length
     ? "Choose a runtime profile to start as an independent service."
     : runCommand
       ? `Run configured app command: ${runCommand}`
       : "Ask AI to detect or create a Run App target.";
   const aiRunTooltip = runChangeBlocked
-    ? "A run is already active or waiting for review."
-    : "Choose Build or a Run App target.";
+    ? `${t("AI Run")} — A run is already active or waiting for review.`
+    : `${t("AI Run")} — Choose Build or a Run App target.`;
 
   useEffect(() => {
     if (!visibleRuntimeServices.length) setRuntimePanelOpen(true);
@@ -2022,7 +2022,7 @@ export function ProjectToolbar({
                       disabled={!bundle || runChangeBlocked}
                     >
                       <Sparkles size={16} />
-                      <span>{t("AI Implement")}</span>
+                      <span>{t("Implement")}</span>
                       <ChevronDown size={14} />
                     </Button>
                   </MenuTrigger>
@@ -2092,7 +2092,7 @@ export function ProjectToolbar({
                       disabled={!bundle || runChangeBlocked}
                     >
                       <Play size={16} />
-                      <span>{t("AI Run")}</span>
+                      <span>{t("Run")}</span>
                       <ChevronDown size={14} />
                     </Button>
                   </MenuTrigger>
@@ -2127,7 +2127,7 @@ export function ProjectToolbar({
                       disabled={!bundle || runChangeBlocked}
                     >
                       <Bug size={16} />
-                      <span>{t("AI Debug")}</span>
+                      <span>{t("Debug")}</span>
                       <ChevronDown size={14} />
                     </Button>
                   </MenuTrigger>
