@@ -2778,5 +2778,20 @@
   "Merge arbiter": "Arbitre de fusion",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "Aide à résoudre les conflits de fusion Git après approbation, puis vérifie la résolution.",
   "Test & runtime oracle": "Oracle des tests et de l’exécution",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Exécute des audits ciblés de tests, d’exécution, d’émulateur et visuels sur les cibles approuvées."
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Exécute des audits ciblés de tests, d’exécution, d’émulateur et visuels sur les cibles approuvées.",
+  "Job Report": "Rapport de tâche",
+  "Job report": "Rapport de tâche",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "Consultez le cahier des charges produit par cette tâche : ce qui a été modifié, ce qui a été vérifié et ce qu'il faut surveiller.",
+  "Run {{runId}} · finished {{completed}}": "Exécution {{runId}} · terminée {{completed}}",
+  "Not recorded": "Non enregistré",
+  "Search in report": "Rechercher dans le rapport",
+  "Copy": "Copier",
+  "Writing the job report": "Rédaction du rapport de tâche",
+  "The agent is reviewing what this run did. This takes a few seconds.": "L'agent examine ce qu'a fait cette exécution. Cela prend quelques secondes.",
+  "The job report could not be prepared": "Le rapport de tâche n'a pas pu être préparé",
+  "No job report yet": "Pas encore de rapport de tâche",
+  "Use Regenerate to write a report for this run.": "Utilisez Régénérer pour rédiger un rapport pour cette exécution.",
+  "Unreadable card ({{kind}})": "Carte illisible ({{kind}})",
+  "Unreadable message": "Message illisible",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "Ce message a été écrit par une autre version d'ArchiCode et ne peut pas être affiché. Il est conservé intact dans la conversation enregistrée."
 }

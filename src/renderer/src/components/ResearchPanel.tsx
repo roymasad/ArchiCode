@@ -697,6 +697,9 @@ function operationLabel(
       ? t("Implement {{node}} with AI · {{effort}} effort", { node: nodeTitleLabel(operation.nodeId, titles), effort })
       : t("Implement \"{{flow}}\" with AI · {{effort}} effort", { flow: flowTitleLabel(operation.flowId, flowTitles), effort });
   }
+  if (operation.kind === "unsupported-operation") {
+    return t("Unreadable card ({{kind}})", { kind: operation.originalKind });
+  }
   if (operation.kind === "start-run-profile") return t("Queue run target {{id}}", { id: operation.profileId });
   if (operation.kind === "stop-runtime-service") return t("Stop runtime service {{id}}", { id: operation.serviceId });
   if (operation.kind === "restart-runtime-service") return t("Restart runtime service {{id}}", { id: operation.serviceId });
@@ -718,7 +721,14 @@ function operationLabel(
   return t("Delete subflow {{name}}", { name: subflowTitleLabel(operation.subflowId, subflowTitles) });
 }
 
+// Indices a change set starts with selected. An unreadable card can never be
+// applied, so it is left out rather than reported as a failure on Apply.
+function defaultAcceptedOperationIndices(operations: ResearchOperationView[]): Set<number> {
+  return new Set(operations.flatMap((operation, index) => operation.kind === "unsupported-operation" ? [] : [index]));
+}
+
 function operationFields(operation: ResearchOperationView): string {
+  if (operation.kind === "unsupported-operation") return operation.reason;
   if (operation.kind === "update-project") return Object.keys(operation.patch).join(", ");
   if (operation.kind === "create-flow") return t("{{nodes}} nodes · {{edges}} edges", { nodes: operation.flow.nodes.length, edges: operation.flow.edges.length });
   if (operation.kind === "update-flow") return Object.keys(operation.patch).join(", ");
@@ -2071,14 +2081,12 @@ export const ResearchPanel = memo(function ResearchPanel({
             status: run.status,
             timestamp: run.completedAt ?? run.startedAt ?? run.createdAt
           });
-        const implementationJobs = recentRuns.filter((run) => !run.runProfileId).map(describeRun);
-        const runAppRuns = recentRuns.filter((run) => Boolean(run.runProfileId)).map(describeRun);
+        const implementationJobs = recentRuns.map(describeRun);
         const runtimeServices = await window.archicode.listRuntimeServices(rootPath);
         useArchicodeStore.setState({ runtimeServices });
         realtime.sendFunctionOutput(call.callId, {
           backgroundResearchTasks: tasks,
           implementationJobs,
-          legacyRunAppQueueEntries: runAppRuns,
           runtimeServices: runtimeServices.map((service) => ({
             id: service.id,
             label: service.label,
@@ -2471,8 +2479,7 @@ export const ResearchPanel = memo(function ResearchPanel({
       const previousStatus = codexRealtimeRunStatusesRef.current.get(run.id);
       codexRealtimeRunStatusesRef.current.set(run.id, run.status);
       if (previousStatus === run.status) return;
-      const isRunApp = Boolean(run.runProfileId);
-      const runLabel = isRunApp ? `Run App target ${run.runProfileId}` : `Project run ${run.id}`;
+      const runLabel = `Project run ${run.id}`;
       if (
         run.status === "needs-permission"
         || run.status === "awaiting-plan-review"
@@ -2481,7 +2488,7 @@ export const ResearchPanel = memo(function ResearchPanel({
         enqueueCodexRealtimeEvent(`run:${run.id}:${run.status}`, [
           `${runLabel} is waiting at ${run.status}.`,
           `Purpose: ${run.promptSummary}.`,
-          isRunApp ? "Tell the user that Run App needs review or permission in the run interface; do not call it implementation." : "Tell the user that review or permission is needed in the run interface."
+          "Tell the user that review or permission is needed in the run interface."
         ].join("\n"));
         return;
       }
@@ -2489,15 +2496,13 @@ export const ResearchPanel = memo(function ResearchPanel({
         enqueueCodexRealtimeEvent(`run:${run.id}:${run.status}`, [
           `${runLabel} ${run.status}.`,
           `Purpose: ${run.promptSummary}.`,
-          isRunApp ? "This was a Run App lifecycle, not coding, build, or verification." : `Final phase: ${run.stoppedAtPhase ?? run.phase}.`,
+          `Final phase: ${run.stoppedAtPhase ?? run.phase}.`,
           "Give a concise outcome update and suggest the relevant next step."
         ].join("\n"));
         return;
       }
       codexRealtimeCallRef.current?.appendDeveloperContext(
-        isRunApp
-          ? `Live activity update: Run App target ${run.runProfileId} moved to ${run.status}. Purpose: ${run.promptSummary}. This is runtime launch, not implementation. Keep this as silent monitoring context unless the user asks.`
-          : `Live activity update: project run ${run.id} moved to ${run.status} (${run.phase}). Purpose: ${run.promptSummary}. Keep this as silent monitoring context unless the user asks.`
+        `Live activity update: project run ${run.id} moved to ${run.status} (${run.phase}). Purpose: ${run.promptSummary}. Keep this as silent monitoring context unless the user asks.`
       );
     });
   }, [enqueueCodexRealtimeEvent, rootPath]);
@@ -4103,6 +4108,19 @@ export const ResearchPanel = memo(function ResearchPanel({
                   const visibleToolCalls = [...(message.mcpToolCalls ?? [])]
                     .filter((call) => !(message.mcpApprovalRequest && call.status === "approval-required"))
                     .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+                  if (message.unreadable) {
+                    return (
+                      <div key={message.id} className="research-message research-message-unreadable" role="note">
+                        <div className="research-message-head">
+                          <div className="research-message-meta">
+                            <AlertTriangle size={13} aria-hidden="true" />
+                            <strong>{t("Unreadable message")}</strong>
+                          </div>
+                        </div>
+                        <p>{t("This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.")}</p>
+                      </div>
+                    );
+                  }
                   return (
                   <div key={message.id} className={`research-message research-message-${message.role}${delivery === "realtime" ? " research-message-realtime" : ""}${delivery === "background-research" ? " research-message-background-research" : ""}${isThinkingDraft ? " research-message-thinking-draft" : ""}${hasSubagentCards ? " research-message-has-subagents" : ""}${hasTimelineActivity ? " research-message-has-activity" : ""}`}>
                     <div className="research-message-head">
@@ -4688,7 +4706,7 @@ export const ResearchPanel = memo(function ResearchPanel({
                       const canPreviewOnCanvas = changeSetSupportsGraphPreview(changeSet);
                       const previewingThisChangeSet = canPreviewOnCanvas && graphPreview?.changeSetId === changeSet.id;
                       const acceptedOperationIndices = acceptedByChangeSet[changeSet.id]
-                        ?? new Set(changeSet.operations.map((_, operationIndex) => operationIndex));
+                        ?? defaultAcceptedOperationIndices(changeSet.operations);
                       const previewOperations = changeSet.operations.filter((_, operationIndex) => acceptedOperationIndices.has(operationIndex));
                       const selectedImplementationCount = changeSet.operations.filter(
                         (operation, operationIndex) =>
@@ -4776,12 +4794,13 @@ export const ResearchPanel = memo(function ResearchPanel({
                             const operationSubflowTitles = subflowTitleMap(bundle, changeSet);
                             return changeSet.operations.map((operation, index) => {
                               const fields = operationFields(operation);
+                              const unreadable = operation.kind === "unsupported-operation";
                               return (
-                                <label key={`${changeSet.id}-${index}`} className="research-change-row">
+                                <label key={`${changeSet.id}-${index}`} className={unreadable ? "research-change-row is-unreadable" : "research-change-row"}>
                                   <input
                                     type="checkbox"
-                                    checked={acceptedOperationIndices.has(index)}
-                                    disabled={reviewPending || reviewed}
+                                    checked={!unreadable && acceptedOperationIndices.has(index)}
+                                    disabled={unreadable || reviewPending || reviewed}
                                     onChange={() => {
                                       const next = toggleResearchGraphOperationSelection(changeSet.operations, acceptedOperationIndices, index);
                                       setAcceptedByChangeSet((current) => ({ ...current, [changeSet.id]: next }));
@@ -4819,7 +4838,7 @@ export const ResearchPanel = memo(function ResearchPanel({
                               disabled={waitingForRun || reviewPending || (reviewed && !canRetryFailedReview)}
                               onClick={() => {
                                 if (previewingThisChangeSet) hideGraphChangeSetPreview();
-                                const accepted = acceptedByChangeSet[changeSet.id] ?? new Set(changeSet.operations.map((_, index) => index));
+                                const accepted = acceptedByChangeSet[changeSet.id] ?? defaultAcceptedOperationIndices(changeSet.operations);
                                 submitResearchChangeSet(
                                   message.id,
                                   changeSet,

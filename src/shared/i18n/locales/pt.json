@@ -2778,5 +2778,20 @@
   "Merge arbiter": "Árbitro de integração",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "Ajuda a resolver conflitos de integração Git após aprovação e verifica a resolução resultante.",
   "Test & runtime oracle": "Oráculo de testes e execução",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Executa auditorias delimitadas de testes, execução, emulador e visuais com os alvos aprovados."
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Executa auditorias delimitadas de testes, execução, emulador e visuais com os alvos aprovados.",
+  "Job Report": "Relatório do trabalho",
+  "Job report": "Relatório do trabalho",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "Leia o relatório de trabalho gerado por este trabalho: o que mudou, o que verificou e o que observar.",
+  "Run {{runId}} · finished {{completed}}": "Execução {{runId}} · concluída {{completed}}",
+  "Not recorded": "Não registrado",
+  "Search in report": "Pesquisar no relatório",
+  "Copy": "Copiar",
+  "Writing the job report": "Escrevendo o relatório do trabalho",
+  "The agent is reviewing what this run did. This takes a few seconds.": "O agente está revisando o que esta execução fez. Isso leva alguns segundos.",
+  "The job report could not be prepared": "Não foi possível preparar o relatório do trabalho",
+  "No job report yet": "Ainda não há relatório do trabalho",
+  "Use Regenerate to write a report for this run.": "Use Regenerar para escrever um relatório desta execução.",
+  "Unreadable card ({{kind}})": "Cartão ilegível ({{kind}})",
+  "Unreadable message": "Mensagem ilegível",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "Esta mensagem foi escrita por outra versão do ArchiCode e não pode ser exibida. Ela é mantida intacta no chat salvo."
 }

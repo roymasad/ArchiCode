@@ -195,14 +195,62 @@ function rehypeTtsHighlight(highlightText?: string | null): Plugin<[], Root> {
   };
 }
 
+// Marks every case-insensitive occurrence of a search term across the rendered
+// document. Each hit carries its document-order index so a viewer can walk
+// matches without re-scanning the markdown source itself.
+export const MARKDOWN_SEARCH_HIT_CLASS = "markdown-search-hit";
+
+function searchHighlightedTextNodes(value: string, query: string, nextIndex: () => number): ElementContent[] {
+  const lowerValue = value.toLowerCase();
+  const lowerQuery = query.toLowerCase();
+  const nodes: ElementContent[] = [];
+  let cursor = 0;
+  let found = lowerValue.indexOf(lowerQuery);
+  while (found >= 0) {
+    if (found > cursor) nodes.push({ type: "text", value: value.slice(cursor, found) });
+    nodes.push({
+      type: "element",
+      tagName: "mark",
+      properties: { className: [MARKDOWN_SEARCH_HIT_CLASS], "data-search-hit": String(nextIndex()) },
+      children: [{ type: "text", value: value.slice(found, found + query.length) }]
+    });
+    cursor = found + query.length;
+    found = lowerValue.indexOf(lowerQuery, cursor);
+  }
+  if (!nodes.length) return [{ type: "text", value }];
+  if (cursor < value.length) nodes.push({ type: "text", value: value.slice(cursor) });
+  return nodes;
+}
+
+function rehypeSearchHighlight(searchQuery?: string | null): Plugin<[], Root> {
+  return () => (tree) => {
+    const query = searchQuery?.trim();
+    if (!query) return;
+    let hitIndex = 0;
+    const nextIndex = (): number => hitIndex++;
+    const visit = (node: Root | Element): void => {
+      node.children = node.children.flatMap((child): ElementContent[] => {
+        if (child.type === "text") return searchHighlightedTextNodes(child.value, query, nextIndex);
+        if (child.type === "element") {
+          if (child.tagName !== "mark") visit(child);
+          return [child];
+        }
+        return [child as ElementContent];
+      }) as typeof node.children;
+    };
+    visit(tree);
+  };
+}
+
 export const transformMarkdownUrl: UrlTransform = (url, key) => {
   if (key === "src") return /^https:\/\//i.test(url) || parseArchicodeProjectPathHref(url) ? url : "";
   return isSafeMarkdownHref(url) ? url : "";
 };
 
-export const ResearchMarkdown = memo(function ResearchMarkdown({ content, highlightText, loadProjectImage, onGraphLink, onProjectPathLink }: {
+export const ResearchMarkdown = memo(function ResearchMarkdown({ content, highlightText, searchQuery, loadProjectImage, onGraphLink, onProjectPathLink }: {
   content: string;
   highlightText?: string | null;
+  searchQuery?: string | null;
   loadProjectImage?: (target: ArchicodeProjectPathLink) => Promise<string>;
   onGraphLink?: (target: ArchicodeGraphLink) => void;
   onProjectPathLink?: (target: ArchicodeProjectPathLink) => void;
@@ -274,8 +322,9 @@ export const ResearchMarkdown = memo(function ResearchMarkdown({ content, highli
   }), [loadProjectImage, onGraphLink, onProjectPathLink]);
   const rehypePlugins = useMemo<NonNullable<MarkdownOptions["rehypePlugins"]>>(() => [
     [rehypeHighlight, { detect: true, plainText: ["text", "txt", "mermaid"] }],
-    rehypeTtsHighlight(highlightText)
-  ], [highlightText]);
+    rehypeTtsHighlight(highlightText),
+    rehypeSearchHighlight(searchQuery)
+  ], [highlightText, searchQuery]);
 
   return (
     <div className="research-markdown">

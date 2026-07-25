@@ -272,7 +272,7 @@ const readTools: ToolSpec[] = [
   tool("archicode_list_runtime_services", "List current runtime services with bounded log tails.", {
     maxLogs: { type: "integer", minimum: 0, maximum: 200 }
   }),
-  tool("archicode_read_artifact", "Read a known ArchiCode artifact by artifact id or path.", {
+  tool("archicode_read_artifact", "Read a known ArchiCode artifact by artifact id or path. A run's reportArtifactId points at its `run-report` job report: the statement of work describing what that finished run implemented, changed, and verified.", {
     artifactId: { type: "string" },
     path: { type: "string" },
     maxChars: { type: "integer", minimum: 1000, maximum: 80000 }

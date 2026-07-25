@@ -154,7 +154,7 @@ export function archicodeInternalTools(settings: ProjectSettings): ProviderMcpTo
   }
   if (settings.agentTools.runArtifacts) {
     tools.push(
-      tool("archicode_project_list_runs", "list_runs", "List recent ArchiCode queue runs, including status, phase, todos, planned commands, and artifact ids.", {
+      tool("archicode_project_list_runs", "list_runs", "List recent ArchiCode queue runs, including status, phase, todos, planned commands, artifact ids, and reportArtifactId (the finished run's job report).", {
         type: "object",
         additionalProperties: false,
         properties: {
@@ -162,7 +162,7 @@ export function archicodeInternalTools(settings: ProjectSettings): ProviderMcpTo
           maxResults: { type: "integer", minimum: 1, maximum: 50, description: "Maximum runs to return." }
         }
       }),
-      tool("archicode_project_read_run", "read_run", "Read one ArchiCode run with logs, todos, planned commands, traces, plan artifact ids, and produced artifact ids.", {
+      tool("archicode_project_read_run", "read_run", "Read one ArchiCode run with logs, todos, planned commands, traces, plan artifact ids, and produced artifact ids. Finished runs carry reportArtifactId: read that artifact for the job report instead of reconstructing the outcome from logs.", {
         type: "object",
         additionalProperties: false,
         required: ["runId"],
@@ -171,7 +171,7 @@ export function archicodeInternalTools(settings: ProjectSettings): ProviderMcpTo
           maxLogs: { type: "integer", minimum: 1, maximum: 200, description: "Maximum trailing log entries to include." }
         }
       }),
-      tool("archicode_project_read_artifact", "read_artifact", "Read a known ArchiCode artifact by artifact id or artifact path. Use this for run plans, traces, diffs, and generated reports.", {
+      tool("archicode_project_read_artifact", "read_artifact", "Read a known ArchiCode artifact by artifact id or artifact path. Use this for run plans, traces, diffs, and job reports (type `run-report`, the statement of work a finished run produced).", {
         type: "object",
         additionalProperties: false,
         properties: {
@@ -1193,6 +1193,7 @@ async function listRuns(env: InternalToolEnvironment, args: Record<string, unkno
       planArtifactIds: run.planArtifactIds,
       contextArtifacts: run.contextArtifacts,
       sourceDiffArtifactIds: run.sourceDiffArtifactIds,
+      reportArtifactId: run.reportArtifactId,
       artifactIds: bundle.artifacts.filter((artifact) => artifact.runId === run.id).map((artifact) => artifact.id),
       latestLogs: run.logs.slice(-8),
       createdAt: run.createdAt,

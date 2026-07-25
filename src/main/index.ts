@@ -20,7 +20,8 @@ import { addNote, attachNodeReferences, deleteNote, purgeResolvedNotes, purgeSys
 import { mediaTypeForFile } from "./storage/artifacts";
 import { applyPatchProposal, listPatchProposals, readArtifactDataUrl, readArtifactText } from "./storage/patches";
 import { applyPresentationPatch, archicodeGitAttributesStatus, checkGlobalProvider, createProject, deleteProjectState, enableArchicodeGitAttributes, ensureEmptyCodebaseProject, ensureProject, loadProject, repairProject, saveFlow, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateNode, updateProjectDetails, updateProjectSettings } from "./storage/projectStore";
-import { approveRun, cancelRun, dismissRunError, rejectRun, removeRunFromQueue, reportBug, retryRun, runAgent, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRunProfile, startRuntimeDebugRun, updateBugIncident } from "./storage/runEngine";
+import { approveRun, cancelRun, dismissRunError, rejectRun, removeRunFromQueue, reportBug, retryRun, runAgent, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun, updateBugIncident } from "./storage/runEngine";
+import { generateRunReport, readRunReport } from "./storage/runReport";
 import { setRunUpdatePublisher } from "./storage/runLogs";
 import { listRuntimeServices, restartRuntimeService, shutdownRuntimeServices, startRuntimeService, stopRuntimeService } from "./storage/runtimeServices";
 import { listChatArtifacts, listProjectMemoryNotes, readChatArtifact, updateProjectMemoryNote } from "./storage/researchKnowledge";
@@ -3039,6 +3040,23 @@ function registerIpc(): void {
   );
   ipcMain.handle("archicode:list-patch-proposals", async (_event, projectRoot) => listPatchProposals(projectRoot));
   ipcMain.handle("archicode:read-artifact-text", async (_event, projectRoot, artifactPath) => readArtifactText(projectRoot, artifactPath));
+  ipcMain.handle("archicode:read-run-report", async (_event, projectRoot: string, runId: string) => readRunReport(projectRoot, runId));
+  ipcMain.handle("archicode:generate-run-report", async (_event, projectRoot: string, runId: string, force?: boolean) =>
+    withSleepBlocked(`run-report:${projectRoot}:${runId}`, () => generateRunReport(projectRoot, runId, { force }))
+  );
+  ipcMain.handle("archicode:export-run-report", async (_event, projectRoot: string, runId: string) => {
+    const report = await readRunReport(projectRoot, runId) ?? await generateRunReport(projectRoot, runId);
+    const win = BrowserWindow.getFocusedWindow();
+    const options: SaveDialogOptions = {
+      title: "Export ArchiCode Job Report",
+      defaultPath: `job-report-${runId}.md`,
+      filters: [{ name: "Markdown document", extensions: ["md"] }]
+    };
+    const result = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath, report.text, "utf8");
+    return true;
+  });
   ipcMain.handle("archicode:read-artifact-data-url", async (_event, projectRoot, artifactPath) => readArtifactDataUrl(projectRoot, artifactPath));
   ipcMain.handle("archicode:list-project-memory-notes", async (_event, projectRoot, options) => listProjectMemoryNotes(projectRoot, options));
   ipcMain.handle("archicode:update-project-memory-note", async (_event, projectRoot, noteId, input) => updateProjectMemoryNote(projectRoot, noteId, input));
@@ -3126,7 +3144,6 @@ function registerIpc(): void {
   );
   ipcMain.handle("archicode:run-agent", async (_event, input) => runAgent(input));
 ipcMain.handle("archicode:start-agent-run", async (_event, input) => startAgentRun(input));
-ipcMain.handle("archicode:start-run-profile", async (_event, input) => startRunProfile(input));
 ipcMain.handle("archicode:list-runtime-services", async (_event, projectRoot) => listRuntimeServices(projectRoot));
 ipcMain.handle("archicode:start-runtime-service", async (_event, input) => startRuntimeService(input));
 ipcMain.handle("archicode:stop-runtime-service", async (_event, projectRoot, serviceId) => stopRuntimeService(projectRoot, serviceId));

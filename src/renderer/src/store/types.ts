@@ -21,6 +21,7 @@ import type {
   ResearchCanvasViewportAction,
   ResearchGraphChangeDecision,
   ResearchGraphChangeResult,
+  ResearchChangeSetOperation,
   ResearchGraphOperation,
   RunGuidance,
   RunEffort,
@@ -372,7 +373,7 @@ export type ArchicodeState = {
     sessionId: string;
     messageId: string;
     changeSetId: string;
-    operations: ResearchGraphOperation[];
+    operations: ResearchChangeSetOperation[];
     activeProposedFlowId: string | null;
   } | null;
   fileBrowser: ProjectFileBrowserData | null;
@@ -418,7 +419,7 @@ export type ArchicodeState = {
   setCanvasViewportCenter: (position: { x: number; y: number } | null) => void;
   navigateToGraphTarget: (target: GraphNavigationTarget) => void;
   applyResearchCanvasAction: (action: ResearchCanvasAction) => void;
-  showGraphChangeSetPreview: (sessionId: string, messageId: string, changeSetId: string, operations: ResearchGraphOperation[]) => void;
+  showGraphChangeSetPreview: (sessionId: string, messageId: string, changeSetId: string, operations: ResearchChangeSetOperation[]) => void;
   setGraphPreviewFlow: (flowId: string | null) => void;
   hideGraphChangeSetPreview: () => void;
   clearGraphNavigationRequest: (requestId: number) => void;

@@ -1154,7 +1154,8 @@ export async function buildResearchContext(
         promptSummary: run.promptSummary,
         todos: run.todos,
         plannedCommands: run.plannedCommands,
-        runInstructions: run.runInstructions
+        runInstructions: run.runInstructions,
+        reportArtifactId: run.reportArtifactId
       })),
       trace: traceRuns.map((run) => ({
         id: run.id,
@@ -1191,8 +1192,15 @@ export async function buildResearchContext(
         startedAt: service.startedAt,
         lastLogs: service.logs.slice(-20)
       })),
-      artifacts: bundle.artifacts.filter((artifact) => artifact.type !== "chat-artifact").slice(-30).map((artifact) => ({
+      // Job reports are the durable account of what a finished run actually
+      // did, so they are listed ahead of the recency window that diffs, plans
+      // and logs compete for rather than being crowded out of it.
+      artifacts: [
+        ...bundle.artifacts.filter((artifact) => artifact.type === "run-report").slice(-20),
+        ...bundle.artifacts.filter((artifact) => artifact.type !== "chat-artifact" && artifact.type !== "run-report").slice(-30)
+      ].map((artifact) => ({
         id: artifact.id,
+        type: artifact.type,
         title: artifact.title,
         path: artifact.path,
         runId: artifact.runId,
@@ -1259,7 +1267,7 @@ export function archicodeModelReference(): Record<string, unknown> {
     },
     runs: {
       purpose: "Runs are AI/build/debug/verification attempts with logs, todos, permissions, artifacts, and review state.",
-      keyFields: ["id", "flowId", "nodeId", "providerId", "status", "phase", "promptSummary", "logs", "todos", "plannedCommands", "contextSummary", "sourceDiffArtifactIds", "runInstructions"],
+      keyFields: ["id", "flowId", "nodeId", "providerId", "status", "phase", "promptSummary", "logs", "todos", "plannedCommands", "contextSummary", "sourceDiffArtifactIds", "reportArtifactId", "runInstructions"],
       phaseValues: runPhaseSchema.options,
       statusValues: runStatusSchema.options
     },
@@ -1268,7 +1276,7 @@ export function archicodeModelReference(): Record<string, unknown> {
       keyFields: ["id", "source", "title", "description", "priority", "status", "flowId", "nodeId", "noteId", "runId", "runtimeServiceId", "artifactIds"]
     },
     artifacts: {
-      purpose: "Artifacts store reviewable generated outputs such as plans, diffs, logs, attachments, screenshots, context manifests, summaries, and memory records.",
+      purpose: "Artifacts store reviewable generated outputs such as plans, diffs, logs, attachments, screenshots, context manifests, summaries, and memory records. A `run-report` artifact is the end-of-job statement of work for one finished run: what it implemented, which files it changed, what was verified, and the notes, risks and follow-ups it left behind. Read it (by its id, or via a run's reportArtifactId) whenever you need the outcome of a past run instead of replaying its raw logs.",
       keyFields: ["id", "type", "title", "path", "nodeId", "noteId", "runId", "mediaType", "status", "summary", "sizeBytes"]
     }
   };

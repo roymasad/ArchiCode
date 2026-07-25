@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearNodeAcceptanceTests, recordAcceptanceCheckResults, runNodeAcceptanceChecks, verifyRunAcceptanceChecks } from "../src/main/storage/acceptanceChecks";
 import { addNote } from "../src/main/storage/notes";
 import { ensureFixtureProject, loadProject, setGlobalMcpSettingsStore, updateNode, updateProjectSettings } from "../src/main/storage/projectStore";
-import { approveRun, cancelRun, rejectRun, retryRun, startAgentRun, startDebuggingRun, startRunProfile } from "../src/main/storage/runEngine";
+import { approveRun, cancelRun, rejectRun, retryRun, startAgentRun, startDebuggingRun } from "../src/main/storage/runEngine";
 import { runSchema, type ProjectBundle, type ProjectSettings, type Run } from "../src/shared/schema";
 
 // Generous deadline: healthy runs resolve in well under a second, but a fully
@@ -1866,135 +1866,6 @@ process.stdin.on("end", () => {
     const sidecarLines = sidecar.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { text: string });
     expect(sidecarLines.length).toBe(run.logs.length);
     expect(sidecarLines.some((line) => line.text.includes("Run started") || line.text.includes("Planning phase started"))).toBe(true);
-  });
-
-  it("runs a target-aware profile through discover, launch, wait, and run", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-run-profile-"));
-    const bundle = await ensureFixtureProject(root);
-    await updateProjectSettings(root, {
-      ...bundle.project.settings,
-      stopOnUnansweredQuestions: false,
-      runTargetProfiles: [
-        {
-          id: "generic-target",
-          label: "Generic Target",
-          kind: "generic",
-          discoverCommand: "node -e \"console.log('target-1 \\u2022 Target One \\u2022 Local \\u2022 generic')\"",
-          targetPattern: "^\\s*(?<id>\\S+)\\s+\\u2022\\s+(?<label>[^\\u2022]+)\\s+\\u2022\\s+[^\\u2022]+\\s+\\u2022\\s+generic\\s*$",
-          targetRequired: true,
-          launchCommand: "node -e \"console.log('launch {targetId}')\"",
-          waitCommand: "node -e \"console.log('ready {targetId}')\"",
-          readyPattern: "{targetId}",
-          buildCommand: "node -e \"console.log('build should not run')\"",
-          testCommand: "node -e \"console.log('test should not run')\"",
-          diagnosticCommands: [],
-          recoveryCommands: [],
-          retryAfterRecovery: true,
-          runCommand: "node -e \"console.log('run {targetId}')\"",
-          timeoutSeconds: 5
-        }
-      ]
-    });
-
-    const { runId } = await startRunProfile({
-      projectRoot: root,
-      flowId: "flow-main",
-      providerId: "openai-compatible",
-      profileId: "generic-target",
-      allowShell: true
-    });
-    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
-
-    expect(run.command).toBe("node -e \"console.log('run target-1')\"");
-    expect(run.runTargetId).toBe("target-1");
-    expect(run.plannedCommands).not.toContain("node -e \"console.log('build should not run')\"");
-    expect(run.plannedCommands).not.toContain("node -e \"console.log('test should not run')\"");
-    expect(run.logs.some((line) => line.text.includes("Selected run target: Target One (target-1)"))).toBe(true);
-    expect(run.logs.some((line) => line.text.includes("Run target is ready"))).toBe(true);
-    expect(run.logs.some((line) => line.text.includes("run target-1"))).toBe(true);
-  });
-
-  it("prefers matching targets and extracts the attached runtime target before running", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-run-profile-runtime-target-"));
-    const bundle = await ensureFixtureProject(root);
-    await updateProjectSettings(root, {
-      ...bundle.project.settings,
-      stopOnUnansweredQuestions: false,
-      runTargetProfiles: [
-        {
-          id: "phone-target",
-          label: "Phone Target",
-          kind: "generic",
-          discoverCommand: "node -e \"console.log('tablet_api \\u2022 Tablet \\u2022 Local \\u2022 generic'); console.log('phone_api \\u2022 Phone \\u2022 Local \\u2022 generic')\"",
-          targetPattern: "^\\s*(?<id>\\S+)\\s+\\u2022\\s+(?<label>[^\\u2022]+)\\s+\\u2022\\s+[^\\u2022]+\\s+\\u2022\\s+generic\\s*$",
-          targetPreferencePattern: "phone",
-          targetRequired: true,
-          waitCommand: "node -e \"console.log('Ready Phone (mobile) \\u2022 runtime-1234 \\u2022 generic-arm64 \\u2022 Runtime OS')\"",
-          readyPattern: "\\u2022\\s+runtime-\\d+\\s+\\u2022\\s+generic",
-          notReadyPattern: "offline",
-          readyTargetPattern: "^.*?\\u2022\\s*(?<id>runtime-\\d+)\\s*\\u2022\\s*generic",
-          diagnosticCommands: [],
-          recoveryCommands: [],
-          retryAfterRecovery: true,
-          runCommand: "node -e \"console.log('run {runTargetId} from {targetId}')\"",
-          timeoutSeconds: 5
-        }
-      ]
-    });
-
-    const { runId } = await startRunProfile({
-      projectRoot: root,
-      flowId: "flow-main",
-      providerId: "openai-compatible",
-      profileId: "phone-target",
-      allowShell: true
-    });
-    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
-
-    expect(run.command).toBe("node -e \"console.log('run runtime-1234 from phone_api')\"");
-    expect(run.runTargetId).toBe("runtime-1234");
-    expect(run.logs.some((line) => line.text.includes("Selected run target: Phone (phone_api)"))).toBe(true);
-  });
-
-  it("runs profile diagnostics and recovery before failing target readiness", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-run-profile-recovery-"));
-    const bundle = await ensureFixtureProject(root);
-    await updateProjectSettings(root, {
-      ...bundle.project.settings,
-      stopOnUnansweredQuestions: false,
-      runTargetProfiles: [
-        {
-          id: "recoverable-target",
-          label: "Recoverable Target",
-          kind: "generic",
-          discoverCommand: "node -e \"console.log('target-1 \\u2022 Target One \\u2022 Local \\u2022 generic')\"",
-          targetPattern: "^\\s*(?<id>\\S+)\\s+\\u2022\\s+(?<label>[^\\u2022]+)\\s+\\u2022\\s+[^\\u2022]+\\s+\\u2022\\s+generic\\s*$",
-          targetRequired: true,
-          waitCommand: "node -e \"const fs=require('fs'); console.log(fs.existsSync('ready.txt') ? 'ready target-1' : 'target-1 is offline')\"",
-          readyPattern: "target-1",
-          notReadyPattern: "offline",
-          diagnosticCommands: ["node -e \"console.log('diagnose target')\""],
-          recoveryCommands: ["node -e \"require('fs').writeFileSync('ready.txt','1')\""],
-          retryAfterRecovery: true,
-          runCommand: "node -e \"console.log('run {targetId}')\"",
-          timeoutSeconds: 1
-        }
-      ]
-    });
-
-    const { runId } = await startRunProfile({
-      projectRoot: root,
-      flowId: "flow-main",
-      providerId: "openai-compatible",
-      profileId: "recoverable-target",
-      allowShell: true
-    });
-    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
-
-    expect(run.logs.some((line) => line.text.includes("Run target was not ready. Collecting diagnostics."))).toBe(true);
-    expect(run.logs.some((line) => line.text.includes("Attempting run target recovery."))).toBe(true);
-    expect(run.logs.some((line) => line.text.includes("Run target is ready"))).toBe(true);
-    expect(run.logs.some((line) => line.text.includes("run target-1"))).toBe(true);
   });
 
   it("continues into coding without provider-launch approval for full-access Codex Local", async () => {

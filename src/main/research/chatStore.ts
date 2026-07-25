@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { researchChatScopeSchema, researchChatSessionSchema, subagentRunSchema } from "../../shared/schema";
+import { researchChatScopeSchema, researchChatSessionSchema, storedResearchChatSessionSchema, subagentRunSchema } from "../../shared/schema";
 import type { ResearchChatMessage, ResearchChatScope, ResearchChatSession, SubagentRun, SubagentRunStatus } from "../../shared/schema";
 import { loadProject, updateProjectSettings } from "../storage/projectStore";
 import { defaultTitleForScope, id, iso } from "../research";
@@ -191,7 +191,7 @@ export async function readChatsFile(projectRoot: string, filePath: string): Prom
     return {
       ok: true,
       sessions: (raw.sessions ?? []).flatMap((session) => {
-        const parsed = researchChatSessionSchema.safeParse({ ...session, projectRoot });
+        const parsed = storedResearchChatSessionSchema.safeParse({ ...session, projectRoot });
         return parsed.success
           ? [reconcileLegacyOptionalMemoryDecisionNotice(reconcileLegacySherlockSourceFailures(parsed.data))]
           : [];

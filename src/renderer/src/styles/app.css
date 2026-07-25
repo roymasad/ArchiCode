@@ -18244,3 +18244,115 @@ button.activity-maintenance-indicator {
     grid-template-columns: 1fr;
   }
 }
+
+/* Job report page: a wide reading surface for a finished run's statement of work. */
+.run-report-page.ui-dialog-content {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 10px;
+  width: min(1240px, calc(100vw - 28px));
+  height: min(900px, calc(100vh - 28px));
+  max-height: calc(100vh - 28px);
+  padding: 14px;
+}
+
+.run-report-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.run-report-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.run-report-identity strong {
+  overflow: hidden;
+  max-width: 420px;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-report-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.run-report-search,
+.run-report-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.run-report-search input {
+  width: 190px;
+}
+
+.run-report-search small {
+  min-width: 62px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.run-report-body {
+  overflow: auto;
+  padding: 4px 18px 24px 4px;
+}
+
+.run-report-body .research-markdown {
+  max-width: 900px;
+  margin: 0 auto;
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.run-report-body .research-markdown table {
+  width: 100%;
+}
+
+.markdown-search-hit {
+  color: inherit;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--warning, #f59e0b) 42%, transparent);
+}
+
+.markdown-search-hit.is-active-search-hit {
+  background: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* A saved chat bubble or review card this build cannot read. Shown rather than
+   dropped, so a conversation is never silently truncated. */
+.research-message-unreadable {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 8%, transparent);
+}
+
+.research-message-unreadable p {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
+.research-change-row.is-unreadable {
+  color: var(--text-muted);
+  opacity: 0.75;
+}
+
+.research-change-row.is-unreadable > span {
+  font-style: italic;
+}

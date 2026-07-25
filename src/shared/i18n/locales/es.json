@@ -2778,5 +2778,20 @@
   "Merge arbiter": "Árbitro de fusiones",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "Ayuda a resolver conflictos de fusión de Git tras la aprobación y después verifica la solución.",
   "Test & runtime oracle": "Oráculo de pruebas y ejecución",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Ejecuta auditorías acotadas de pruebas, ejecución, emuladores y aspectos visuales con los objetivos que apruebes."
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Ejecuta auditorías acotadas de pruebas, ejecución, emuladores y aspectos visuales con los objetivos que apruebes.",
+  "Job Report": "Informe del trabajo",
+  "Job report": "Informe del trabajo",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "Lee el acta de trabajo que generó este trabajo: qué cambió, qué verificó y qué vigilar.",
+  "Run {{runId}} · finished {{completed}}": "Ejecución {{runId}} · finalizada {{completed}}",
+  "Not recorded": "No registrado",
+  "Search in report": "Buscar en el informe",
+  "Copy": "Copiar",
+  "Writing the job report": "Redactando el informe del trabajo",
+  "The agent is reviewing what this run did. This takes a few seconds.": "El agente está revisando lo que hizo esta ejecución. Tarda unos segundos.",
+  "The job report could not be prepared": "No se pudo preparar el informe del trabajo",
+  "No job report yet": "Aún no hay informe del trabajo",
+  "Use Regenerate to write a report for this run.": "Usa Regenerar para redactar un informe de esta ejecución.",
+  "Unreadable card ({{kind}})": "Tarjeta ilegible ({{kind}})",
+  "Unreadable message": "Mensaje ilegible",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "Este mensaje fue escrito por otra versión de ArchiCode y no se puede mostrar. Se conserva intacto en el chat guardado."
 }

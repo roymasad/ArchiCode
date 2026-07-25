@@ -11,7 +11,7 @@ import { recordGraphChange } from "./storage/ledgers";
 import { addNote, deleteNote, updateNoteResolved } from "./storage/notes";
 import { readArtifactText } from "./storage/patches";
 import { hydrateProviderForUse, loadProject, saveFlow, saveFlows, updateNode, updateProjectMetadata, updateProjectSettings } from "./storage/projectStore";
-import { retryRun, runInternalConsoleCommand, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRunProfile, startRuntimeDebugRun } from "./storage/runEngine";
+import { retryRun, runInternalConsoleCommand, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun } from "./storage/runEngine";
 import { listRuntimeServices } from "./storage/runtimeServices";
 import { callResearchProvider, inferModelCapabilityProfile, resolvePhaseModelPolicy, type Provider, type ProviderTokenKind, type ResearchProviderContinuation } from "./providers";
 import { selectedSkillsPrompt } from "./skills";
@@ -47,7 +47,7 @@ import {
   researchChatScopeSchema,
   researchChatSessionSchema,
   researchCanvasActionSchema,
-  researchGraphChangeSetSchema,
+  strictResearchGraphChangeSetSchema,
   researchGraphOperationSchema,
   researchMemoryDeltaSchema,
   researchMemorySchema,
@@ -1474,7 +1474,7 @@ async function sendResearchChatMessageTurn(input: SendResearchChatMessageInput &
         isResearchChangeSetTool(providerToolName) || isResearchCanvasControlTool(providerToolName),
       validateFinalAnswer: (_candidateText) => {
         const legacyCandidateChangeSet = extractArchicodeResearch(_candidateText).response?.changeSet;
-        const capturedChangeSetResult = researchGraphChangeSetSchema
+        const capturedChangeSetResult = strictResearchGraphChangeSetSchema
           .omit({ id: true, createdAt: true })
           .safeParse(capturedChangeSet ?? legacyCandidateChangeSet);
         const hasCapturedChangeSet = capturedChangeSetResult.success && capturedChangeSetResult.data.operations.length > 0;
@@ -4155,7 +4155,8 @@ async function reviewResearchGraphChangeSet(input: {
 }
 
 function isBoundedGraphMutationRetry(operation: ResearchOperation): boolean {
-  return operation.kind !== "start-agent-run" &&
+  return operation.kind !== "unsupported-operation" &&
+    operation.kind !== "start-agent-run" &&
     operation.kind !== "start-run-profile" &&
     operation.kind !== "stop-runtime-service" &&
     operation.kind !== "restart-runtime-service" &&

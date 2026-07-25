@@ -1,6 +1,6 @@
 import { formatDateTime, formatNumber, formatTime } from "@renderer/i18n";
 import { t } from "@renderer/i18n";
-import { Bug, ChevronDown, CircleHelp, EyeOff, FileJson, PauseCircle, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
+import { Bug, ChevronDown, CircleHelp, EyeOff, FileJson, FileText, PauseCircle, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { llmPatchProposalSchema, type LlmPatchProposal, type LlmUsage, type ProjectBundle, type ProjectSettings, type Run, type RunEvidenceKind } from "@shared/schema";
@@ -16,6 +16,7 @@ import { codexLocalSandboxLabel, localProviderUsageUnavailableDetail } from "../
 import { matches as chordMatches } from "../utils/keybindings";
 import { explainRunPrompt } from "../utils/explainPrompts";
 import { ContextSizeIndicator } from "./ContextSizeIndicator";
+import { RunReportDialog } from "./RunReportDialog";
 import { Button, EmptyState, IconButton, StatusPill, TextArea, Tooltip } from "./ui";
 
 const queueWidthStoragePrefix = "archicode-run-queue-width";
@@ -53,6 +54,14 @@ function isGraphReviewOperation(operation: LlmPatchProposal["operations"][number
     : Object.entries(operation.patch).filter(([key]) => key !== "id");
   const bookkeepingFields = new Set(["stage", "flags", "todos", "attachments"]);
   return entries.some(([key]) => !bookkeepingFields.has(key));
+}
+
+// Every finished AI Implement or debug job offers its report, however it ended.
+// Only the toolbar discovery runs are left out. Mirrors isRunReportEligible in
+// src/main/storage/runReport.ts.
+function isReportableRun(run: Run): boolean {
+  if (run.status !== "succeeded" && run.status !== "failed" && run.status !== "cancelled") return false;
+  return run.purpose !== "build-discovery" && run.purpose !== "run-discovery";
 }
 
 function isActive(run: Run): boolean {
@@ -141,14 +150,6 @@ function runHeadline(run: Run, openQuestionCount = 0, runs: Run[] = []): string 
   if (isRunErrorResolved(run, runs)) return t("Run error resolved");
   const failure = runFailureDetails(run, runs);
   if (failure) return failure.title;
-  if (run.runProfileId) {
-    if (run.status === "needs-permission") return t("Run App needs approval");
-    if (run.status === "queued" || run.status === "preparing") return t("Run App waiting in queue");
-    if (run.status === "running" || run.status === "coding") return t("Launching Run App");
-    if (run.status === "succeeded") return t("Run App started");
-    if (run.status === "failed") return t("Run App failed");
-    if (run.status === "cancelled") return t("Run App cancelled");
-  }
   if (implementationFallbackReason(run) && run.status === "succeeded") return t("Completed with planning fallback");
   if (hasProblemNoSourceChanges(run)) return t("Run produced no code changes");
   if (run.status === "preparing") return t("Preparing the run");
@@ -169,21 +170,10 @@ function runHeadline(run: Run, openQuestionCount = 0, runs: Run[] = []): string 
 }
 
 function activeRunAgentTitle(run: Run): string | null {
-  if (run.runProfileId) return t("Run App");
   if (run.status === "debugging" || run.phase === "debugging") return pandoraAgent.title;
   if (run.purpose === "run-discovery") return null;
   if (run.status === "planning" || run.status === "coding" || run.phase === "planning" || run.phase === "coding") return gaiaAgent.title;
   return null;
-}
-
-function runAppStage(run: Run): { label: string; tone: RunStageTone; detail: string } {
-  if (run.status === "needs-permission") return { label: t("Run App"), tone: "warning", detail: t("approval needed") };
-  if (run.status === "queued" || run.status === "preparing") return { label: t("Run App"), tone: "neutral", detail: t("waiting") };
-  if (run.status === "running" || run.status === "coding") return { label: t("Run App"), tone: "accent", detail: t("launching") };
-  if (run.status === "succeeded") return { label: t("Run App"), tone: "success", detail: t("started") };
-  if (run.status === "failed") return { label: t("Run App"), tone: "danger", detail: t("failed") };
-  if (run.status === "cancelled") return { label: t("Run App"), tone: "danger", detail: t("cancelled") };
-  return { label: t("Run App"), tone: "neutral", detail: t(run.status) };
 }
 
 function runSummary(run: Run, runs: Run[] = []): string {
@@ -573,6 +563,7 @@ export function RunConsole() {
   const [guidanceEvidence, setGuidanceEvidence] = useState<RunEvidenceKind[]>([]);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
+  const [reportRunId, setReportRunId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [queueWidth, setQueueWidth] = useState(() => readStoredQueueWidth(rootPath));
   const [runDetailWidth, setRunDetailWidth] = useState(0);
@@ -597,15 +588,14 @@ export function RunConsole() {
   const selectedHasGeneratedPlan = selected ? runHasGeneratedPlan(selected, bundle?.artifacts ?? []) : false;
   const progressItems = selected ? runProgressItems(selected, 7) : [];
   const stageItems = selected
-    ? selected.runProfileId
-      ? [runAppStage(selected)]
-      : runStageItems(selected, {
-          planningReviewMode: bundle?.project.settings.planningReviewMode,
-          codeReviewMode: bundle?.project.settings.codeReviewMode
-        })
+    ? runStageItems(selected, {
+        planningReviewMode: bundle?.project.settings.planningReviewMode,
+        codeReviewMode: bundle?.project.settings.codeReviewMode
+      })
     : [];
   const selectedImplementationCounter = selected ? implementationCounter(selected) : null;
   const selectedSubject = selected ? runSubject(bundle, selected) : "";
+  const reportRun = reportRunId ? runs.find((run) => run.id === reportRunId) ?? null : null;
   const selectedContextIndicator = selected ? runContextIndicator(selected) : null;
   const selectedProvider = selected
     ? bundle?.project.settings.providers.find((provider) => provider.id === selected.providerId)
@@ -1029,6 +1019,14 @@ export function RunConsole() {
                     </span>
                   </Tooltip>
                 ) : null}
+                {isReportableRun(selected) ? (
+                  <Tooltip content={t("Read the statement of work this job produced: what it changed, what it verified, and what to watch.")}>
+                    <Button type="button" variant={selected.status === "succeeded" ? "primary" : undefined} onClick={() => setReportRunId(selected.id)}>
+                      <FileText size={16} />
+                      <span>{t("Job Report")}</span>
+                    </Button>
+                  </Tooltip>
+                ) : null}
                 {selected.planArtifactIds.length ? (
                   <Button
                     type="button"
@@ -1147,8 +1145,8 @@ export function RunConsole() {
               <small><b className="run-label-accent">{t("Subject")}</b>{selectedSubject}</small>
               <small><b className="run-label-accent">{t("Updated")}</b>{runLastUpdatedLabel(selected)}</small>
               {selected.status !== "awaiting-plan-review" ? <small><b className="run-label-success">{t("Status")}</b>{selectedPromptText ?? workflowSummary(selected, selectedOpenQuestionCount, runs)}</small> : null}
-              {!selected.runProfileId ? <small><b className="run-label-accent">{t("Effort")}</b>{runEffortLabel(selected)}</small> : null}
-              {!selected.runProfileId ? <small><b className="run-label-accent">{t("Cost")}</b>{runCostLabel(selected)}</small> : null}
+              <small><b className="run-label-accent">{t("Effort")}</b>{runEffortLabel(selected)}</small>
+              <small><b className="run-label-accent">{t("Cost")}</b>{runCostLabel(selected)}</small>
               {selected.mcp ? (
                 <small><b className={selected.mcp.decision === "allowed" ? "run-label-accent" : selected.mcp.decision === "pending" ? "run-label-warning" : undefined}>{t("MCP")}</b>{t("{{decision}}{{value2}}", { decision: selected.mcp.decision, value2: selected.mcp.pendingToolCall ? ` · pending ${selected.mcp.pendingToolCall.serverLabel}/${selected.mcp.pendingToolCall.toolName}` : selected.mcp.pendingServerIds.length ? ` · pending ${selected.mcp.pendingServerIds.join(", ")}` : "" })}</small>
               ) : null}
@@ -1180,6 +1178,14 @@ export function RunConsole() {
           </>
         </div>
       ) : null}
+
+      <RunReportDialog
+        open={Boolean(reportRun)}
+        onOpenChange={(open) => setReportRunId(open ? reportRunId : null)}
+        rootPath={rootPath}
+        run={reportRun}
+        subject={reportRun ? runSubject(bundle, reportRun) : ""}
+      />
     </div>
   );
 }

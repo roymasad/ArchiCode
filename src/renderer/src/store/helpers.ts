@@ -155,10 +155,6 @@ export function runInputKey(flowId: string, input: AgentRunInput): string {
   ].join("|");
 }
 
-export function runProfileKey(flowId: string, input: RunProfileInput): string {
-  return [flowId, "run-profile", input.profileId, input.targetId ?? ""].join("|");
-}
-
 export function isSameRunRequest(run: Run, flowId: string, input: AgentRunInput): boolean {
   return run.flowId === flowId &&
     (run.nodeId ?? "") === (input.nodeId ?? "") &&
@@ -169,12 +165,6 @@ export function isSameRunRequest(run: Run, flowId: string, input: AgentRunInput)
     (run.command ?? "") === (input.command?.trim() ?? "") &&
     (run.cwd ?? "") === (input.cwd?.trim() ?? "") &&
     run.promptSummary === input.promptSummary;
-}
-
-export function isSameRunProfileRequest(run: Run, flowId: string, input: RunProfileInput): boolean {
-  return run.flowId === flowId &&
-    run.runProfileId === input.profileId &&
-    (run.runTargetId ?? "") === (input.targetId ?? "");
 }
 
 export function runArtifactIds(run: Run): string[] {
@@ -265,41 +255,6 @@ export function createOptimisticRun(flowId: string, providerId: string, input: A
       { at: createdAt, stream: "system", text: "Preparing run context and plan artifact..." }
     ],
     runInstructions: "ArchiCode is preparing this run. It will update with the real queue entry shortly.",
-    createdAt
-  };
-}
-
-export function createOptimisticRunProfile(flowId: string, providerId: string, input: RunProfileInput): Run {
-  const createdAt = now();
-  return {
-    id: uid("pending-run"),
-    flowId,
-    providerId,
-    status: "queued",
-    phase: "coding",
-    effort: "high",
-    promptSummary: `Run app profile: ${input.profileId}`,
-    runProfileId: input.profileId,
-    runTargetId: input.targetId,
-    env: [],
-    permission: {
-      decision: "allowed",
-      reason: "Preparing run profile."
-    },
-    contextArtifacts: [],
-    planArtifactIds: [],
-    sourceDiffArtifactIds: [],
-    affectedNodeIds: [],
-    plannedCommands: [],
-    plannedAllowedRoots: [],
-    mcpToolCalls: [],
-    reviewDecisions: [],
-    todos: [
-      { id: uid("todo"), text: "Prepare run profile", status: "doing" }
-    ],
-    logs: [
-      { at: createdAt, stream: "system", text: "Run App scheduled. Preparing profile..." }
-    ],
     createdAt
   };
 }

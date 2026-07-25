@@ -1035,15 +1035,17 @@ describe("renderer UI system", () => {
     expect(store).toContain("Graph editing is locked while a run is active or waiting for review.");
   });
 
-  it("presents Run App profiles as runtime work instead of Gaia implementation", () => {
+  it("keeps Run App out of the queue entirely instead of labelling queue runs as Run App", () => {
     const consolePanel = readFileSync(resolve(repoRoot, "src/renderer/src/components/RunConsole.tsx"), "utf8");
     const researchPanel = readFileSync(resolve(repoRoot, "src/renderer/src/components/ResearchPanel.tsx"), "utf8");
 
-    expect(consolePanel).toContain('if (run.runProfileId) return t("Run App")');
-    expect(consolePanel).toContain("selected.runProfileId");
-    expect(consolePanel).toContain("runAppStage(selected)");
-    expect(researchPanel).toContain("const runAppRuns = recentRuns.filter((run) => Boolean(run.runProfileId))");
-    expect(researchPanel).toContain("This was a Run App lifecycle, not coding, build, or verification.");
+    // Run App launches are runtime services and never become queue runs, so
+    // nothing in the queue may present itself as a Run App lifecycle. The only
+    // runs still carrying runProfileId are runtime debug runs.
+    expect(consolePanel).not.toContain("runAppStage");
+    expect(consolePanel).not.toContain('return t("Run App")');
+    expect(researchPanel).not.toContain("This was a Run App lifecycle, not coding, build, or verification.");
+    expect(researchPanel).not.toContain("Boolean(run.runProfileId)");
     expect(researchPanel).toContain("Do not call it a graph change or implementation job.");
   });
 

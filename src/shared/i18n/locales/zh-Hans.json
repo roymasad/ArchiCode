@@ -2778,5 +2778,20 @@
   "Merge arbiter": "合并仲裁者",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "获批后协助解决 Git 合并冲突，并验证最终解决方案。",
   "Test & runtime oracle": "测试与运行时向导",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "使用你批准的目标执行范围明确的测试、运行时、模拟器和视觉审计。"
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "使用你批准的目标执行范围明确的测试、运行时、模拟器和视觉审计。",
+  "Job Report": "任务报告",
+  "Job report": "任务报告",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "查看此任务生成的工作说明：改动了什么、验证了什么，以及需要注意什么。",
+  "Run {{runId}} · finished {{completed}}": "运行 {{runId}} · 完成于 {{completed}}",
+  "Not recorded": "未记录",
+  "Search in report": "在报告中搜索",
+  "Copy": "复制",
+  "Writing the job report": "正在撰写任务报告",
+  "The agent is reviewing what this run did. This takes a few seconds.": "智能体正在梳理本次运行做了什么，这需要几秒钟。",
+  "The job report could not be prepared": "无法生成任务报告",
+  "No job report yet": "尚无任务报告",
+  "Use Regenerate to write a report for this run.": "点击“重新生成”即可为本次运行撰写报告。",
+  "Unreadable card ({{kind}})": "无法读取的卡片 ({{kind}})",
+  "Unreadable message": "无法读取的消息",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "此消息由其他版本的 ArchiCode 写入，无法显示。它已原样保留在已保存的对话中。"
 }

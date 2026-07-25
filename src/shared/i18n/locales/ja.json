@@ -2778,5 +2778,20 @@
   "Merge arbiter": "マージ調停者",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "承認後に Git マージ競合の解決を支援し、その結果を検証します。",
   "Test & runtime oracle": "テストとランタイムの案内役",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "承認された対象を使い、範囲を限定したテスト、ランタイム、エミュレーター、視覚監査を実行します。"
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "承認された対象を使い、範囲を限定したテスト、ランタイム、エミュレーター、視覚監査を実行します。",
+  "Job Report": "ジョブレポート",
+  "Job report": "ジョブレポート",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "このジョブが作成した作業報告書を読みます。変更点、検証内容、注意点がわかります。",
+  "Run {{runId}} · finished {{completed}}": "実行 {{runId}} · 完了 {{completed}}",
+  "Not recorded": "記録なし",
+  "Search in report": "レポート内を検索",
+  "Copy": "コピー",
+  "Writing the job report": "ジョブレポートを作成中",
+  "The agent is reviewing what this run did. This takes a few seconds.": "エージェントがこの実行の内容を確認しています。数秒かかります。",
+  "The job report could not be prepared": "ジョブレポートを作成できませんでした",
+  "No job report yet": "ジョブレポートはまだありません",
+  "Use Regenerate to write a report for this run.": "「再生成」を使うと、この実行のレポートを作成できます。",
+  "Unreadable card ({{kind}})": "読み取れないカード ({{kind}})",
+  "Unreadable message": "読み取れないメッセージ",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "このメッセージは別のバージョンの ArchiCode で作成されたため表示できません。保存されたチャットにそのまま残っています。"
 }

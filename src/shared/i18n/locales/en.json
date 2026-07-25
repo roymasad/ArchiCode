@@ -2778,5 +2778,20 @@
   "Merge arbiter": "Merge arbiter",
   "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.": "Helps resolve Git merge conflicts after approval, then verifies the resulting resolution.",
   "Test & runtime oracle": "Test & runtime oracle",
-  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Runs bounded test, runtime, emulator, and visual audits using the targets you approve."
+  "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.": "Runs bounded test, runtime, emulator, and visual audits using the targets you approve.",
+  "Job Report": "Job Report",
+  "Job report": "Job report",
+  "Read the statement of work this job produced: what it changed, what it verified, and what to watch.": "Read the statement of work this job produced: what it changed, what it verified, and what to watch.",
+  "Run {{runId}} · finished {{completed}}": "Run {{runId}} · finished {{completed}}",
+  "Not recorded": "Not recorded",
+  "Search in report": "Search in report",
+  "Copy": "Copy",
+  "Writing the job report": "Writing the job report",
+  "The agent is reviewing what this run did. This takes a few seconds.": "The agent is reviewing what this run did. This takes a few seconds.",
+  "The job report could not be prepared": "The job report could not be prepared",
+  "No job report yet": "No job report yet",
+  "Use Regenerate to write a report for this run.": "Use Regenerate to write a report for this run.",
+  "Unreadable card ({{kind}})": "Unreadable card ({{kind}})",
+  "Unreadable message": "Unreadable message",
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched."
 }

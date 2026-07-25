@@ -175,6 +175,12 @@ export function normalizeResearchSubflowFlowIds(operations: ResearchOperation[])
 }
 
 export async function applyResearchOperation(projectRoot: string, operation: ResearchOperation): Promise<string | undefined> {
+  // A card this build could not read has no action behind it. Fail loudly:
+  // the chain below is an if/else, so falling through would return undefined
+  // and the caller would record the placeholder as "Applied successfully."
+  if (operation.kind === "unsupported-operation") {
+    throw new Error(`${operation.reason} (original kind: ${operation.originalKind})`);
+  }
   if (operation.kind === "update-project") {
     await updateProjectMetadata(projectRoot, operation.patch);
   } else if (operation.kind === "create-flow") {

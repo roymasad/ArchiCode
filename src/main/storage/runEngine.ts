@@ -26,7 +26,7 @@ import {
   patchReviewRecordSchema,
   projectBundleSchema,
   projectSchema,
-  researchGraphChangeSetSchema,
+  strictResearchGraphChangeSetSchema,
   runtimeServiceSchema,
   runScopeSchema,
   runTargetProfileSchema,
@@ -202,6 +202,7 @@ import {
   truncateLogText,
   writeRun
 } from "./runLogs";
+import { writeFinalizedRunReport } from "./runReport";
 
 
 import {
@@ -268,8 +269,6 @@ import {
   restoreDirectDeletionsRequiringPermission,
   updatePatchArtifactStatus
 } from "./patches";
-
-
 
 
 registerAllMicroRunAgents();
@@ -516,8 +515,6 @@ async function runWasCancelled(projectRoot: string, runId: string): Promise<bool
   const latest = await readRun(projectRoot, runId).catch(() => null);
   return latest?.status === "cancelled";
 }
-
-
 
 export type ProviderCommandResult = {
   command: string;
@@ -1112,6 +1109,11 @@ async function finalizeTerminalRun(projectRoot: string, run: Run, fallbackInstru
   await updateRunNodeOutcome(projectRoot, outcomeBundle, finalized, verificationFailures.length > 0);
   await writeRunCompletionNote(projectRoot, bundle, finalized, instructions);
   await writeLlmHandoffNotes(projectRoot, bundle, finalized, instructions);
+  // Every finished implementation job leaves a statement of work behind, so the
+  // queue card can offer it and chat agents can read the outcome later. The
+  // model-authored narrative replaces this record when the report is opened.
+  const reportArtifactId = await writeFinalizedRunReport(projectRoot, finalized);
+  if (reportArtifactId) finalized = runSchema.parse({ ...finalized, reportArtifactId });
   return finalized;
 }
 
@@ -2842,127 +2844,6 @@ async function startAgentRunUnlocked(input: StartAgentRunInput): Promise<{ bundl
   return { bundle: await loadProject(input.projectRoot), runId: run.id };
 }
 
-export async function startRunProfile(input: {
-  projectRoot: string;
-  flowId: string;
-  providerId: string;
-  profileId: string;
-  targetId?: string;
-  allowShell?: boolean;
-  reusableApproval?: boolean;
-}): Promise<{ bundle: ProjectBundle; runId: string }> {
-  return withRunCreationLock(input.projectRoot, () => startRunProfileUnlocked(input));
-}
-
-async function startRunProfileUnlocked(input: {
-  projectRoot: string;
-  flowId: string;
-  providerId: string;
-  profileId: string;
-  targetId?: string;
-  allowShell?: boolean;
-  reusableApproval?: boolean;
-}): Promise<{ bundle: ProjectBundle; runId: string }> {
-  const bundle = await loadProject(input.projectRoot);
-  assertNoActiveRunLane(bundle, "starting another run profile");
-  const provider = bundle.project.settings.providers.find((item) => item.id === input.providerId);
-  const profile = bundle.project.settings.runTargetProfiles.find((item) => item.id === input.profileId);
-  if (!provider) {
-    throw new Error(`Provider ${input.providerId} was not found. Choose a configured provider before running.`);
-  }
-  if (!profile) {
-    throw new Error(`Run target ${input.profileId} was not found. Configure run targets in Settings.`);
-  }
-
-  const commands = runProfileLaunchCommands(profile);
-  const cwdInfo = await resolveProfileCwd(input.projectRoot, profile.cwd);
-  const reusablePolicy = commandAllowedBySettings(bundle.project.settings, profile.runCommand, cwdInfo.cwd);
-  const risk = profileRisk(profile);
-  const needsPermission = Boolean(!reusablePolicy && !input.allowShell && !commandsAutoApproved(bundle.project.settings, risk ?? "low", profile.runCommand));
-  const primaryCommand = profile.runCommand;
-  const scope = await evaluateFilesystemScope(input.projectRoot, bundle.project.settings, primaryCommand, cwdInfo.cwd, risk ?? "low");
-  const scopeDenied = !scope.allowed;
-  const context = await buildContext(input.projectRoot, input.flowId, undefined, input.providerId);
-  const runId = id("run");
-  const planArtifact = await writeRunPlanArtifact(input.projectRoot, {
-    runId,
-    flowId: input.flowId,
-    promptSummary: `Run app profile: ${profile.label}`,
-    providerId: input.providerId,
-    plannedCommands: commands,
-    plannedAllowedRoots: [input.projectRoot, ...bundle.project.settings.filesystem.allowedRoots],
-    scope
-  });
-  const reusablePolicyId = input.reusableApproval ? id("policy") : undefined;
-
-  const run = runSchema.parse({
-    id: runId,
-    flowId: input.flowId,
-    providerId: input.providerId,
-    status: scopeDenied ? "failed" : needsPermission ? "needs-permission" : "queued",
-    phase: scopeDenied ? "complete" : "coding",
-    promptSummary: `Run app profile: ${profile.label}`,
-    command: profile.runCommand,
-    runProfileId: profile.id,
-    runTargetId: input.targetId,
-    cwd: cwdInfo.cwd,
-    risk,
-    filesystemScope: {
-      policy: scope.policy,
-      cwd: scope.cwd,
-      allowedRoots: scope.allowedRoots,
-      violations: scope.violations
-    },
-    permission: {
-      decision: scopeDenied ? "denied" : needsPermission ? "pending" : "allowed",
-      reusablePolicyId,
-      reason: scopeDenied
-        ? `Filesystem scope denied: ${scope.violations.join(" ")}`
-        : needsPermission
-          ? `Run profile "${profile.label}" needs approval before it can launch targets or run app commands.`
-          : reusablePolicy
-            ? `Allowed by reusable policy ${reusablePolicy.id}.`
-            : "Allowed for this run profile."
-    },
-    contextSummary: context.summary,
-    contextArtifacts: [...context.artifacts.map((artifact) => artifact.id), planArtifact.id],
-    planArtifactIds: [planArtifact.id],
-    affectedNodeIds: [],
-    plannedCommands: commands,
-    plannedAllowedRoots: [cwdInfo.cwd, input.projectRoot, ...bundle.project.settings.filesystem.allowedRoots],
-    todos: [
-      { id: id("todo"), text: "Collect relevant JSON project context", status: "done" },
-      { id: id("todo"), text: "Create run profile plan", status: "done" },
-      { id: id("todo"), text: `Run ${profile.label}`, status: needsPermission || scopeDenied ? "blocked" : "doing" }
-    ],
-    logs: [
-      { at: iso(), stream: "system", text: `Prepared context (${context.text.length} characters).` },
-      { at: iso(), stream: "system", text: `Plan artifact: ${planArtifact.path}` },
-      { at: iso(), stream: "system", text: scopeDenied ? `Blocked by filesystem scope: ${scope.violations.join(" ")}` : needsPermission ? "Waiting for run profile approval." : "Queued." }
-    ],
-    createdAt: iso()
-  });
-
-  await writeRun(input.projectRoot, scopeDenied ? await finalizeTerminalRun(input.projectRoot, run, run.permission.reason ?? "Run profile blocked.") : run);
-  if (input.reusableApproval && reusablePolicyId && !reusablePolicy) {
-    await addReusableShellPolicy(input.projectRoot, {
-      id: reusablePolicyId,
-      command: profile.runCommand,
-      cwd: cwdInfo.cwd,
-      env: [],
-      risk: risk ?? "low",
-      filesystemPolicy: bundle.project.settings.filesystem.policy,
-      allowedRoots: bundle.project.settings.filesystem.allowedRoots,
-      reusable: true,
-      createdAt: iso()
-    });
-  }
-  if (!needsPermission && !scopeDenied) {
-    void scheduleNextQueuedJob(input.projectRoot);
-  }
-  return { bundle: await loadProject(input.projectRoot), runId: run.id };
-}
-
 async function resolvePendingSourceReview(
   projectRoot: string,
   run: Run,
@@ -3965,89 +3846,6 @@ async function startCodingRetry(projectRoot: string, run: Run, guidance?: RunGui
   return { bundle: await loadProject(projectRoot), runId: run.id };
 }
 
-async function startRunProfileRetry(projectRoot: string, run: Run): Promise<{ bundle: ProjectBundle; runId: string }> {
-  const bundle = await loadProject(projectRoot);
-  const provider = bundle.project.settings.providers.find((item) => item.id === run.providerId);
-  const profile = bundle.project.settings.runTargetProfiles.find((item) => item.id === run.runProfileId);
-  if (!provider) {
-    throw new Error(`Provider ${run.providerId} was not found. Choose a configured provider before running.`);
-  }
-  if (!profile) {
-    throw new Error(`Run target ${run.runProfileId} was not found. Configure run targets in Settings.`);
-  }
-
-  const commands = runProfileLaunchCommands(profile);
-  const cwdInfo = await resolveProfileCwd(projectRoot, profile.cwd);
-  const reusablePolicy = commandAllowedBySettings(bundle.project.settings, profile.runCommand, cwdInfo.cwd);
-  const risk = profileRisk(profile);
-  const needsPermission = Boolean(!reusablePolicy && run.permission.decision !== "allowed" && !commandsAutoApproved(bundle.project.settings, risk ?? "low", profile.runCommand));
-  const scope = await evaluateFilesystemScope(projectRoot, bundle.project.settings, profile.runCommand, cwdInfo.cwd, risk ?? "low");
-  const scopeDenied = !scope.allowed;
-  const context = await buildContext(projectRoot, run.flowId, undefined, run.providerId);
-  const planArtifact = await writeRunPlanArtifact(projectRoot, {
-    runId: run.id,
-    flowId: run.flowId,
-    promptSummary: run.promptSummary,
-    providerId: run.providerId,
-    plannedCommands: commands,
-    plannedAllowedRoots: [projectRoot, ...bundle.project.settings.filesystem.allowedRoots],
-    scope
-  });
-  const createdAt = iso();
-  const retry = buildRetryRun(run, {
-    status: scopeDenied ? "failed" : needsPermission ? "needs-permission" : "queued",
-    phase: scopeDenied ? "complete" : "coding",
-    command: profile.runCommand,
-    runProfileId: profile.id,
-    runTargetId: run.runTargetId,
-    cwd: cwdInfo.cwd,
-    risk,
-    filesystemScope: {
-      policy: scope.policy,
-      cwd: scope.cwd,
-      allowedRoots: scope.allowedRoots,
-      violations: scope.violations
-    },
-    permission: {
-      decision: scopeDenied ? "denied" : needsPermission ? "pending" : "allowed",
-      reusablePolicyId: reusablePolicy?.id ?? run.permission.reusablePolicyId,
-      reason: scopeDenied
-        ? `Filesystem scope denied: ${scope.violations.join(" ")}`
-        : needsPermission
-          ? `Run profile "${profile.label}" needs approval before retry can resume.`
-          : reusablePolicy
-            ? `Allowed by reusable policy ${reusablePolicy.id}.`
-            : "Allowed to retry this run profile."
-    },
-    contextSummary: context.summary,
-    contextArtifacts: uniqueIds([...run.contextArtifacts, ...context.artifacts.map((artifact) => artifact.id), planArtifact.id]),
-    planArtifactIds: uniqueIds([planArtifact.id, ...run.planArtifactIds]),
-    plannedCommands: uniqueIds([...commands, ...run.plannedCommands]),
-    plannedAllowedRoots: uniqueIds([cwdInfo.cwd, projectRoot, ...bundle.project.settings.filesystem.allowedRoots, ...run.plannedAllowedRoots]),
-    todos: [
-      { id: id("todo"), text: "Refresh run profile context", status: "done" },
-      { id: id("todo"), text: `Run ${profile.label}`, status: needsPermission || scopeDenied ? "blocked" : "doing" }
-    ],
-    logs: [
-      ...run.logs,
-      { at: createdAt, stream: "system", text: "Retrying this run profile in the same queue entry." },
-      { at: createdAt, stream: "system", text: `Prepared context (${context.text.length} characters).` },
-      { at: createdAt, stream: "system", text: `Plan artifact: ${planArtifact.path}` },
-      { at: createdAt, stream: "system", text: scopeDenied ? `Blocked by filesystem scope: ${scope.violations.join(" ")}` : needsPermission ? "Waiting for run profile approval." : "Queued." }
-    ],
-    runInstructions: scopeDenied
-      ? `Run profile retry blocked by filesystem scope: ${scope.violations.join(" ")}`
-      : needsPermission
-        ? "Approve the run profile command to retry this run."
-        : "Retry queued in the same run.",
-    completedAt: scopeDenied ? createdAt : undefined
-  });
-
-  await writeRun(projectRoot, scopeDenied ? await finalizeTerminalRun(projectRoot, retry, retry.runInstructions ?? "Run profile retry blocked.") : retry);
-  if (!needsPermission && !scopeDenied) void scheduleNextQueuedJob(projectRoot);
-  return { bundle: await loadProject(projectRoot), runId: run.id };
-}
-
 async function startFreshRetry(projectRoot: string, run: Run, guidance?: RunGuidance): Promise<{ bundle: ProjectBundle; runId: string }> {
   const bundle = await loadProject(projectRoot);
   const provider = bundle.project.settings.providers.find((item) => item.id === run.providerId);
@@ -4162,9 +3960,6 @@ export async function retryRun(projectRoot: string, runId: string, guidanceInput
   const run = await retryResumeSourceRun(projectRoot, requestedRun);
   assertNoActiveRunLane(await loadProject(projectRoot), "retrying or resuming another run", run.id);
   const guidance = normalizeGuidance(guidanceInput);
-  if (run.runProfileId) {
-    return startRunProfileRetry(projectRoot, run);
-  }
   const resumePhase = inferRetryResumePhase(run);
   if (resumePhase === "replan") {
     return startReplanRetry(projectRoot, run, guidance);
@@ -5762,7 +5557,7 @@ export async function executeRunSubagentTool(
     const output = result.output as PicassoGraphOutput | undefined;
     const changeSet = output?.graphChangeSet as { summary?: unknown; operations?: unknown } | undefined;
     if (changeSet && typeof changeSet.summary === "string" && Array.isArray(changeSet.operations) && changeSet.operations.length) {
-      const validatedChangeSet = researchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse({
+      const validatedChangeSet = strictResearchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse({
         summary: changeSet.summary,
         operations: changeSet.operations
       });

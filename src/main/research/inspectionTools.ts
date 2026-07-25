@@ -823,7 +823,7 @@ export function researchProjectFileTools(): ProviderMcpTool[] {
       serverId: RESEARCH_PROJECT_FILE_SERVER_ID,
       serverLabel: "Project Files",
       toolName: "list_runs",
-      description: "List recent ArchiCode queue runs, including status, phase, todos, planned commands, and artifact ids.",
+      description: "List recent ArchiCode queue runs, including status, phase, todos, planned commands, artifact ids, and reportArtifactId (the finished run's job report).",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -838,7 +838,7 @@ export function researchProjectFileTools(): ProviderMcpTool[] {
       serverId: RESEARCH_PROJECT_FILE_SERVER_ID,
       serverLabel: "Project Files",
       toolName: "read_run",
-      description: "Read one ArchiCode run with logs, todos, planned commands, traces, plan artifact ids, and produced artifact ids.",
+      description: "Read one ArchiCode run with logs, todos, planned commands, traces, plan artifact ids, and produced artifact ids. Finished runs carry reportArtifactId: read that artifact for the job report instead of reconstructing the outcome from logs.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -854,7 +854,7 @@ export function researchProjectFileTools(): ProviderMcpTool[] {
       serverId: RESEARCH_PROJECT_FILE_SERVER_ID,
       serverLabel: "Project Files",
       toolName: "read_artifact",
-      description: "Read a known ArchiCode artifact by artifact id or artifact path. Use this for run plans, traces, diffs, and generated reports.",
+      description: "Read a known ArchiCode artifact by artifact id or artifact path. Use this for run plans, traces, diffs, and job reports (type `run-report`, the statement of work a finished run produced).",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -2038,6 +2038,7 @@ export async function researchToolListRuns(projectRoot: string, args: Record<str
       planArtifactIds: run.planArtifactIds,
       contextArtifacts: run.contextArtifacts,
       sourceDiffArtifactIds: run.sourceDiffArtifactIds,
+      reportArtifactId: run.reportArtifactId,
       artifactIds: bundle.artifacts.filter((artifact) => artifact.runId === run.id).map((artifact) => artifact.id),
       latestLogs: run.logs.slice(-8),
       createdAt: run.createdAt,

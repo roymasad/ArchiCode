@@ -369,7 +369,7 @@ export const shellPolicySchema = z.object({
 
 export const artifactSchema = z.object({
   id: z.string(),
-  type: z.enum(["summary", "diff", "log", "attachment", "screenshot", "instructions", "generated-file", "chat-artifact", "context-manifest", "memory", "plan"]),
+  type: z.enum(["summary", "diff", "log", "attachment", "screenshot", "instructions", "generated-file", "chat-artifact", "context-manifest", "memory", "plan", "run-report"]),
   title: z.string(),
   path: z.string(),
   nodeId: z.string().optional(),
@@ -1357,6 +1357,10 @@ export const runSchema = z.object({
   contextArtifacts: z.array(z.string()).default([]),
   planArtifactIds: z.array(z.string()).default([]),
   sourceDiffArtifactIds: z.array(z.string()).default([]),
+  // Statement-of-work report written once the run reaches a terminal state.
+  // Held as a dedicated field (not just an artifact with a matching runId) so
+  // the queue card, the report page, and chat agents can find it in one hop.
+  reportArtifactId: z.string().optional(),
   // Snapshot the deterministic architecture violations that existed before
   // this source-changing run began. Retries inherit it so an unfixed policy
   // failure cannot become part of a newer global baseline and pass later.
@@ -2219,10 +2223,61 @@ export const researchGraphOperationKinds = researchGraphOperationSchema.options.
   (operationSchema) => operationSchema.shape.kind.value
 ) as Array<z.infer<typeof researchGraphOperationSchema>["kind"]>;
 
-export const researchGraphChangeSetSchema = z.object({
+// A saved card this build cannot read — written by a different app version, or
+// an operation kind that has since been retired. It exists so one unreadable
+// card degrades to a visible placeholder instead of failing its message, which
+// would drop the entire saved conversation on load. `raw` keeps the original
+// JSON so re-saving the chat never destroys what we could not parse.
+export const unsupportedResearchOperationSchema = z.object({
+  kind: z.literal("unsupported-operation"),
+  originalKind: z.string().default("unknown"),
+  reason: z.string().default("This card was written by a different version of ArchiCode."),
+  raw: z.string().optional()
+});
+
+function describeUnsupportedOperation(input: unknown): z.infer<typeof unsupportedResearchOperationSchema> {
+  const originalKind = input && typeof input === "object" && typeof (input as { kind?: unknown }).kind === "string"
+    ? (input as { kind: string }).kind
+    : "unknown";
+  let raw: string | undefined;
+  try {
+    raw = JSON.stringify(input);
+  } catch {
+    raw = undefined;
+  }
+  return {
+    kind: "unsupported-operation",
+    originalKind,
+    reason: "This card was written by a different version of ArchiCode and cannot be applied here.",
+    raw
+  };
+}
+
+/**
+ * Parse boundary for a persisted review card. Producers still validate against
+ * the strict union; only reads are tolerant.
+ */
+export const researchChangeSetOperationSchema = z.union([
+  researchGraphOperationSchema,
+  unsupportedResearchOperationSchema
+]);
+
+// Producers (the chat agent, Picasso) must be held to the strict union: a
+// malformed proposal is rejected and resubmitted, never degraded. Only the
+// persisted-read path is tolerant.
+export const strictResearchGraphChangeSetSchema = z.object({
   id: z.string(),
   summary: z.string(),
   operations: z.array(researchGraphOperationSchema).default([]),
+  createdAt: z.string(),
+  reviewedAt: z.string().optional(),
+  supersededAt: z.string().optional()
+});
+
+export const researchGraphChangeSetSchema = z.object({
+  id: z.string(),
+  summary: z.string(),
+  operations: z.array(researchChangeSetOperationSchema).default([]),
   createdAt: z.string(),
   reviewedAt: z.string().optional(),
   // Set when a newer proposal in the same session replaced this still-unreviewed
@@ -2542,6 +2597,9 @@ export const researchCanvasActionSchema = z.object({
 export const researchChatMessageSchema = z.object({
   id: z.string(),
   role: z.enum(["user", "assistant", "system"]),
+  /** Set when this bubble could not be parsed; `unreadableRaw` holds the original JSON. */
+  unreadable: z.boolean().optional(),
+  unreadableRaw: z.string().optional(),
   /** Identifies which conversational surface produced the persisted bubble. */
   delivery: z.enum(["classical", "realtime", "background-research"]).optional(),
   content: z.string(),
@@ -2716,6 +2774,9 @@ export type DebugIncident = z.infer<typeof debugIncidentSchema>;
 export type Run = z.infer<typeof runSchema>;
 export type RunPhase = z.infer<typeof runPhaseSchema>;
 export type Artifact = z.infer<typeof artifactSchema>;
+// A run's end-of-job statement of work: the `run-report` artifact plus its
+// markdown body, which the report page renders and agents read back later.
+export type RunReport = { artifact: Artifact; text: string };
 export type ContextMemoryRecord = z.infer<typeof contextMemoryRecordSchema>;
 export type ContextManifest = z.infer<typeof contextManifestSchema>;
 export type GraphChangeRecord = z.infer<typeof graphChangeRecordSchema>;
@@ -2745,6 +2806,7 @@ export type ResearchMessageNodeReference = z.infer<typeof researchMessageNodeRef
 export type ResearchCanvasViewportAction = z.infer<typeof researchCanvasViewportActionSchema>;
 export type ResearchCanvasAction = z.infer<typeof researchCanvasActionSchema>;
 export type ResearchGraphChangeSet = z.infer<typeof researchGraphChangeSetSchema>;
+export type ResearchChangeSetOperation = z.infer<typeof researchChangeSetOperationSchema>;
 export type ResearchGraphOperation = z.infer<typeof researchGraphOperationSchema>;
 export type ResearchMemory = z.infer<typeof researchMemorySchema>;
 export type ResearchMemoryDelta = z.infer<typeof researchMemoryDeltaSchema>;
@@ -2754,6 +2816,53 @@ export type ResearchGoalCheckpointInput = z.input<typeof researchGoalCheckpointI
 export type ResearchOrchestration = z.infer<typeof researchOrchestrationSchema>;
 export type ResearchChatMessage = z.infer<typeof researchChatMessageSchema>;
 export type ResearchChatSession = z.infer<typeof researchChatSessionSchema>;
+
+// ---------------------------------------------------------------------------
+// Reading saved chats.
+//
+// Everything above is what this build produces, and it stays strict: a bug that
+// builds a malformed message or card must fail loudly rather than be quietly
+// rewritten and saved over the user's data.
+//
+// The schemas below are used only when loading chats written earlier, possibly
+// by another version. There, strictness is the wrong trade: one field this
+// build cannot read used to fail its message, which failed the whole session,
+// which dropped the entire conversation on load — silently, and permanently
+// after the next two saves. So a read degrades the smallest unit it can (one
+// card, else one bubble) into a visible placeholder and keeps the original JSON
+// alongside it, and the conversation survives intact.
+// ---------------------------------------------------------------------------
+
+const storedResearchChangeSetOperationSchema = researchChangeSetOperationSchema
+  .catch((ctx) => describeUnsupportedOperation(ctx.input));
+
+const storedResearchGraphChangeSetSchema = researchGraphChangeSetSchema.extend({
+  operations: z.array(storedResearchChangeSetOperationSchema).default([])
+});
+
+const storedResearchChatMessageSchema = researchChatMessageSchema
+  .extend({ changeSet: storedResearchGraphChangeSetSchema.optional() })
+  .catch((ctx) => {
+    const input = (ctx.input ?? {}) as Record<string, unknown>;
+    let unreadableRaw: string | undefined;
+    try {
+      unreadableRaw = JSON.stringify(ctx.input);
+    } catch {
+      unreadableRaw = undefined;
+    }
+    return researchChatMessageSchema.parse({
+      id: typeof input.id === "string" && input.id ? input.id : `unreadable-${Math.random().toString(36).slice(2, 10)}`,
+      role: input.role === "user" || input.role === "system" ? input.role : "assistant",
+      content: "",
+      createdAt: typeof input.createdAt === "string" ? input.createdAt : new Date(0).toISOString(),
+      unreadable: true,
+      unreadableRaw
+    });
+  });
+
+export const storedResearchChatSessionSchema = researchChatSessionSchema.extend({
+  messages: z.array(storedResearchChatMessageSchema).default([])
+});
 export type ResearchChatResponse = z.infer<typeof researchChatResponseSchema>;
 export type ResearchGraphChangeDecision = z.infer<typeof researchGraphChangeDecisionSchema>;
 export type ResearchGraphChangeResult = z.infer<typeof researchGraphChangeResultSchema>;

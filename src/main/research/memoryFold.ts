@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProjectBundle, ProjectSettings, ResearchChatMessage, ResearchChatScope, ResearchChatSession, ResearchGoalCheckpointInput, ResearchGoalStartInput, ResearchGraphChangeResult, ResearchMemory, ResearchMemoryDelta, ResearchOrchestration } from "../../shared/schema";
-import { researchChatSessionSchema, researchGoalCheckpointInputSchema, researchGoalStartInputSchema, researchGraphChangeSetSchema, researchMemoryDeltaSchema, researchMemorySchema, researchOrchestrationSchema } from "../../shared/schema";
+import { researchChatSessionSchema, researchGoalCheckpointInputSchema, researchGoalStartInputSchema, strictResearchGraphChangeSetSchema, researchMemoryDeltaSchema, researchMemorySchema, researchOrchestrationSchema } from "../../shared/schema";
 import { extractResearchMemoryDelta } from "../../shared/researchExtraction";
 import { researchChangeSetCategory } from "../../shared/researchChangeSetSemantics";
 import { callResearchProvider, researchHistoryWindowStart } from "../providers";
@@ -91,7 +91,7 @@ export async function compactResearchMemoryIfNeeded(
 export function buildResearchTurnChangeSet(captured: unknown, envelope: unknown, bundle: ProjectBundle): ResearchChangeSet | undefined {
   const source = captured !== undefined ? captured : envelope;
   if (!source || typeof source !== "object") return undefined;
-  const validated = researchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse(source);
+  const validated = strictResearchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse(source);
   if (!validated.success || !validated.data.operations.length) return undefined;
   return {
     ...validated.data,

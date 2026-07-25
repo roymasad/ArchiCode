@@ -109,7 +109,7 @@ export async function callCodexLocal(provider: Provider, contextText: string, pr
       ];
 
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
     orchestratorSystemInstructions(),
     "",
@@ -436,7 +436,7 @@ export async function callClaudeLocal(provider: Provider, contextText: string, p
         ];
 
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
     orchestratorSystemInstructions(),
     "",
@@ -581,7 +581,7 @@ export async function callOpenCodeLocal(provider: Provider, contextText: string,
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const args = buildOpenCodeLocalArgs(provider, options);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
         orchestratorSystemInstructions(),
         "",
@@ -670,7 +670,7 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
         orchestratorSystemInstructions(),
         "",
@@ -886,7 +886,7 @@ export async function callKimiLocal(provider: Provider, contextText: string, pro
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
         orchestratorSystemInstructions(),
         "",
@@ -1100,7 +1100,7 @@ export async function callGrokLocal(provider: Provider, contextText: string, pro
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
         orchestratorSystemInstructions(),
         "",

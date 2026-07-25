@@ -1,4 +1,4 @@
-import type { ArchicodeNode, Flow, FlowEdge, ResearchGraphOperation } from "@shared/schema";
+import type { ArchicodeNode, Flow, FlowEdge, ResearchChangeSetOperation, ResearchGraphOperation } from "@shared/schema";
 import { placeCreatedResearchNodes } from "../../../shared/researchCreatedNodeLayout";
 
 export type GraphPreviewChangeKind = "added" | "modified" | "removed";
@@ -11,12 +11,12 @@ export type FlowGraphPreview = {
   stats: { added: number; modified: number; removed: number };
 };
 
-export function proposedFlowsForGraphPreview(operations: ResearchGraphOperation[]): Flow[] {
+export function proposedFlowsForGraphPreview(operations: ResearchChangeSetOperation[]): Flow[] {
   return operations.flatMap((operation) => operation.kind === "create-flow" ? [operation.flow] : []);
 }
 
 /** Returns the flowId a research graph operation is scoped to, or null for project/global operations. */
-export function operationFlowId(operation: ResearchGraphOperation): string | null {
+export function operationFlowId(operation: ResearchChangeSetOperation): string | null {
   if (operation.kind === "create-flow") return operation.flow.id;
   if (
     operation.kind === "update-flow" ||
@@ -136,7 +136,7 @@ function nextPhantomId(): string {
  * graph. Used to render a read-only ghost overlay on the canvas — never mutates state
  * and doesn't touch the store.
  */
-export function buildFlowGraphPreview(flow: Flow, operations: ResearchGraphOperation[]): FlowGraphPreview {
+export function buildFlowGraphPreview(flow: Flow, operations: ResearchChangeSetOperation[]): FlowGraphPreview {
   const nodeStates = new Map<string, GraphPreviewChangeKind>();
   const edgeStates = new Map<string, GraphPreviewChangeKind>();
   const phantomNodes: ArchicodeNode[] = [];

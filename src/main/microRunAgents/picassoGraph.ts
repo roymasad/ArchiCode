@@ -4,7 +4,7 @@ import {
   graphReconciliationInputSchema,
   isProductionApproved,
   picassoGraphInputSchema,
-  researchGraphChangeSetSchema,
+  strictResearchGraphChangeSetSchema,
   type GraphReconciliationInput,
   type ArchicodeNode,
   type Flow,
@@ -806,7 +806,7 @@ function validatePicassoBatch(
 ): ResearchGraphOperation[] {
   const visualShapeRepairCount = args.operations.reduce<number>((count, operation) => count + countPicassoVisualShapeRepairs(operation), 0);
   const normalizedOperations = args.operations.map((operation) => normalizePicassoGraphOperation(operation, task.scope?.flowId));
-  const validated = researchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse({
+  const validated = strictResearchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse({
     summary: args.summary,
     operations: normalizedOperations
   });
@@ -1032,7 +1032,7 @@ function validateOutput(output: unknown, toolCalls: MicroRunToolInvocation[], in
     return "Picasso completed without submitting a reviewable graph change set.";
   }
   if (operationCount > 0) {
-    const validated = researchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse(result.graphChangeSet);
+    const validated = strictResearchGraphChangeSetSchema.omit({ id: true, createdAt: true }).safeParse(result.graphChangeSet);
     if (!validated.success) {
       return `Picasso submitted an invalid graph change set: ${validated.error.issues.map((issue) => `${issue.path.join(".")} ${issue.message}`).join(" | ")}`;
     }

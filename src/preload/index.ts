@@ -1,5 +1,5 @@
 import { clipboard, contextBridge, ipcRenderer, webFrame } from "electron";
-import type { CodeIdeApplication, CodeIdeSettings, Note, DebugIncident, Flow, LlmPatchProposal, NodePatch, PatchOperationDecision, PresentationPatchRequest, PresentationPatchResult, Project, ProjectBundle, ProjectSettings, ProjectMemoryNote, Artifact, PatchReviewRecord, Run, RunEffort, RunGuidance, RunScope, RuntimeService, ResearchCanvasAction, ResearchChatScope, ResearchChatSession, ResearchGraphChangeDecision, ResearchGraphChangeResult, ResearchMessageNodeReference } from "../shared/schema";
+import type { CodeIdeApplication, CodeIdeSettings, Note, DebugIncident, Flow, LlmPatchProposal, NodePatch, PatchOperationDecision, PresentationPatchRequest, PresentationPatchResult, Project, ProjectBundle, ProjectSettings, ProjectMemoryNote, Artifact, PatchReviewRecord, Run, RunEffort, RunGuidance, RunReport, RunScope, RuntimeService, ResearchCanvasAction, ResearchChatScope, ResearchChatSession, ResearchGraphChangeDecision, ResearchGraphChangeResult, ResearchMessageNodeReference } from "../shared/schema";
 import type { SpeechModelId, SpeechSettings, TtsModelId, TtsSettings, TtsVoiceId, VoiceSettings } from "../shared/schema";
 import type { TtsModelDownloadProgress, TtsModelStatus, TtsRuntimeStatus, TtsSpeechStreamChunk, TtsSpeechStreamResult, TtsSynthesisResult } from "../main/tts";
 import type {
@@ -553,6 +553,12 @@ const api = {
     ipcRenderer.invoke("archicode:read-artifact-text", projectRoot, artifactPath),
   readArtifactDataUrl: (projectRoot: string, artifactPath: string): Promise<string> =>
     ipcRenderer.invoke("archicode:read-artifact-data-url", projectRoot, artifactPath),
+  readRunReport: (projectRoot: string, runId: string): Promise<RunReport | null> =>
+    ipcRenderer.invoke("archicode:read-run-report", projectRoot, runId),
+  generateRunReport: (projectRoot: string, runId: string, force?: boolean): Promise<RunReport> =>
+    ipcRenderer.invoke("archicode:generate-run-report", projectRoot, runId, force),
+  exportRunReport: (projectRoot: string, runId: string): Promise<boolean> =>
+    ipcRenderer.invoke("archicode:export-run-report", projectRoot, runId),
   listProjectMemoryNotes: (projectRoot: string, options?: { includeArchived?: boolean; scope?: ResearchChatScope }): Promise<ProjectMemoryNote[]> =>
     ipcRenderer.invoke("archicode:list-project-memory-notes", projectRoot, options),
   updateProjectMemoryNote: (projectRoot: string, noteId: string, input: {
@@ -634,15 +640,6 @@ const api = {
     guidance?: Partial<RunGuidance>;
     scope?: RunScope;
   }): Promise<{ bundle: ProjectBundle; runId: string }> => ipcRenderer.invoke("archicode:start-agent-run", input),
-  startRunProfile: (input: {
-    projectRoot: string;
-    flowId: string;
-    providerId: string;
-    profileId: string;
-    targetId?: string;
-    allowShell?: boolean;
-    reusableApproval?: boolean;
-  }): Promise<{ bundle: ProjectBundle; runId: string }> => ipcRenderer.invoke("archicode:start-run-profile", input),
   listRuntimeServices: (projectRoot: string): Promise<RuntimeService[]> =>
     ipcRenderer.invoke("archicode:list-runtime-services", projectRoot),
   startRuntimeService: (input: {
