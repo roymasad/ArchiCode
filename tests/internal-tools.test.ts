@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -16,7 +16,7 @@ import {
 } from "../src/main/internalTools";
 import { readArtifactText } from "../src/main/storage/patches";
 import { ensureFixtureProject, loadProject, updateNode, updateProjectSettings } from "../src/main/storage/projectStore";
-import { runInternalConsoleCommand } from "../src/main/storage/runEngine";
+import { collectSourceSnapshot, runInternalConsoleCommand } from "../src/main/storage/runEngine";
 import { createSeedProject } from "../src/shared/fixtures";
 import { codeKnowledgeSnapshotSchema } from "../src/shared/codeKnowledge";
 import { writeCodeKnowledgeSnapshot } from "../src/main/importer/knowledgeSnapshot";
@@ -65,6 +65,7 @@ describe("ArchiCode internal provider tools", () => {
     expect(names).toContain("archicode_project_list_files");
     expect(names).toContain("archicode_project_search_files");
     expect(names).toContain("archicode_project_read_file");
+    expect(names).toContain("archicode_project_merge_scaffold");
     expect(names).toContain("archicode_project_query_code_graph");
     expect(names).toContain(ARCHICODE_RESEARCH_RULES_TOOL_NAME);
     expect(names).toContain("archicode_project_list_runs");
@@ -92,7 +93,8 @@ describe("ArchiCode internal provider tools", () => {
     const tools = archicodeInternalTools(settings);
     const schemas = new Map(tools.map((tool) => [tool.providerToolName, tool.inputSchema as Record<string, unknown>]));
 
-    expect(tools.every((tool) => (tool.inputSchema as Record<string, unknown>).additionalProperties === false)).toBe(true);
+    expect(tools.filter((tool) => tool.providerToolName !== ARCHICODE_RESEARCH_RULES_TOOL_NAME)
+      .every((tool) => (tool.inputSchema as Record<string, unknown>).additionalProperties === false)).toBe(true);
     expect(schemas.get("archicode_project_search_files")?.required).toEqual(["query"]);
     expect(schemas.get("archicode_project_query_code_graph")?.required).toEqual(["action"]);
     expect((schemas.get("archicode_project_list_runs")?.properties as Record<string, Record<string, unknown>>).status.enum).toContain("needs-permission");
@@ -106,12 +108,21 @@ describe("ArchiCode internal provider tools", () => {
     const settings = createSeedProject("/tmp/archicode-tools").project.settings;
     const readTool = archicodeInternalTools(settings).find((item) => item.providerToolName === ARCHICODE_RESEARCH_RULES_TOOL_NAME)!;
     const researchTool = archicodeResearchRulesTool();
-    const readActions = ((readTool.inputSchema as Record<string, Record<string, Record<string, unknown>>>).properties.action.enum as string[]);
+    const readSchema = readTool.inputSchema as {
+      additionalProperties: boolean;
+      required: string[];
+      properties: { action: { enum: string[] }; rule?: unknown; patch?: unknown };
+    };
+    const readActions = readSchema.properties.action.enum;
     const researchActions = ((researchTool.inputSchema as Record<string, Record<string, Record<string, unknown>>>).properties.action.enum as string[]);
 
     expect(readActions).toEqual(["list", "get", "list_violations"]);
     expect(readActions).not.toContain("create");
     expect(readActions).not.toContain("update");
+    expect(readSchema.additionalProperties).toBe(false);
+    expect(readSchema.required).toEqual(["action"]);
+    expect(readSchema.properties.rule).toBeUndefined();
+    expect(readSchema.properties.patch).toBeUndefined();
     expect(readTool.description).toContain("planning");
     expect(readTool.description).toContain("strictly read-only");
     expect(researchActions).toContain("create");
@@ -279,6 +290,12 @@ describe("ArchiCode internal provider tools", () => {
     expect(payload.summary.byFlow).toEqual([expect.objectContaining({ flowId: "flow-main", count: 1, blocking: 1 })]);
     expect(payload.violations[0]).toMatchObject({ id: "violation-flow", flowIds: ["flow-main"], nodeIds: ["node-canvas"], blocking: true });
 
+    const placeholderResult = await callArchicodeInternalTool(env, {
+      providerToolName: ARCHICODE_RESEARCH_RULES_TOOL_NAME,
+      argumentsJson: JSON.stringify({ action: "list_violations", flowId: "__unused__", nodeId: "noop", ruleId: "*" })
+    });
+    expect(JSON.parse(placeholderResult.resultText).summary.matching).toBe(2);
+
     await expect(callArchicodeInternalTool(env, {
       providerToolName: ARCHICODE_RESEARCH_RULES_TOOL_NAME,
       argumentsJson: JSON.stringify({ action: "update", ruleId: rule.id, patch: { body: "Changed without approval" } })
@@ -438,6 +455,191 @@ describe("ArchiCode internal provider tools", () => {
     expect(read.resultText).toContain("\"aliasUsed\": true");
   });
 
+  it("reports canonical filename casing for case-only aliases", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-file-case-"));
+    await ensureFixtureProject(projectRoot);
+    await writeFile(path.join(projectRoot, "AGENTS.md"), "canonical instructions\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+    const read = await callArchicodeInternalTool({
+      projectRoot,
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath)
+    }, {
+      providerToolName: "archicode_project_read_file",
+      argumentsJson: JSON.stringify({ path: "agents.md" })
+    });
+
+    expect(read.resultText).toContain("\"path\": \"AGENTS.md\"");
+    expect(read.resultText).toContain("\"requestedPath\": \"agents.md\"");
+    expect(read.resultText).toContain("\"aliasUsed\": true");
+  });
+
+  it("merges a staged scaffold without overwriting conflicts or copying generated state", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-scaffold-merge-"));
+    await ensureFixtureProject(projectRoot);
+    await writeFile(path.join(projectRoot, ".gitignore"), "existing\n", "utf8");
+    await mkdir(path.join(projectRoot, ".scaffold-vue", "src"), { recursive: true });
+    await mkdir(path.join(projectRoot, ".scaffold-vue", "node_modules", "ignored"), { recursive: true });
+    await writeFile(path.join(projectRoot, ".scaffold-vue", "src", "main.ts"), "export const ready = true;\n", "utf8");
+    await writeFile(path.join(projectRoot, ".scaffold-vue", ".gitignore"), "generated\n", "utf8");
+    await writeFile(path.join(projectRoot, ".scaffold-vue", "node_modules", "ignored", "index.js"), "ignored\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+    const result = await callArchicodeInternalTool({
+      projectRoot,
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode"]
+    }, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: ".scaffold-vue" })
+    });
+
+    expect(result.resultText).toContain("\"status\": \"merged-with-conflicts\"");
+    expect(result.resultText).toContain("\".gitignore\"");
+    expect(result.resultText).toContain("\"stagedContent\": \"generated\\n\"");
+    expect(result.resultText).toContain("\"cleanedUp\": true");
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).resolves.toContain("ready");
+    await expect(readFile(path.join(projectRoot, ".gitignore"), "utf8")).resolves.toBe("existing\n");
+    await expect(readFile(path.join(projectRoot, "node_modules", "ignored", "index.js"), "utf8")).rejects.toThrow();
+    await expect(readFile(path.join(projectRoot, ".scaffold-vue", "src", "main.ts"), "utf8")).rejects.toThrow();
+  });
+
+  it("accepts any safe run-created top-level staging name, including a leading underscore", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-scaffold-name-"));
+    await ensureFixtureProject(projectRoot);
+    await mkdir(path.join(projectRoot, "_generated-kit", "src"), { recursive: true });
+    await writeFile(path.join(projectRoot, "_generated-kit", "src", "main.ts"), "export const ready = true;\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+    const result = await callArchicodeInternalTool({
+      projectRoot,
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode"]
+    }, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: "_generated-kit" })
+    });
+
+    expect(result.resultText).toContain("\"status\": \"succeeded\"");
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).resolves.toContain("ready");
+    await expect(readFile(path.join(projectRoot, "_generated-kit", "src", "main.ts"), "utf8")).rejects.toThrow();
+  });
+
+  it("merges a nested generated project and cleans up its run-owned top-level staging ancestor", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-scaffold-nested-"));
+    await ensureFixtureProject(projectRoot);
+    await mkdir(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "src"), { recursive: true });
+    await mkdir(path.join(projectRoot, "tmp-scaffold", "unrelated-generator-cache"), { recursive: true });
+    await writeFile(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "package.json"), "{\"name\":\"nested-app\"}\n", "utf8");
+    await writeFile(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "src", "main.ts"), "export const nested = true;\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+    const toolEnvironment = {
+      projectRoot,
+      runId: "run-nested-scaffold",
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode"]
+    };
+    const toolCall = {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: "tmp-scaffold/temp-vue-app" })
+    };
+    const result = await callArchicodeInternalTool(toolEnvironment, toolCall);
+
+    expect(result.resultText).toContain("\"status\": \"succeeded\"");
+    expect(result.resultText).toContain("\"sourceDirectory\": \"tmp-scaffold/temp-vue-app\"");
+    expect(result.resultText).toContain("\"stagingDirectory\": \"tmp-scaffold\"");
+    await expect(readFile(path.join(projectRoot, "package.json"), "utf8")).resolves.toContain("nested-app");
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).resolves.toContain("nested = true");
+    await expect(readFile(path.join(projectRoot, "tmp-scaffold", "unrelated-generator-cache", "missing"), "utf8")).rejects.toThrow();
+    await expect(readFile(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "src", "main.ts"), "utf8")).rejects.toThrow();
+
+    const replay = await callArchicodeInternalTool(toolEnvironment, toolCall);
+    expect(replay.resultText).toContain("\"replayed\": true");
+    expect(replay.resultText).toContain("no filesystem work was repeated");
+  });
+
+  it("binds scaffold merge to the exact staging envelope allocated by the run", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-allocated-scaffold-"));
+    await ensureFixtureProject(projectRoot);
+    const allocated = "gaia-staging-123456789abc";
+    await mkdir(path.join(projectRoot, allocated, "generated-app", "src"), { recursive: true });
+    await mkdir(path.join(projectRoot, "provider-chosen-stage", "src"), { recursive: true });
+    await writeFile(path.join(projectRoot, allocated, "generated-app", "src", "main.ts"), "export const allocated = true;\n", "utf8");
+    await writeFile(path.join(projectRoot, "provider-chosen-stage", "src", "main.ts"), "wrong location\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+    const environment = {
+      projectRoot,
+      runId: "run-allocated-scaffold",
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    };
+
+    await expect(callArchicodeInternalTool(environment, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: "provider-chosen-stage" })
+    })).rejects.toThrow(`harness-allocated staging directory "${allocated}"`);
+
+    const merged = await callArchicodeInternalTool(environment, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: `${allocated}/generated-app` })
+    });
+    expect(merged.resultText).toContain(`"stagingDirectory": "${allocated}"`);
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).resolves.toContain("allocated = true");
+    await expect(readFile(path.join(projectRoot, "provider-chosen-stage", "src", "main.ts"), "utf8")).resolves.toBe("wrong location\n");
+  });
+
+  it("refuses to merge a staging-like directory that existed before the run", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-preexisting-scaffold-"));
+    await ensureFixtureProject(projectRoot);
+    await mkdir(path.join(projectRoot, ".scaffold-vue", "src"), { recursive: true });
+    await writeFile(path.join(projectRoot, ".scaffold-vue", "src", "main.ts"), "user-owned\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+
+    await expect(callArchicodeInternalTool({
+      projectRoot,
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode", ".scaffold-vue"]
+    }, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: ".scaffold-vue" })
+    })).rejects.toThrow("existed before this run");
+
+    await expect(readFile(path.join(projectRoot, ".scaffold-vue", "src", "main.ts"), "utf8")).resolves.toBe("user-owned\n");
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).rejects.toThrow();
+  });
+
+  it("refuses a nested scaffold when its top-level staging ancestor existed before the run", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-preexisting-nested-scaffold-"));
+    await ensureFixtureProject(projectRoot);
+    await mkdir(path.join(projectRoot, "tmp-scaffold", "generated-app", "src"), { recursive: true });
+    await writeFile(path.join(projectRoot, "tmp-scaffold", "generated-app", "src", "main.ts"), "user-owned\n", "utf8");
+    const settings = (await loadProject(projectRoot)).project.settings;
+
+    await expect(callArchicodeInternalTool({
+      projectRoot,
+      settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath),
+      scaffoldBaselineDirectories: [".archicode", "tmp-scaffold"]
+    }, {
+      providerToolName: "archicode_project_merge_scaffold",
+      argumentsJson: JSON.stringify({ sourceDirectory: "tmp-scaffold/generated-app" })
+    })).rejects.toThrow("tmp-scaffold existed before this run");
+
+    await expect(readFile(path.join(projectRoot, "tmp-scaffold", "generated-app", "src", "main.ts"), "utf8")).resolves.toBe("user-owned\n");
+    await expect(readFile(path.join(projectRoot, "src", "main.ts"), "utf8")).rejects.toThrow();
+  });
+
   it("recovers near-miss artifact references by filename stem", async () => {
     const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-artifact-alias-"));
     await ensureFixtureProject(projectRoot);
@@ -503,6 +705,10 @@ describe("ArchiCode internal provider tools", () => {
       command: "git --version",
       cwd: projectRoot
     });
+    const readOnlyCompound = await runInternalConsoleCommand(projectRoot, settings, {
+      command: "ls -la && cat .gitignore 2>/dev/null | head -40",
+      cwd: projectRoot
+    });
     const gated = await runInternalConsoleCommand(projectRoot, settings, {
       command: "npm run dev"
     });
@@ -510,6 +716,9 @@ describe("ArchiCode internal provider tools", () => {
     expect(ok.status).toBe("succeeded");
     expect(ok.cwd).toBe(".");
     expect(ok.stdout).toContain("git version");
+    expect(readOnlyCompound.status).toBe("succeeded");
+    expect(readOnlyCompound.risk).toBe("low");
+    expect(readOnlyCompound.stdout).toContain(".archicode");
     expect(gated.status).toBe("approval-required");
   });
 
@@ -543,6 +752,195 @@ describe("ArchiCode internal provider tools", () => {
 
     expect(high.status).toBe("approval-required");
     expect(high.risk).toBe("high");
+  });
+
+  it("applies a quoted literal write inside the fresh run-owned staging tree without shell approval", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-console-staging-write-"));
+    const settings = (await ensureFixtureProject(projectRoot)).project.settings;
+    const allocated = "gaia-staging-abcdef123456";
+    const relativeCwd = `${allocated}/vue-app`;
+    const packagePath = path.join(projectRoot, allocated, "vue-app", "package.json");
+    await mkdir(path.dirname(packagePath), { recursive: true });
+    await mkdir(path.join(projectRoot, relativeCwd, "src", "router"), { recursive: true });
+    await writeFile(packagePath, "{\"name\":\"generated\"}\n", "utf8");
+
+    const command = [
+      "cat > src/router/index.ts << 'ENDOFFILE'",
+      "export const routes = [{ path: '/' }, { path: '/about' }]",
+      "ENDOFFILE"
+    ].join("\n");
+    const result = await runInternalConsoleCommand(projectRoot, settings, {
+      command,
+      cwd: relativeCwd
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+
+    expect(result.status).toBe("succeeded");
+    expect(result.risk).toBe("high");
+    expect(result.authorization).toBe("run-owned-staging-write");
+    expect(result.writtenPath).toBe(`${relativeCwd}/src/router/index.ts`);
+    await expect(readFile(path.join(projectRoot, relativeCwd, "src", "router", "index.ts"), "utf8")).resolves.toBe(
+      "export const routes = [{ path: '/' }, { path: '/about' }]\n"
+    );
+  });
+
+  it("keeps staging writes approval-gated when they escape, interpolate, or lack fresh provenance", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-console-unsafe-staging-write-"));
+    const settings = (await ensureFixtureProject(projectRoot)).project.settings;
+    const allocated = "gaia-staging-abcdef123456";
+    const relativeCwd = `${allocated}/vue-app`;
+    const rootPackagePath = path.join(projectRoot, "package.json");
+    await mkdir(path.join(projectRoot, relativeCwd), { recursive: true });
+    await writeFile(rootPackagePath, "{\"name\":\"root-marker\"}\n", "utf8");
+
+    const escaped = await runInternalConsoleCommand(projectRoot, settings, {
+      command: [
+        "cat > ../../package.json << 'ENDOFFILE'",
+        '{"name":"escaped"}',
+        "ENDOFFILE"
+      ].join("\n"),
+      cwd: relativeCwd
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+    const interpolating = await runInternalConsoleCommand(projectRoot, settings, {
+      command: [
+        "cat > package.json << ENDOFFILE",
+        '{"name":"$(whoami)"}',
+        "ENDOFFILE"
+      ].join("\n"),
+      cwd: relativeCwd
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+    const preexisting = await runInternalConsoleCommand(projectRoot, settings, {
+      command: [
+        "cat > package.json << 'ENDOFFILE'",
+        '{"name":"not-fresh"}',
+        "ENDOFFILE"
+      ].join("\n"),
+      cwd: relativeCwd
+    }, {
+      scaffoldBaselineDirectories: [".archicode", allocated],
+      scaffoldStagingDirectory: allocated
+    });
+
+    expect(escaped.status).toBe("approval-required");
+    expect(interpolating.status).toBe("approval-required");
+    expect(preexisting.status).toBe("approval-required");
+    await expect(readFile(rootPackagePath, "utf8")).resolves.toBe("{\"name\":\"root-marker\"}\n");
+  });
+
+  it("redirects destructive cleanup in a fresh run-owned staging directory to merge-first tools", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-console-staging-"));
+    const settings = (await ensureFixtureProject(projectRoot)).project.settings;
+    await mkdir(path.join(projectRoot, "_generated-kit", "src"), { recursive: true });
+    const generatedFile = path.join(projectRoot, "_generated-kit", "src", "demo.ts");
+    await writeFile(generatedFile, "export const demo = true;\n", "utf8");
+
+    const redirected = await runInternalConsoleCommand(projectRoot, settings, {
+      command: "rm -f src/demo.ts",
+      cwd: "_generated-kit"
+    }, {
+      scaffoldBaselineDirectories: [".archicode"]
+    });
+
+    expect(redirected.status).toBe("redirected");
+    expect(redirected.message).toContain("archicode_project_merge_scaffold");
+    expect(redirected.message).toContain("archicode_submit_source_file");
+    await expect(readFile(generatedFile, "utf8")).resolves.toContain("demo = true");
+  });
+
+  it("redirects root-level shell copy and cleanup choreography for a nested run-owned scaffold", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-console-nested-staging-"));
+    const settings = (await ensureFixtureProject(projectRoot)).project.settings;
+    await mkdir(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "src"), { recursive: true });
+    const generatedFile = path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "src", "main.ts");
+    await writeFile(path.join(projectRoot, "tmp-scaffold", "temp-vue-app", "package.json"), "{\"name\":\"nested\"}\n", "utf8");
+    await writeFile(generatedFile, "export const nested = true;\n", "utf8");
+
+    const redirected = await runInternalConsoleCommand(projectRoot, settings, {
+      command: `rm -rf tmp-scaffold && mkdir _staging && cp -r ${path.join(projectRoot, "tmp-scaffold")} _staging`,
+      cwd: "."
+    }, {
+      scaffoldBaselineDirectories: [".archicode"]
+    });
+
+    expect(redirected.status).toBe("redirected");
+    expect(redirected.message).toContain("tmp-scaffold/temp-vue-app");
+    expect(redirected.message).toContain("Nested generated roots are supported");
+    await expect(readFile(generatedFile, "utf8")).resolves.toContain("nested = true");
+  });
+
+  it("repairs protected and provider-chosen scaffold paths to the harness allocation without approval", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-console-allocated-staging-"));
+    const settings = (await ensureFixtureProject(projectRoot)).project.settings;
+    const allocated = "gaia-staging-abcdef123456";
+
+    const protectedMac = await runInternalConsoleCommand(projectRoot, settings, {
+      command: `mkdir -p ${path.join(projectRoot, ".archicode", "tmp", "scaffold-staging")} && npx create-vite@latest craftboard-site --template vue-ts`
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+    const protectedWindows = await runInternalConsoleCommand(projectRoot, settings, {
+      command: "Set-Location .archicode\\tmp\\scaffold-staging; Remove-Item -Recurse craftboard-site"
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+    const invented = await runInternalConsoleCommand(projectRoot, settings, {
+      command: "npx create-vite@latest provider-picked-folder --template vue-ts"
+    }, {
+      scaffoldBaselineDirectories: [".archicode"],
+      scaffoldStagingDirectory: allocated
+    });
+
+    for (const result of [protectedMac, protectedWindows, invented]) {
+      expect(result.status).toBe("redirected");
+      expect(result.message).toContain(allocated);
+    }
+    expect(protectedMac.message).toContain("protected .archicode");
+    expect(protectedWindows.message).toContain("protected .archicode");
+    expect(invented.message).toContain("cannot choose a scaffold location");
+  });
+
+  it("hides .archicode control state from normal project file tools", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-internal-hidden-control-"));
+    const bundle = await ensureFixtureProject(projectRoot);
+    const environment = {
+      projectRoot,
+      settings: bundle.project.settings,
+      loadProject: () => loadProject(projectRoot),
+      readArtifactText: (artifactPath: string) => readArtifactText(projectRoot, artifactPath)
+    };
+
+    const listed = await callArchicodeInternalTool(environment, {
+      providerToolName: "archicode_project_list_files",
+      argumentsJson: JSON.stringify({ directory: ".", recursive: false })
+    });
+    expect(listed.resultText).not.toContain('"path": ".archicode"');
+    await expect(callArchicodeInternalTool(environment, {
+      providerToolName: "archicode_project_read_file",
+      argumentsJson: JSON.stringify({ path: ".archicode/project.json" })
+    })).rejects.toThrow("ignored directory");
+  });
+
+  it("keeps the allocated staging envelope out of productive source diffs", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-source-snapshot-staging-"));
+    await ensureFixtureProject(projectRoot);
+    await mkdir(path.join(projectRoot, "gaia-staging-abcdef123456", "src"), { recursive: true });
+    await mkdir(path.join(projectRoot, "src"), { recursive: true });
+    await writeFile(path.join(projectRoot, "gaia-staging-abcdef123456", "src", "staged.ts"), "staged\n", "utf8");
+    await writeFile(path.join(projectRoot, "src", "main.ts"), "productive\n", "utf8");
+
+    const snapshot = await collectSourceSnapshot(projectRoot);
+    expect([...snapshot.keys()]).toContain("src/main.ts");
+    expect([...snapshot.keys()].some((entry) => entry.startsWith("gaia-staging-"))).toBe(false);
   });
 
   it("executes a gated console command once the user grants approval", async () => {
@@ -591,7 +989,18 @@ describe("ArchiCode internal provider tools", () => {
     await writeFile(path.join(projectRoot, "src", "main.ts"), "export const answer = 42;\n", "utf8");
     const bundle = await ensureFixtureProject(projectRoot);
     await writeCodeKnowledgeSnapshot(projectRoot, codeKnowledgeFixture());
-    const mcpServer = await createArchicodeInternalMcpServer(projectRoot, bundle.project.settings, outputDir);
+    const mcpServer = await createArchicodeInternalMcpServer(
+      projectRoot,
+      bundle.project.settings,
+      outputDir,
+      undefined,
+      undefined,
+      "run-embedded-nested-scaffold",
+      ".scaffold-vue"
+    );
+    await mkdir(path.join(projectRoot, ".scaffold-vue", "nested-app", "generated"), { recursive: true });
+    await writeFile(path.join(projectRoot, ".scaffold-vue", "nested-app", "package.json"), "{\"name\":\"embedded-nested\"}\n", "utf8");
+    await writeFile(path.join(projectRoot, ".scaffold-vue", "nested-app", "generated", "entry.ts"), "export const generated = true;\n", "utf8");
     const client = new Client({ name: "archicode-test", version: "0.1.1" }, { capabilities: {} });
 
     expect(mcpServer.env).toContainEqual({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
@@ -611,6 +1020,17 @@ describe("ArchiCode internal provider tools", () => {
         name: "archicode_console_run_command",
         arguments: { command: "git --version", cwd: projectRoot }
       });
+      const stagingWrite = await client.callTool({
+        name: "archicode_console_run_command",
+        arguments: {
+          command: [
+            "cat > package.json << 'ENDOFFILE'",
+            '{"name":"embedded-rewritten","private":true}',
+            "ENDOFFILE"
+          ].join("\n"),
+          cwd: ".scaffold-vue/nested-app"
+        }
+      });
       const graph = await client.callTool({
         name: "archicode_project_query_code_graph",
         arguments: { action: "search", query: "answer", maxResults: 2 }
@@ -619,13 +1039,27 @@ describe("ArchiCode internal provider tools", () => {
         name: ARCHICODE_RESEARCH_RULES_TOOL_NAME,
         arguments: { action: "list_violations" }
       });
+      const mergedScaffold = await client.callTool({
+        name: "archicode_project_merge_scaffold",
+        arguments: { sourceDirectory: ".scaffold-vue/nested-app" }
+      });
+      const replayedScaffold = await client.callTool({
+        name: "archicode_project_merge_scaffold",
+        arguments: { sourceDirectory: ".scaffold-vue/nested-app" }
+      });
       const mutation = await client.callTool({
         name: ARCHICODE_RESEARCH_RULES_TOOL_NAME,
         arguments: { action: "create", rule: { title: "No", body: "Not from a run" } }
       });
       const commandText = (command.content as Array<{ type?: string; text?: string }>)
         .find((item) => item.type === "text")?.text ?? "";
+      const stagingWriteText = (stagingWrite.content as Array<{ type?: string; text?: string }>)
+        .find((item) => item.type === "text")?.text ?? "";
       const violationText = (violations.content as Array<{ type?: string; text?: string }>)
+        .find((item) => item.type === "text")?.text ?? "";
+      const mergedScaffoldText = (mergedScaffold.content as Array<{ type?: string; text?: string }>)
+        .find((item) => item.type === "text")?.text ?? "";
+      const replayedScaffoldText = (replayedScaffold.content as Array<{ type?: string; text?: string }>)
         .find((item) => item.type === "text")?.text ?? "";
       const mutationText = (mutation.content as Array<{ type?: string; text?: string }>)
         .find((item) => item.type === "text")?.text ?? "";
@@ -636,10 +1070,16 @@ describe("ArchiCode internal provider tools", () => {
       expect(JSON.stringify(listed)).toContain("src/main.ts");
       expect(JSON.stringify(graph)).toContain("symbol-answer");
       expect(violationText).toContain('"action": "list_violations"');
+      expect(mergedScaffoldText).toContain('"status": "succeeded"');
+      expect(replayedScaffoldText).toContain('"replayed": true');
+      await expect(readFile(path.join(projectRoot, "generated", "entry.ts"), "utf8")).resolves.toContain("generated");
       expect(mutation.isError).toBe(true);
       expect(mutationText).toContain("read-only rule access");
       expect(commandText).toContain('"cwd": "."');
       expect(commandText).toContain('"status": "succeeded"');
+      expect(stagingWriteText).toContain('"status": "succeeded"');
+      expect(stagingWriteText).toContain('"authorization": "run-owned-staging-write"');
+      await expect(readFile(path.join(projectRoot, "package.json"), "utf8")).resolves.toContain("embedded-rewritten");
     } finally {
       await client.close();
     }

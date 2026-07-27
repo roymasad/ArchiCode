@@ -162,6 +162,7 @@ describe("project templates", () => {
     expect(gitignore).toContain(".archicode/runs/");
     expect(gitignore).toContain(".archicode/incidents/");
     expect(gitignore).toContain(".archicode/artifacts/");
+    expect(gitignore).toContain("gaia-staging-*/");
   });
 
   it("keeps shared project JSON portable while preserving local settings in an ignored overlay", async () => {
@@ -648,6 +649,70 @@ describe("project templates", () => {
         inferred: true
       })
     ]));
+  });
+
+  it("never infers a harness scaffold staging directory as a runtime target", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-staging-runtime-"));
+    const stagingDirectory = "gaia-staging-a6d07d6536f7";
+    await mkdir(path.join(root, stagingDirectory), { recursive: true });
+    await writeFile(path.join(root, "package.json"), JSON.stringify({
+      workspaces: ["*"],
+      scripts: {
+        dev: "vite --host"
+      }
+    }), "utf8");
+    await writeFile(path.join(root, stagingDirectory, "package.json"), JSON.stringify({
+      name: "temporary-scaffold",
+      scripts: {
+        dev: "vite --host"
+      }
+    }), "utf8");
+
+    const inferred = await inferCommandSettings(root);
+
+    expect(inferred.runTargetProfiles).toHaveLength(1);
+    expect(inferred.runTargetProfiles[0]).toMatchObject({
+      id: "web-local-browser",
+      cwd: ""
+    });
+  });
+
+  it("removes a persisted staging target even when build targets are locked", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-stale-staging-runtime-"));
+    const bundle = await ensureFixtureProject(root);
+    const projectPath = path.join(root, ".archicode", "project.json");
+    const stored = JSON.parse(await readFile(projectPath, "utf8")) as typeof bundle.project;
+    stored.settings = {
+      ...stored.settings,
+      buildTargetsLocked: true,
+      runTargetProfiles: [
+        ...stored.settings.runTargetProfiles,
+        {
+          id: "gaia-staging-a6d07d6536f7",
+          label: "Temporary Website",
+          kind: "web",
+          cwd: "gaia-staging-a6d07d6536f7",
+          runCommand: "npm run dev",
+          inferred: true,
+          targetRequired: false,
+          diagnosticCommands: [],
+          recoveryCommands: [],
+          retryAfterRecovery: true,
+          timeoutSeconds: 120
+        }
+      ]
+    };
+    await writeFile(projectPath, JSON.stringify(stored, null, 2), "utf8");
+
+    const reloaded = await loadProject(root);
+    const persisted = JSON.parse(await readFile(projectPath, "utf8")) as typeof bundle.project;
+
+    expect(reloaded.project.settings.runTargetProfiles.some((profile) =>
+      profile.cwd === "gaia-staging-a6d07d6536f7"
+    )).toBe(false);
+    expect(persisted.settings.runTargetProfiles.some((profile) =>
+      profile.cwd === "gaia-staging-a6d07d6536f7"
+    )).toBe(false);
   });
 
   it("infers runnable shallow package folders outside common workspace names", async () => {

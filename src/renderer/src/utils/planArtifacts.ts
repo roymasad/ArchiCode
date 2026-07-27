@@ -110,7 +110,7 @@ function taskLines(tasks: PlanTask[]): string[] {
   return tasks.flatMap((task, index) => {
     const lines = [`${index + 1}. ${task.title}`];
     if (task.summary) lines.push(`   ${task.summary}`);
-    if (task.batchBudget) lines.push(`   Batch budget: ${task.batchBudget}`);
+    if (task.batchBudget) lines.push(`   Initial checkpoint estimate: ${task.batchBudget}`);
     if (task.lightVerificationCommand) lines.push(`   Light verification: ${task.lightVerificationCommand}`);
     if (task.verificationCommand) lines.push(`   Final verification: ${task.verificationCommand}`);
     return lines;

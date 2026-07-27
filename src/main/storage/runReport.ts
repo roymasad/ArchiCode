@@ -138,7 +138,7 @@ function buildReportEvidence(bundle: ProjectBundle | null, run: Run, changedFile
 
   if (implementation) {
     sections.push([
-      `Implementation batches used: ${implementation.currentBatch}/${implementation.maxBatches}`,
+      `Implementation checkpoints completed: ${implementation.currentBatch}`,
       implementation.summary ? `Implementation summary: ${implementation.summary}` : "",
       implementation.fallbackReason ? `Planning fallback reason: ${implementation.fallbackReason}` : "",
       implementation.needsMoreWork ? "The agent reported that work remains unfinished." : "",
@@ -425,7 +425,7 @@ function reportAppendix(bundle: ProjectBundle | null, run: Run, changedFiles: st
     ["Completed", run.completedAt ?? "unknown"],
     ["Duration", durationLabel(run)],
     ["LLM usage", costLabel(run.usage)],
-    ["Batches", run.implementation ? `${run.implementation.currentBatch}/${run.implementation.maxBatches}` : "n/a"],
+    ["Implementation checkpoints", run.implementation ? String(run.implementation.currentBatch) : "n/a"],
     ["Changed files", String(changedFiles.length)],
     ["MCP tool calls", String(run.mcpToolCalls.length)],
     ["Source diff artifacts", run.sourceDiffArtifactIds.length ? run.sourceDiffArtifactIds.map((value) => `\`${value}\``).join(", ") : "none"],

@@ -2129,7 +2129,7 @@ describe("research chat workflow", () => {
     expect(await readFile(promptPath!, "utf8")).toContain("Prose cannot move the canvas");
   });
 
-  it("does not spend a second provider round repairing an omitted memory decision", async () => {
+  it("builds a clean chronological fallback instead of copying raw answer fragments when the memory sink is omitted", async () => {
     const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-research-memory-skip-"));
     setResearchStorageRoot(await mkdtemp(path.join(tmpdir(), "archicode-research-storage-")));
     const bundle = await ensureFixtureProject(projectRoot);
@@ -2155,7 +2155,10 @@ describe("research chat workflow", () => {
     });
 
     expect(fetchMock.mock.calls.length).toBe(1);
-    expect(updated.memory.summary).toBe("Yes — I would add a Contact Page as a sibling to Landing Page and About Page.");
+    expect(updated.memory.summary).toBe([
+      "User asked: we need to add a new contact page to the website",
+      "Archi answered: Yes — I would add a Contact Page as a sibling to Landing Page and About Page."
+    ].join("\n"));
     expect(updated.memory.todos).toEqual([]);
     expect(updated.memory.lastUpdateError).toBeUndefined();
   });
@@ -3788,9 +3791,8 @@ describe("research chat workflow", () => {
     expect(answered.memory.summary).toContain("compare pricing");
     const prompts = (await readFile(promptPath!, "utf8")).split("--- prompt boundary ---").map((part) => part.trim()).filter(Boolean);
     expect(prompts.some((prompt) => prompt.includes("long-term compass for future research turns"))).toBe(true);
-    expect(prompts.some((prompt) => prompt.includes("concise cumulative meeting notes"))).toBe(true);
-    expect(prompts.some((prompt) => prompt.includes("ArchiCode folds conversation summary, approvals, tool results, subagent outcomes, and goal progress"))).toBe(true);
-    expect(prompts.some((prompt) => prompt.includes("never omit both tools"))).toBe(false);
+    expect(prompts.some((prompt) => prompt.includes("call archicode_update_memory exactly once in the same final response"))).toBe(true);
+    expect(prompts.some((prompt) => prompt.includes("cumulative chronological meeting notes in plain text"))).toBe(true);
   });
 
   it("infers graph ref kinds in research memory deltas", async () => {
@@ -5153,11 +5155,11 @@ describe("research chat workflow", () => {
     expect(prompt).toContain("An explicit request to use Picasso does not replace confirmation when the requested scope itself is still ambiguous");
     expect(prompt).toContain("own the investigation and tool trajectory until the objective is satisfied");
     expect(prompt).toContain("Subagents own their delegated tactics");
-    expect(prompt).toContain("ArchiCode derives host-visible goal and memory state from persisted events");
-    expect(prompt).toContain("do not spend tool calls on bookkeeping");
+    expect(prompt).toContain("Goal progress is host-observed state");
+    expect(prompt).toContain("call archicode_update_memory exactly once");
+    expect(prompt).toContain("Use an empty object only for a truly ephemeral turn");
     expect(prompt).not.toContain("CURRENT TURN COMPLETION CHECKLIST");
     expect(prompt).not.toContain("archicode_leave_memory_unchanged");
-    expect(prompt).not.toContain("Never omit both tools");
     expect(prompt).toContain("call archicode_propose_graph_change_set directly and do NOT spawn Picasso");
     expect(prompt).toContain("decomposing a specification or attachment");
     expect(prompt).toContain("delegate to Picasso, the graph specialist");

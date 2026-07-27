@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayPlanText, runPlanText, runProgressItems, runTraceGroups } from "../src/renderer/src/utils/runProgress";
+import { displayPlanText, runPlanActionLabel, runPlanText, runProgressItems, runTraceGroups } from "../src/renderer/src/utils/runProgress";
 import { runStageItems } from "../src/renderer/src/utils/runStages";
 import { verificationOutcome } from "../src/renderer/src/utils/runStatus";
 import type { Run } from "../src/shared/schema";
@@ -31,6 +31,25 @@ function makeRun(logs: Run["logs"], overrides: Partial<Run> = {}): Run {
 }
 
 describe("run progress trace summaries", () => {
+  it("distinguishes a provisional planning candidate from a finalized plan", () => {
+    expect(runPlanActionLabel(makeRun([], {
+      status: "planning",
+      phase: "planning"
+    }), true)).toBe("Open Draft Plan");
+    expect(runPlanActionLabel(makeRun([], {
+      status: "needs-permission",
+      phase: "planning"
+    }), true)).toBe("Open Draft Plan");
+    expect(runPlanActionLabel(makeRun([], {
+      status: "needs-permission",
+      phase: "coding"
+    }), true)).toBe("Open Plan");
+    expect(runPlanActionLabel(makeRun([], {
+      status: "planning",
+      phase: "planning"
+    }), false)).toBe("Open Prompt");
+  });
+
   it("drops generic provider lifecycle noise from compact trace items", () => {
     const run = makeRun([
       { at: "2026-06-25T12:00:01.000Z", stream: "stdout", text: JSON.stringify({ type: "item.started" }) },
@@ -232,6 +251,30 @@ describe("run progress trace summaries", () => {
     ]);
 
     expect(verificationOutcome(run)).toBe("passed");
+  });
+
+  it("presents a recoverable verification issue as repairing instead of failed", () => {
+    const run = makeRun([
+      { at: "2026-06-25T12:00:01.000Z", stream: "system", text: "Verification phase started: npm run test" },
+      { at: "2026-06-25T12:00:02.000Z", stream: "system", text: "Command exited with code 1." },
+      { at: "2026-06-25T12:00:03.000Z", stream: "system", text: "Automatic repair pass 1/10 is starting after verification found an issue." }
+    ], {
+      status: "debugging",
+      phase: "debugging",
+      origin: "auto-verification-debug",
+      automaticVerificationDebugAttempts: 1,
+      lastVerification: {
+        command: "npm run test",
+        exitCode: 1,
+        at: "2026-06-25T12:00:02.000Z"
+      }
+    });
+
+    expect(runStageItems(run).at(-1)).toEqual({
+      label: "Verify",
+      tone: "accent",
+      detail: "repairing"
+    });
   });
 
   it("shows the summary from fenced plan JSON instead of the raw payload", () => {

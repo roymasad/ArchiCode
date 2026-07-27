@@ -10,6 +10,7 @@ import { defaultPhaseModelPolicies, researchGraphOperationKinds, type LlmPhase, 
 import { estimateTextTokens, knownContextWindowFloorTokensForModel } from "../shared/contextBudget";
 import { gaiaAgent, pandoraAgent } from "../shared/agentIdentities";
 import { computeUsageCostDetails, mergeReasoningReplayStates } from "../shared/llmPricing";
+import { anthropicModelSupportsThinking, requestTemperatureFor, temperatureControlFor } from "../shared/temperatureControls";
 export { createConsecutiveToolCallLoopDetector } from "./agentRuntime";
 import type { AgentTurnDiagnostics } from "./agentRuntime";
 export type { AgentTurnDiagnostics } from "./agentRuntime";
@@ -136,6 +137,12 @@ export type ProviderCallOptions = {
   projectRoot?: string;
   webSearchEnabled?: boolean;
   phase?: LlmPhase;
+  /**
+   * Planning questions are useful only when the run will stop for manual plan
+   * review. Automatic planning must proceed with explicit, reversible
+   * assumptions instead of emitting questions that the host will discard.
+   */
+  planningQuestionsAllowed?: boolean;
   signal?: AbortSignal;
   onProgress?: (event: ProviderProgressEvent) => void;
   imageAttachments?: ProviderImageAttachment[];
@@ -434,8 +441,10 @@ export async function callResearchProvider(provider: Provider, userMessage: stri
 }
 
 const researchDurableMemoryPolicy = [
-  "HOST-OWNED CONTINUITY:",
-  "ArchiCode folds conversation summary, approvals, tool results, subagent outcomes, and goal progress from persisted host events. Do not call tools merely to update memory or goal state, do not narrate bookkeeping, and do not delay the user's answer for a memory decision."
+  "SEMANTIC RESEARCH MEMORY:",
+  "For every non-empty parent Research turn, call archicode_update_memory exactly once in the same final response as the user-facing answer. Record a concise cumulative plain-text summary plus canonical structured decisions, todos, open questions, links, facts, assumptions, and graph/run/file/artifact/image/debug references whenever the turn creates or changes durable context.",
+  "The host records objective lifecycle events, but it cannot infer the semantic meaning of an ordinary conversation or tool result. Do not copy raw answer prose, Markdown formatting, file dumps, or image data into the summary.",
+  "For a truly ephemeral turn such as a greeting or acknowledgement that changes no durable context, call archicode_update_memory with an empty object. Never delay or replace the user's answer with memory bookkeeping; combine the visible answer and memory sink in one response."
 ].join("\n");
 
 const researchGraphDelegationPolicy = [
@@ -745,9 +754,31 @@ export async function checkProviderHealth(provider: Provider): Promise<ProviderH
   }
 }
 
+export const gaiaImplementationQualityInstructions = [
+  "Work with the judgment of a pragmatic senior software engineer and systems architect, combined with the product sense and visual taste of an experienced product manager and designer.",
+  "Treat explicit requirements and acceptance criteria as the floor, not permission to ship a bare-minimum result. Deliver a complete, cohesive outcome appropriate to the requested scope.",
+  "When the work has a user-facing interface and the user has not explicitly requested a rough, unstyled, wireframe, or intentionally minimal result, make it polished by default: establish clear visual hierarchy, intentional spacing and typography, coherent color and component language, responsive behavior, accessible semantics and interaction states, and credible product copy.",
+  "Prefer simple, elegant, maintainable engineering: clear responsibilities, established project conventions, proportionate abstractions, useful tests, and readable code. Avoid lazy shortcuts, placeholder-only implementations, duplicated ad hoc logic, and unfinished TODO stubs.",
+  "Avoid over-engineering just as strongly: do not add speculative layers, generic frameworks, dependencies, configurability, or architecture that the current product and likely near-term evolution do not justify.",
+  "Preserve an existing design system and architecture when they are sound. Improve locally and intentionally instead of rewriting merely to express a different preference.",
+  "Keep durable project automation portable across the host platforms the project supports; prefer existing tool-native commands or small cross-platform scripts over shell-specific syntax.",
+  "Wire every added style, asset, route, configuration, dependency, and test into its real product or verification path, and remove superseded scaffold/demo residue instead of leaving parallel unused implementations."
+].join(" ");
+
+export const projectScaffoldSafetyInstructionLines = [
+  "Treat .archicode as harness-owned control state: never edit, delete, move, replace, inspect, or include it in a scaffold, initialization, cleanup, copy, or synchronization command.",
+  "Never plan or execute a framework generator, scaffold, initializer, empty-directory operation, --force, --overwrite, or equivalent destructive command against the project root.",
+  "A source-empty ArchiCode project is still a non-empty protected root. When a framework generator is useful, target only the exact harness-allocated staging directory supplied in the run context, then call archicode_project_merge_scaffold with the generated project root. Never invent a staging location. A nested generated root inside the allocated envelope is valid.",
+  "Do not shell-copy, shell-move, or shell-delete run-owned staging paths. The merge tool copies eligible source/config files without overwriting project files and removes the fresh top-level staging ancestor itself. Remove unwanted merged files afterward through archicode_submit_source_file delete actions.",
+  "Implementation tasks for a new scaffold must state this temporary-directory-and-merge method explicitly; never describe direct root scaffolding as an assumption or implementation step."
+];
+
+export const projectScaffoldSafetyInstructions = projectScaffoldSafetyInstructionLines.join(" ");
+
 export const orchestratorSystemPrompt = [
   "You are ArchiCode's local orchestrator.",
   "Use the JSON context to produce concise implementation guidance, questions, todos, and safe next actions.",
+  gaiaImplementationQualityInstructions,
   "Every build run has a mandatory plan gate before any code proposal.",
   "In planning, explicitly decide whether to proceed or ask questions before describing implementation work.",
   "During planning, use archicode_project_manage_rules with action list_violations for the run's target flow and nodes before finalizing source work. Treat active policies and current findings as architecture constraints. An Error + Enforced finding can block only when the run introduces it after the run baseline; an existing baseline finding does not fail the run by itself. If the reported evaluation is stale or unavailable, say so and plan conservatively because verification will refresh it.",
@@ -760,7 +791,7 @@ export const orchestratorSystemPrompt = [
   "Before proceeding, check for ambiguity in target user/job, product identity/content source, core workflows/pages/data, stack/runtime/integration constraints, acceptance criteria/testing, and visual/brand constraints.",
   "If ambiguity would materially change files, UX, architecture, data model, graph relationships, permissions, tests, or verification, ask questions instead of assuming.",
   "If required product, technical, file, permission, or user intent information is missing, abort the code phase.",
-  "An empty workspace or missing app scaffold is not, by itself, missing information when the graph already names a stack, routes, acceptance criteria, and product shape; scaffold the smallest useful app from that context.",
+  "An empty workspace or missing app scaffold is not, by itself, missing information when the graph already names a stack, routes, acceptance criteria, and product shape; scaffold a coherent, polished product foundation from that context.",
   "ArchiCode is stack-neutral. Never default to web, JavaScript/TypeScript, Node, Python, mobile, or any other technology because it is familiar or common. Derive the stack, package/build tools, file conventions, commands, and generated-artifact behavior only from the graph, project settings, detected files, and explicit user requirements; when a material stack choice is still missing, ask during planning instead of assuming.",
   "For starter templates, use concrete editable placeholder copy for low-stakes names or marketing copy, but ask questions when brand/content direction is central to the requested product or acceptance criteria.",
   "During planning, when aborting for missing information, ask 1-5 focused clarification questions as add-note operations with kind llm-question and author llm; do not include update-node operations or code-change artifacts.",
@@ -782,37 +813,59 @@ export const orchestratorSystemPrompt = [
   "For API-provider coding phases, propose actual source edits with propose-source-file operations. Every source operation must include nodeIds with one or more valid IDs from sourceAttribution.allowedNodes in the run context. Include path, action, content for create/replace, baseSha256 when replacing, reason, and testIntent.",
   "Before replacing an existing file, read it with read_file and copy the returned sha256 exactly into baseSha256. Do not invent or approximate hashes.",
   "Do not claim local files were edited by an API provider; ArchiCode applies reviewed source-file operations after validating them.",
-  "During coding and debugging, do not ask questions and do not return graph notes, node updates, graph proposals, run profiles, or general metadata operations; return usable source-file proposals or fail with a clear run-level summary.",
+  "During coding and debugging, do not ask questions and do not return graph notes, node updates, graph proposals, run profiles, or general metadata operations. API providers must return usable source-file proposals or a clear run-level blocker; write-capable local providers must follow their direct-edit instructions and attribution sidecar contract.",
   "Use add-note with kind llm-question for missing user input only during planning.",
   "Use resolve-note when existing node feedback is no longer active after updating the node fields. Use delete-note only for clearly wrong or duplicate notes that should be removed from durable graph context.",
   "Use propose-node, propose-edge, and propose-subflow when planning reveals a useful graph addition; these require user acceptance and should be concise.",
   "Use propose-graph-operation with a nested validated graph operation for group lifecycle changes or structural graph edits not represented by the legacy propose-node, propose-edge, and propose-subflow operations. These always require manual review.",
-  "During coding, .gitignore, README.md, agent instruction files such as AGENTS.md/CLAUDE.md/GEMINI.md, package.json, configs, source files, tests, and assets are real project files and must use propose-source-file.",
+  "During API-provider coding, .gitignore, README.md, agent instruction files such as AGENTS.md/CLAUDE.md/GEMINI.md, package.json, configs, source files, tests, and assets are real project files and must use propose-source-file. Write-capable local providers edit those files directly.",
   "Use propose-project-file only for ArchiCode-owned metadata/control files, not user project files.",
   "Use propose-run-profile during planning when the harness needs a new or corrected Run App target for this stack, module, emulator, service, or local preview.",
   "Valid operation kinds are update-node, add-note, resolve-note, delete-note, add-artifact-reference, propose-node, propose-edge, propose-subflow, propose-graph-operation, propose-project-file, propose-run-profile, and propose-source-file."
 ].join(" ");
 
-export const planningQuestionGateInstructions = [
-  "Planning must begin with exactly one visible decision line: Decision: ask_questions or Decision: proceed.",
-  "Choose Decision: ask_questions when unanswered information could materially change the files, UX, architecture, data model, graph relationships, permissions, tests, or verification command.",
-  "When asking questions, return an archicodePatch with only add-note operations using kind llm-question and author llm, attach each question to the most relevant node, and stop without proposing code.",
-  "Choose Decision: proceed only after listing the key assumptions you are comfortable making from the graph/context.",
+const planningPlanInstructions = [
   "When proceeding, write a user-facing implementation plan in normal prose before any JSON. Use these exact section headings when the information is available: Goal, Approach, Key Assumptions, Implementation Steps, Verification, Risks.",
   "The visible plan must read like a real implementation plan for the user, not private scratch notes to yourself. Keep it concrete, project-specific, and explicit about what coding will do next.",
-  "When proceeding, include archicodePatch.runSummary.implementationTasks: 1-8 named source implementation tasks with title, summary, batchBudget, optional lightVerificationCommand, and optional finite verificationCommand when a focused test/check/build command is known. Prefer fewer tasks for small or low-risk scaffolds.",
+  gaiaImplementationQualityInstructions,
+  projectScaffoldSafetyInstructions,
+  "For any user-facing interface work, make the plan explicitly cover the visual system, responsive behavior, accessibility and interaction states, and suitable visual or behavioral verification. Do not let a generic build pass stand in for UI/UX quality.",
+  "When proceeding, include archicodePatch.runSummary.implementationTasks: 1-8 named source implementation tasks with title, a self-contained summary, acceptanceCriteria, relevantFiles when known, dependencies on earlier task IDs, batchBudget, optional lightVerificationCommand, and optional finite verificationCommand. Prefer fewer tasks for small or low-risk scaffolds.",
   "Also include archicodePatch.runSummary.goal, approach, assumptions, verificationPlan, and risks whenever you can infer them confidently; these fields back the user-facing plan view.",
-  "Choose batchBudget per task from your expected implementation complexity, confidence, and slice size. For fast effort use 1-2 batches per task and keep the total small; for high effort use 1-6 batches per task when the work is broad, risky, multi-system, or long-horizon.",
+  "Choose batchBudget per task as an initial estimate of coherent implementation turns, not from a fixed file count. Keep dependent files required for a runnable or meaningfully checkable state in the same semantic slice. For fast effort use 1-2 batches per task and keep the total small; for high effort use 1-6 batches per task when the work is broad, risky, multi-system, or long-horizon.",
   "Use lightVerificationCommand for cheap finite checks between tasks, such as typecheck, lint, focused tests, or a typecheck-only prefix of a build. Use verificationCommand for the full final verification when known.",
+  "Treat test tooling proportionately. Prefer the project's existing test stack; introduce a new runner, browser, emulator, service, or dependency only when acceptance risk justifies it. When new test infrastructure is justified, include its dependencies, configuration, environment prerequisites, and finite verification in the same self-contained task packet.",
+  "Keep durable project commands portable across the project's supported host platforms. Avoid shell-specific environment assignment, command substitution, path syntax, or utilities when a package/tool-native or small cross-platform script can express the same operation.",
   "If the run asks for automatic implementation effort, choose archicodePatch.runSummary.implementationEffort as either \"fast\" for quick small/low-risk work or \"high\" for broader/riskier/long-horizon work.",
-  "Implementation tasks should be ordered, self-contained source slices that coding can execute one at a time; planning owns this split.",
+  "Implementation tasks should be ordered, self-contained semantic source slices that coding can execute one at a time. Each task must contain enough objective and acceptance context to execute without rereading the entire graph. Do not split a task merely to satisfy an arbitrary file-count quota.",
   "Inspect the target node's and flow's actual source with read_file before finalizing the task split; do not author the plan from graph metadata alone.",
   "For large or multi-node scope, keep the planning context lean: when a research subagent (Sherlock) is available, delegate breadth-first codebase inspection to it with a bounded objective and the relevant codePaths, then build the task split from its compact evidence dossier instead of reading every file inline.",
   "Reserve inline read_file for the specific files you must confirm yourself, and do not delegate for small or single-node scope where direct inspection is cheaper.",
   "Coverage: every in-scope node should be covered by at least one implementation task; name the node it implements in that task's summary.",
   "Order tasks by dependency and never place a test-authoring task before the implementation it verifies.",
   "The user-facing plan sections (Goal, Approach, Key Assumptions, Implementation Steps, Verification, Risks) must be concrete and project-specific, not generic boilerplate."
+];
+
+export const planningQuestionGateInstructions = [
+  "Planning must begin with exactly one visible decision line: Decision: ask_questions or Decision: proceed.",
+  "Choose Decision: ask_questions when unanswered information could materially change the files, UX, architecture, data model, graph relationships, permissions, tests, or verification command.",
+  "When asking questions, return an archicodePatch with only add-note operations using kind llm-question and author llm, attach each question to the most relevant node, and stop without proposing code.",
+  "Choose Decision: proceed only after listing the key assumptions you are comfortable making from the graph/context.",
+  ...planningPlanInstructions
 ].join(" ");
+
+export const automaticPlanningInstructions = [
+  "Planning review is automatic for this run, so no user will answer planning questions before coding starts.",
+  "Begin with exactly this visible decision line: Decision: proceed.",
+  "Do not choose Decision: ask_questions and do not return llm-question notes.",
+  "Resolve missing non-safety details with reasonable, reversible assumptions grounded in the graph, acceptance criteria, existing source, and project settings. List those assumptions explicitly.",
+  "When a missing fact prevents one optional detail, plan a complete, polished foundation that does not depend on it and record the limitation as a risk or follow-up; do not block the whole implementation or reduce the rest to a bare scaffold.",
+  ...planningPlanInstructions
+].join(" ");
+
+export function planningInstructions(planningQuestionsAllowed = true): string {
+  return planningQuestionsAllowed ? planningQuestionGateInstructions : automaticPlanningInstructions;
+}
 
 export const planningPatchJsonContract = [
   "Planning handoff JSON contract:",
@@ -836,6 +889,9 @@ export const planningPatchJsonContract = [
   "          \"id\": string,",
   "          \"title\": string,",
   "          \"summary\": string,",
+  "          \"acceptanceCriteria\": string[],",
+  "          \"relevantFiles\": string[],",
+  "          \"dependencies\": string[],",
   "          \"batchBudget\": number,",
   "          \"lightVerificationCommand\": string,",
   "          \"verificationCommand\": string",
@@ -863,14 +919,14 @@ export const planningPatchJsonContract = [
   "    \"runId\": \"run-current\",",
   "    \"summary\": \"Proceed with a two-step implementation plan.\",",
   "    \"runSummary\": {",
-  "      \"goal\": \"Create the smallest runnable app shell that matches the selected node acceptance criteria.\",",
-  "      \"approach\": \"Scaffold the shell first, then add the focused route-level feature work in ordered slices.\",",
+  "      \"goal\": \"Create a polished, runnable app foundation that matches the selected node acceptance criteria.\",",
+  "      \"approach\": \"Establish the product shell and visual system first, then add the focused route-level feature work in ordered slices.\",",
   "      \"assumptions\": [\"The current stack should stay in place.\", \"The default build command remains the main verification path.\"],",
   "      \"verificationPlan\": \"Run npm run typecheck after the first slice and npm run build at the end.\",",
   "      \"risks\": [\"Shared navigation and routing changes can affect multiple screens.\"],",
   "      \"implementationEffort\": \"fast\",",
   "      \"implementationTasks\": [",
-  "        { \"id\": \"task-1\", \"title\": \"Scaffold app shell\", \"summary\": \"Create the minimal runnable shell.\", \"batchBudget\": 1, \"lightVerificationCommand\": \"npm run typecheck\", \"verificationCommand\": \"npm run build\" }",
+  "        { \"id\": \"task-1\", \"title\": \"Build the product shell and visual foundation\", \"summary\": \"Create the runnable shell with the selected stack, entry route, coherent layout, and intentional responsive styling.\", \"acceptanceCriteria\": [\"The configured entry route renders without a runtime error.\", \"The interface has a coherent visual hierarchy and responsive behavior.\", \"The project has a finite build command.\"], \"relevantFiles\": [\"package.json\", \"src/main.ts\"], \"dependencies\": [], \"batchBudget\": 1, \"lightVerificationCommand\": \"npm run typecheck\", \"verificationCommand\": \"npm run build\" }",
   "      ]",
   "    },",
   "    \"operations\": []",
@@ -903,10 +959,18 @@ export const planningPatchJsonContract = [
   "}"
 ].join("\n");
 
+export const semanticSourceSliceInstructions = [
+  "Treat each implementation batch as one coherent semantic slice, not as a fixed file quota.",
+  "Keep tightly coupled files required for a runnable, reviewable, or meaningfully checkable checkpoint together, even when that means changing several files.",
+  "Do not widen the task merely to fill a batch. If the current task is safely completed in one slice, finish it in one batch.",
+  "If the same task needs another concrete source slice, preserve the completed checkpoint and explicitly continue with the smallest coherent remainder."
+].join(" ");
+
 export const sourceProposalBatchingInstructions = [
+  semanticSourceSliceInstructions,
   "Source proposal sizing: every propose-source-file operation must contain complete file content for create/replace actions; never return partial files, ellipses, TODO-only stubs, or prose summaries in place of content.",
   "If the full implementation is large, return the smallest self-contained runnable slice that fits the phase maxOutputTokens instead of trying to emit every file at once.",
-  "Prefer a small batch of closely related files per response. For starter scaffolds, include the minimal runnable shell first, then put any remaining follow-up in the run summary, not graph notes or Source Changes.",
+  "Prefer a small batch of closely related files per response. For starter scaffolds, include a coherent runnable product slice with its necessary structure and styling first, then put any remaining follow-up in the run summary, not graph notes or Source Changes.",
   "When a file would become very large, split it into smaller route, component, style, data, or utility files before proposing it.",
   "In archicodePatch.runSummary.implementationStatus, return complete when this batch finishes the requested implementation, continue when another source-file batch is needed, or blocked when coding cannot safely continue.",
   "When using implementationStatus continue, include runSummary.nextSourceSlice with the next concrete file slice to implement.",
@@ -976,8 +1040,42 @@ const codingPatchJsonContract = [
   "}"
 ].join("\n");
 
-export function orchestratorSystemInstructions(): string {
-  return [orchestratorSystemPrompt, llmOutputLanguageDirective()].join("\n\n");
+const codingOrchestratorSystemPrompt = [
+  "You are ArchiCode's source implementation agent.",
+  gaiaImplementationQualityInstructions,
+  "The phase-specific instructions in the current request are authoritative. Do not repeat planning, reopen the plan gate, or ask for project context that is already supplied.",
+  "The implementation plan is durable and has already been accepted by the harness. Work only on the current semantic step and preserve verified checkpoints.",
+  "Use the supplied project root, focused graph evidence, source files, and current-step packet as the source of truth. Inspect project files when exact content is needed.",
+  "Treat implementationScope as best-effort code-navigation hints; verify them against current files and never treat them as permissions or hard edit boundaries.",
+  "An empty workspace is not a blocker when the current step defines a stack and runnable scaffold.",
+  projectScaffoldSafetyInstructions,
+  "Do not launch a server, preview, simulator, emulator, watcher, or other long-running runtime. ArchiCode owns authoritative verification after the source handoff.",
+  "During coding, make source changes or return the required coding handoff. Do not return planning prose, questions, graph notes, node edits, run profiles, or policy-discovery requests.",
+  "Never approve your own work or claim verification that did not run."
+].join(" ");
+
+const stepReviewOrchestratorSystemPrompt = [
+  "You are ArchiCode's implementation checkpoint reviewer.",
+  gaiaImplementationQualityInstructions,
+  "This is a non-mutating review between implementation steps, not planning and not coding.",
+  "Judge the actual checkpoint against the complete durable plan, the current todo's acceptance criteria, the source diff, and deterministic verification evidence.",
+  "Accept only when the current todo is good enough and the change remains coherent with the whole plan. Otherwise request a focused fix or redo without discarding valid verified work.",
+  "For user-facing work, do not accept a merely compiling bare scaffold when the current todo calls for a finished experience. Check the diff for coherent visual hierarchy, responsive and accessible interaction states, credible content, and consistency with the product's design language.",
+  "Reject lazy shortcuts and needless complexity alike; require the simplest implementation that fully meets the product and engineering quality bar.",
+  "Return only the requested machine-readable checkpoint review object. Do not edit files, ask questions, regenerate the plan, or return graph operations."
+].join(" ");
+
+export function isImplementationCheckpointReview(phase: LlmPhase, promptSummary: string): boolean {
+  return phase === "review" && /^Review implementation todo\b/i.test(promptSummary.trim());
+}
+
+export function orchestratorSystemInstructions(phase: LlmPhase = "planning", promptSummary = ""): string {
+  const prompt = phase === "coding" || phase === "debugging"
+    ? codingOrchestratorSystemPrompt
+    : isImplementationCheckpointReview(phase, promptSummary)
+      ? stepReviewOrchestratorSystemPrompt
+      : orchestratorSystemPrompt;
+  return [prompt, llmOutputLanguageDirective()].join("\n\n");
 }
 
 export const codingSourceHandoffInstructions = [
@@ -992,13 +1090,40 @@ export const codingSourceHandoffInstructions = [
 ].join(" ");
 
 export const directWriteSourceAttributionInstructions = [
-  "After editing files directly, return exactly one archicodePatch JSON object with schemaVersion 1, the current runId, a concise summary, runSummary.implementationStatus set to complete, runSummary.sourceAttribution, and an empty operations array.",
+  "After editing files directly, return exactly one archicodePatch JSON object with schemaVersion 1, the current runId, a concise top-level summary beside schemaVersion, runSummary.implementationStatus, runSummary.sourceAttribution, and an empty operations array.",
+  "Keep summary at archicodePatch.summary; do not nest it inside runSummary.",
+  "Set implementationStatus to complete when the current task is complete, continue only when this same task has another concrete semantic slice, or blocked when coding cannot safely continue. Include nextSourceSlice when continuing.",
   "sourceAttribution must contain one entry for every file you changed: { path: project-relative string, nodeIds: string[] }.",
   "Use only IDs from sourceAttribution.allowedNodes in the supplied run context. Include multiple node IDs when a shared file directly supports multiple nodes.",
   "Do not include file contents, source-file proposals, graph operations, or attribution for unchanged files."
 ].join(" ");
 
-export function phaseHandoffInstructions(phase: LlmPhase, structuredSourceHandoff = false): string {
+export const implementationStepReviewInstructions = [
+  "Review the completed implementation checkpoint against the complete durable plan.",
+  gaiaImplementationQualityInstructions,
+  "Return exactly one JSON object with this shape:",
+  "{ \"archicodeStepReview\": { \"decision\": \"accept\" | \"fix\" | \"redo\", \"summary\": string, \"repairInstructions\": string } }",
+  "Use accept only when the current todo's acceptance criteria are met well enough to advance and the checkpoint does not conflict with the remaining plan.",
+  "Use fix when the current files should be repaired incrementally; repairInstructions must name the concrete deficiency and expected correction.",
+  "Use redo only when the current step rests on an incorrect foundation and should be reworked; preserve any valid work that can safely remain.",
+  "A passing deterministic check is evidence, not proof of plan completeness. A failing deterministic check cannot be accepted.",
+  "Full build/package verification may be intentionally deferred to final whole-plan verification. When the checkpoint explicitly says so, do not request fix or redo solely because that command has not run yet; evaluate the authoritative current files, actual diff, acceptance criteria, and any available lighter check.",
+  "Treat authoritative current file reads and the actual filesystem diff as stronger evidence than semantic retrieval, earlier plan previews, or cached source summaries.",
+  "Verify integration, not only file existence: newly added styles, assets, routes, configuration, dependencies, and tests must be wired into the actual product path that uses them.",
+  "Do not accept broad ignore rules that hide legitimate source files, verification-generated source artifacts, unused design-system files, abandoned scaffold/demo residue, or duplicate competing implementations.",
+  "When new test infrastructure was introduced, require evidence that its dependencies, configuration, runtime prerequisites, and commands form one portable, runnable setup proportionate to the task.",
+  "For user-facing work, accept only when the source diff implements an intentional, coherent, responsive, and accessible experience rather than an unstyled or placeholder-only minimum, unless the user explicitly requested that form.",
+  "Treat objectively incorrect user-facing states as fix-worthy rather than harmless nits, including contradictory active/navigation states, misleading accessibility semantics, product copy that exposes implementation/scaffold/template internals, visibly unfinished placeholders, or presentation shortcuts that violate the established design system.",
+  "Require proportionate senior-level engineering: no lazy shortcuts or unfinished stubs, and no speculative abstractions or dependencies.",
+  "Do not create a new plan, change unrelated future todos, ask the user questions, edit files, or return archicodePatch."
+].join(" ");
+
+export function phaseHandoffInstructions(
+  phase: LlmPhase,
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true,
+  implementationCheckpointReview = false
+): string {
   if (phase === "coding") {
     if (structuredSourceHandoff) {
       return [
@@ -1027,8 +1152,11 @@ export function phaseHandoffInstructions(phase: LlmPhase, structuredSourceHandof
     }
     return `You are ${pandoraAgent.title}, ArchiCode's debugging agent. Debug the failed run from logs and diffs. Return an archicodePatch JSON object using the coding handoff schema with the smallest repair source-file proposals, or fail with a clear run-level reason. ${codingSourceHandoffInstructions} ${sourceProposalBatchingInstructions}`;
   }
+  if (phase === "review" && implementationCheckpointReview) {
+    return implementationStepReviewInstructions;
+  }
   if (phase === "planning") {
-    return `You are ${gaiaAgent.title}, ArchiCode's implementation agent. This is your non-mutating planning phase before coding. ${planningQuestionGateInstructions} ${planningPatchJsonContract}`;
+    return `You are ${gaiaAgent.title}, ArchiCode's implementation agent. This is your non-mutating planning phase before coding. ${planningInstructions(planningQuestionsAllowed)} ${planningPatchJsonContract}`;
   }
   return "This is a non-mutating phase unless you return reviewed archicodePatch operations.";
 }
@@ -1233,10 +1361,10 @@ export function localResearchTranscriptFromContinuation(
 }
 
 const researchMemoryToolContract = [
-  "Optional semantic memory-delta contract:",
+  "Required semantic memory-delta contract for every non-empty parent Research turn:",
   researchDurableMemoryPolicy,
-  "Only when useful semantic detail cannot be derived from host-observed events, archicode_update_memory accepts a research memory delta with optional summary and arrays for decisions, todos, openQuestions, links, facts, assumptions, graphRefs, runRefs, fileRefs, artifactRefs, imageRefs, and debugFindings.",
-  "The summary is the long-term compass for future research turns: keep concise cumulative meeting notes, preserving earlier durable direction while adding new decisions, unresolved questions, and next focus.",
+  "archicode_update_memory accepts a research memory delta with optional summary and arrays for decisions, todos, openQuestions, links, facts, assumptions, graphRefs, runRefs, fileRefs, artifactRefs, imageRefs, and debugFindings.",
+  "The summary is the long-term compass for future research turns: keep concise cumulative chronological meeting notes in plain text, preserving earlier durable direction while adding new decisions, unresolved questions, and next focus.",
   "Do not write a raw chat log, generic capability blurb, or transient explanation into memory.",
   "Use canonical structured records rather than raw string arrays. Include sourceMessageIds when known, omit inapplicable optional graph ids instead of null, and never include raw file or image dumps."
 ].join("\n");
@@ -1246,7 +1374,7 @@ const researchChangeSetJsonContract = [
   "Return normal prose when you are answering the user, planning, clarifying, researching, or confirming a graph-edit scope. Include exactly one fenced ```json block with this top-level shape: { \"archicodeResearch\": { ... } } only after the user has affirmed a previously described concrete graph-edit scope, or explicitly asks you to show/prepare the review card now. The review card's buttons or auto-approve setting remain the mechanism that applies or rejects the change.",
   "Do not return a bare object with answer, summary, or changeSet at the top level; answer, summary, and changeSet belong inside archicodeResearch.",
   "The archicodeResearch.answer field is the visible chat response. When the user asks to edit, create, update, delete, or move a graph item, inspect the affected nodes, edges, descriptions, acceptance criteria, and nearby graph context before proposing a change. State the concrete, coherent scope you intend to put on the review card, including related connections or node updates that should change together. If the user explicitly asks to propose, prepare, or show the review card directly and the scope is concrete, treat that request as confirmation and return the review-card changeSet after inspection in the same turn. Otherwise, ask every necessary clarifying question in that same response and ask once for confirmation; do not return a changeSet until the user affirms. For planning or brainstorming, answer in normal prose without a changeSet.",
-  "Do not include memoryDelta, researchMemoryDelta, or archicodeResearchMemory inside archicodeResearch. ArchiCode derives durable continuity from persisted host events; an optional archicode_update_memory call may add semantic details, but it is never required to finish the user's task.",
+  "Do not include memoryDelta, researchMemoryDelta, or archicodeResearchMemory inside archicodeResearch. Deliver memory through exactly one archicode_update_memory call in the same final response; use an empty object only when the turn is truly ephemeral.",
   "archicodeResearch schema:",
   "{",
   "  \"archicodeResearch\": {",
@@ -1421,11 +1549,12 @@ export function availableProviderModelOverride(provider: Provider, modelOverride
 }
 
 export function inferModelCapabilityProfile(provider: Provider, modelOverride?: string): ModelCapabilityProfile {
-  const model = (modelOverride ?? provider.model ?? "").toLowerCase();
+  const selectedModel = modelOverride?.trim() || provider.model?.trim();
+  const model = (selectedModel ?? "").toLowerCase();
   if (provider.kind === "offline-manual") {
     return {
       providerKind: provider.kind,
-      model: provider.model,
+      model: selectedModel,
       supportsTemperature: false,
       supportsReasoning: false,
       supportsThinking: false,
@@ -1437,7 +1566,7 @@ export function inferModelCapabilityProfile(provider: Provider, modelOverride?: 
   if (provider.kind === "codex-local" || provider.kind === "claude-local" || provider.kind === "opencode-local" || provider.kind === "antigravity-local" || provider.kind === "grok-local" || provider.kind === "kimi-local") {
     return {
       providerKind: provider.kind,
-      model: provider.model,
+      model: selectedModel,
       supportsTemperature: false,
       supportsReasoning: false,
       supportsThinking: false,
@@ -1447,17 +1576,11 @@ export function inferModelCapabilityProfile(provider: Provider, modelOverride?: 
     };
   }
   if (provider.kind === "anthropic-compatible") {
-    const supportsThinking = model.includes("claude") && (
-      model.includes("sonnet-5") ||
-      model.includes("sonnet-4") ||
-      model.includes("opus-4") ||
-      model.includes("haiku-4") ||
-      model.includes("3.7")
-    );
+    const supportsThinking = anthropicModelSupportsThinking(model);
     return {
       providerKind: provider.kind,
-      model: provider.model,
-      supportsTemperature: true,
+      model: selectedModel,
+      supportsTemperature: temperatureControlFor(provider.kind, selectedModel, "off").mode === "configurable",
       supportsReasoning: supportsThinking,
       supportsThinking,
       supportsMaxOutputTokens: true,
@@ -1469,8 +1592,8 @@ export function inferModelCapabilityProfile(provider: Provider, modelOverride?: 
   const supportsReasoning = /\b(o1|o3|o4|gpt-5)\b/.test(model) || model.includes("reasoning");
   return {
     providerKind: provider.kind,
-    model: provider.model,
-    supportsTemperature: true,
+    model: selectedModel,
+    supportsTemperature: temperatureControlFor(provider.kind, selectedModel, "off").mode === "configurable",
     supportsReasoning,
     supportsThinking: false,
     supportsMaxOutputTokens: true,
@@ -1485,14 +1608,19 @@ export function reasoningEffort(mode: PhaseModelPolicy["reasoningMode"]): "low" 
 }
 
 export function phasePolicyText(phase: LlmPhase, policy: PhaseModelPolicy, profile: ModelCapabilityProfile): string {
+  const temperatureControl = temperatureControlFor(profile.providerKind, profile.model, policy.reasoningMode);
+  const temperature = requestTemperatureFor(profile.providerKind, profile.model, policy);
+  const temperatureLine = temperature !== undefined
+    ? [`- temperature: ${temperature}`]
+    : [];
   return [
     "ArchiCode phase model policy:",
     `- phase: ${phase}`,
-    `- temperature: ${policy.temperature ?? "provider default"}`,
+    ...temperatureLine,
     `- reasoningMode: ${policy.reasoningMode}`,
     `- maxOutputTokens: ${policy.maxOutputTokens ?? "provider default"}`,
     `- modelOverride: ${policy.modelOverride ?? "none"}`,
-    `- providerCapability: temperature=${profile.supportsTemperature}, reasoning=${profile.supportsReasoning}, thinking=${profile.supportsThinking}, imageInput=${profile.supportsImageInput}`
+    `- providerCapability: temperature=${temperatureControl.mode}, reasoning=${profile.supportsReasoning}, thinking=${profile.supportsThinking}, imageInput=${profile.supportsImageInput}`
   ].join("\n");
 }
 
@@ -1515,7 +1643,8 @@ export function orchestratorUserPromptParts(
   profile: ModelCapabilityProfile,
   selectedSkillsPrompt = "",
   imageAttachments?: ProviderImageAttachment[],
-  structuredSourceHandoff = false
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true
 ): { stable: string; volatile: string } {
   return {
     stable: [
@@ -1526,7 +1655,12 @@ export function orchestratorUserPromptParts(
     volatile: [
       "",
       `ArchiCode phase: ${phase}.`,
-      phaseHandoffInstructions(phase, structuredSourceHandoff),
+      phaseHandoffInstructions(
+        phase,
+        structuredSourceHandoff,
+        planningQuestionsAllowed,
+        isImplementationCheckpointReview(phase, promptSummary)
+      ),
       phasePolicyText(phase, policy, profile),
       imageAttachmentText(imageAttachments),
       webSearchLine,
@@ -1545,9 +1679,21 @@ export function orchestratorUserPromptText(
   profile: ModelCapabilityProfile,
   selectedSkillsPrompt = "",
   imageAttachments?: ProviderImageAttachment[],
-  structuredSourceHandoff = false
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true
 ): string {
-  const parts = orchestratorUserPromptParts(contextText, promptSummary, webSearchLine, phase, policy, profile, selectedSkillsPrompt, imageAttachments, structuredSourceHandoff);
+  const parts = orchestratorUserPromptParts(
+    contextText,
+    promptSummary,
+    webSearchLine,
+    phase,
+    policy,
+    profile,
+    selectedSkillsPrompt,
+    imageAttachments,
+    structuredSourceHandoff,
+    planningQuestionsAllowed
+  );
   return `${parts.stable}\n${parts.volatile}`;
 }
 

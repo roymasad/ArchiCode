@@ -306,6 +306,7 @@ export type ArchicodeState = {
   codebaseOnboarding: CodebaseOnboarding | null;
   projectSettingsRequest: ProjectSettingsRequest | null;
   pendingRunKeys: string[];
+  runTargetRefreshPendingRunIds: string[];
   runtimeServices: RuntimeService[];
   patchProposals: PatchProposalView[];
   providerHealth: Record<string, ProviderHealthResult>;

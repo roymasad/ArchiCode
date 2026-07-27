@@ -73,6 +73,66 @@ describe("run error summaries", () => {
     expect(collectRunErrors([run])).toHaveLength(1);
   });
 
+  it("does not publish a recoverable verification issue in Errors while repair is active", () => {
+    const run = makeRun({
+      status: "debugging",
+      phase: "debugging",
+      origin: "auto-verification-debug",
+      automaticVerificationDebugAttempts: 1,
+      lastVerification: {
+        command: "npm run build",
+        exitCode: 1,
+        at: "2026-06-25T12:01:00.000Z"
+      },
+      logs: [
+        {
+          at: "2026-06-25T12:01:00.000Z",
+          stream: "stderr",
+          text: "ERROR: npm run build exited with code 1"
+        },
+        {
+          at: "2026-06-25T12:01:01.000Z",
+          stream: "system",
+          text: "Automatic repair pass 1/10 is starting after verification found an issue."
+        }
+      ]
+    });
+
+    expect(runFailureDetails(run)).toBeNull();
+    expect(runFailureMessage(run)).toBeNull();
+    expect(collectRunErrors([run])).toEqual([]);
+  });
+
+  it("publishes the verification failure after the automatic repair budget is exhausted", () => {
+    const run = makeRun({
+      status: "failed",
+      phase: "complete",
+      origin: "auto-verification-debug",
+      automaticVerificationDebugAttempts: 10,
+      lastVerification: {
+        command: "npm run test",
+        exitCode: 1,
+        at: "2026-06-25T12:10:00.000Z"
+      },
+      logs: [
+        {
+          at: "2026-06-25T12:10:00.000Z",
+          stream: "stderr",
+          text: "ERROR: npm run test still fails"
+        },
+        {
+          at: "2026-06-25T12:10:01.000Z",
+          stream: "system",
+          text: "Automatic repair budget exhausted after 10/10 passes."
+        }
+      ],
+      runInstructions: "Verification could not be repaired after 10/10 automatic repair passes."
+    });
+
+    expect(runFailureDetails(run)?.title).toBe("Tests failed");
+    expect(collectRunErrors([run])).toHaveLength(1);
+  });
+
   it("classifies provider quota failures separately from verification failures", () => {
     const run = makeRun({
       status: "failed",

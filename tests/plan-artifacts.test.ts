@@ -71,7 +71,7 @@ describe("plan artifact formatting", () => {
     expect(formatted).toContain("Verification");
     expect(formatted).toContain("Risks");
     expect(formatted).toContain("1. Create ContactPage.vue");
-    expect(formatted).toContain("Batch budget: 1");
+    expect(formatted).toContain("Initial checkpoint estimate: 1");
     expect(formatted).toContain("Planning Prompt");
     expect(formatted).toContain("Scope");
     expect(formatted).toContain("Rollback");

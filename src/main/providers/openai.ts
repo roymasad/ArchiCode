@@ -1,4 +1,5 @@
 import type { LlmPhase, PhaseModelPolicy, ProjectSettings } from "../../shared/schema";
+import { requestTemperature } from "../../shared/temperatureControls";
 import type { ProviderMcpTool } from "../mcp";
 import { type Provider, type ProviderCallOptions, type ProviderImageAttachment, type RawLlmUsage, type ResearchProviderContinuation, type ResearchProviderOptions, appendTextAttachmentBlock, applyOpenRouterSessionId, createUsageAccumulator, extractContextWindowFromModels, extractModelCapabilitiesFromModels, extractModelIdsFromModels, extractionSystemPrompt, imageAttachmentsForPrompt, imageLabelText, inferModelCapabilityProfile, isOpenRouterProvider, orchestratorSystemInstructions, orchestratorUserPromptParts, orchestratorUserPromptText, phasePolicyText, reasoningEffort, researchCurrentMessageText, researchHistoryThread, researchStableContextText, researchSystemInstructions, resolveModelId } from "../providers";
 import { runAgentLoop, type AgentToolResult } from "../agentRuntime";
@@ -213,7 +214,7 @@ export async function callOpenAIChatCompatible(
   try {
     const baseUrl = provider.baseUrl ?? "https://api.openai.com/v1";
     const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
-    const body = buildOpenAICompatibleBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff);
+    const body = buildOpenAICompatibleBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff, options.planningQuestionsAllowed);
     applyOpenRouterSessionId(body, provider, options.cacheSessionId);
     const imageContent = profile.supportsImageInput ? await openAiImageContent(options.imageAttachments) : [];
     if (imageContent.length || options.textAttachments?.length) {
@@ -355,7 +356,7 @@ export async function callOpenAIResponsesCompatible(
 ): Promise<string> {
   const baseUrl = provider.baseUrl ?? "https://api.openai.com/v1";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
-  const body = buildOpenAIResponsesBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff);
+  const body = buildOpenAIResponsesBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff, options.planningQuestionsAllowed);
   applyOpenRouterSessionId(body, provider, options.cacheSessionId);
   const imageContent = profile.supportsImageInput ? await openAiResponsesImageContent(options.imageAttachments) : [];
   if (imageContent.length && typeof body.input === "string") {
@@ -1204,6 +1205,8 @@ export async function buildOpenAIResearchResponsesBody(
     ...openAiResponsesTools(options.mcpTools ?? [])
   ];
   if (tools.length) body.tools = tools;
+  const temperature = requestTemperature(provider, policy);
+  if (temperature !== undefined) body.temperature = temperature;
   if (profile.supportsMaxOutputTokens && policy.maxOutputTokens) body.max_output_tokens = policy.maxOutputTokens;
   const effort = reasoningEffort(policy.reasoningMode);
   if (profile.reasoningField === "reasoning_effort" && effort) body.reasoning = { effort };
@@ -1245,7 +1248,8 @@ export async function buildOpenAIResearchChatCompletionsBody(
     model: policy.modelOverride?.trim() || provider.model || "gpt-5.5",
     messages
   };
-  if (profile.supportsTemperature && policy.temperature !== undefined) body.temperature = policy.temperature;
+  const temperature = requestTemperature(provider, policy);
+  if (temperature !== undefined) body.temperature = temperature;
   addOpenAiTokenLimit(body, String(body.model ?? ""), profile.supportsMaxOutputTokens ? policy.maxOutputTokens : undefined);
   const effort = reasoningEffort(policy.reasoningMode);
   if (profile.reasoningField === "reasoning_effort" && effort) body.reasoning_effort = effort;
@@ -1296,7 +1300,8 @@ export function buildOpenAICompatibleBody(
   selectedSkillsPrompt = "",
   imageAttachments?: ProviderImageAttachment[],
   bareExtraction = false,
-  structuredSourceHandoff = false
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: policy.modelOverride?.trim() || provider.model || "gpt-5.5",
@@ -1317,7 +1322,8 @@ export function buildOpenAICompatibleBody(
         profile,
         selectedSkillsPrompt,
         imageAttachments,
-        structuredSourceHandoff
+        structuredSourceHandoff,
+        planningQuestionsAllowed
       );
       // OpenRouter forwards Anthropic-style cache_control markers to upstreams
       // that only cache explicitly (Anthropic, Alibaba-served Qwen). Other
@@ -1325,12 +1331,12 @@ export function buildOpenAICompatibleBody(
       // joined string (implicit prefix caching needs no markers).
       if (!isOpenRouterProvider(provider)) {
         return [
-          { role: "system", content: orchestratorSystemInstructions() },
+          { role: "system", content: orchestratorSystemInstructions(phase, promptSummary) },
           { role: "user", content: `${parts.stable}\n${parts.volatile}` }
         ];
       }
       return [
-        { role: "system", content: [{ type: "text", text: orchestratorSystemInstructions(), cache_control: { type: "ephemeral" } }] },
+        { role: "system", content: [{ type: "text", text: orchestratorSystemInstructions(phase, promptSummary), cache_control: { type: "ephemeral" } }] },
         {
           role: "user",
           content: [
@@ -1341,7 +1347,8 @@ export function buildOpenAICompatibleBody(
       ];
     })()
   };
-  if (profile.supportsTemperature && policy.temperature !== undefined) body.temperature = policy.temperature;
+  const temperature = requestTemperature(provider, policy);
+  if (temperature !== undefined) body.temperature = temperature;
   addOpenAiTokenLimit(body, String(body.model ?? ""), profile.supportsMaxOutputTokens ? policy.maxOutputTokens : undefined);
   const effort = reasoningEffort(policy.reasoningMode);
   if (profile.reasoningField === "reasoning_effort" && effort) body.reasoning_effort = effort;
@@ -1359,12 +1366,13 @@ export function buildOpenAIResponsesBody(
   selectedSkillsPrompt = "",
   imageAttachments?: ProviderImageAttachment[],
   bareExtraction = false,
-  structuredSourceHandoff = false
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true
 ): Record<string, unknown> {
   const model = openAiModel(provider, policy);
   const body: Record<string, unknown> = {
     model,
-    instructions: bareExtraction ? extractionSystemPrompt : orchestratorSystemInstructions(),
+    instructions: bareExtraction ? extractionSystemPrompt : orchestratorSystemInstructions(phase, promptSummary),
     input: bareExtraction ? contextText : orchestratorUserPromptText(
       contextText,
       promptSummary,
@@ -1376,11 +1384,14 @@ export function buildOpenAIResponsesBody(
       profile,
       selectedSkillsPrompt,
       imageAttachments,
-      structuredSourceHandoff
+      structuredSourceHandoff,
+      planningQuestionsAllowed
     )
   };
   addOpenAiResponsesVerbosity(body, provider, model);
   if (webSearchEnabled) body.tools = [{ type: "web_search" }];
+  const temperature = requestTemperature(provider, policy);
+  if (temperature !== undefined) body.temperature = temperature;
   if (profile.supportsMaxOutputTokens && policy.maxOutputTokens) body.max_output_tokens = policy.maxOutputTokens;
   const effort = reasoningEffort(policy.reasoningMode);
   if (profile.reasoningField === "reasoning_effort" && effort) body.reasoning = { effort };

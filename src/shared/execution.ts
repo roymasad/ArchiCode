@@ -407,8 +407,29 @@ const READ_ONLY_PACKAGE_SUBCOMMANDS = [
   "why"
 ];
 
+function isDestructiveRootScaffoldCommand(base: string, args: string[]): boolean {
+  if (!args.includes(".")) return false;
+  if (!args.some((arg) => arg === "--overwrite" || arg === "--force" || arg === "-f")) return false;
+
+  const scaffoldTokens = args.filter((arg) => !arg.startsWith("-") && arg !== "." && arg !== "--");
+  const invokesGenerator = scaffoldTokens.some((arg) => {
+    const versionSeparator = arg.lastIndexOf("@");
+    const packageName = versionSeparator > 0 ? arg.slice(0, versionSeparator) : arg;
+    return packageName === "vite" ||
+      packageName.startsWith("create-") ||
+      packageName.includes("/create-");
+  });
+  if (!invokesGenerator) return false;
+
+  return base === "npx" ||
+    base === "bunx" ||
+    ((base === "npm" || base === "pnpm" || base === "yarn") &&
+      args.some((arg) => ["create", "init", "exec", "dlx"].includes(arg)));
+}
+
 function classifyPackageManagerCommand(base: string, args: string[]): ShellCommandRisk {
   if (args.length === 0 || isVersionOrHelpCommand(args)) return "low";
+  if (isDestructiveRootScaffoldCommand(base, args)) return "high";
 
   if (base === "npx" || base === "bunx") return "medium";
   if ((base === "pnpm" || base === "yarn") && args[0] === "dlx") return "medium";
@@ -456,6 +477,67 @@ function isLowRiskBaseCommand(base: string, args: string[]): boolean {
 }
 
 type CompoundSegment = { text: string; viaPipe: boolean };
+
+function runtimeShellPlatform(): string {
+  return typeof process === "undefined" ? "" : process.platform;
+}
+
+/**
+ * Removes only redirections that discard stderr or merge it into stdout.
+ * These do not write project files, but must be recognized outside quotes so
+ * real output redirection and ambiguous shell syntax remain safety-classified.
+ */
+function stripHarmlessStderrRedirections(command: string, platform = runtimeShellPlatform()): string {
+  let output = "";
+  let quote: "'" | "\"" | null = null;
+  let escaping = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index] as string;
+    if (escaping) {
+      output += char;
+      escaping = false;
+      continue;
+    }
+    if (quote === "'") {
+      output += char;
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (quote === "\"") {
+      output += char;
+      if (char === "\"") quote = null;
+      else if (char === "\\") escaping = true;
+      continue;
+    }
+    if (char === "'" || char === "\"") {
+      quote = char;
+      output += char;
+      continue;
+    }
+    if (char === "\\") {
+      escaping = true;
+      output += char;
+      continue;
+    }
+
+    const previous = command[index - 1];
+    const atShellTokenBoundary = index === 0 || /[\s;&|]/.test(previous as string);
+    if (char === "2" && atShellTokenBoundary) {
+      const remainder = command.slice(index);
+      const streamMerge = remainder.match(/^2>&1(?=$|[\s;&|])/);
+      const discardTarget = platform === "win32" ? "(?:\\/dev\\/null|NUL)" : "\\/dev\\/null";
+      const stderrDiscard = remainder.match(new RegExp(`^2>>?[ \\t]*${discardTarget}(?=$|[\\s;&|])`, "i"));
+      const harmless = streamMerge?.[0] ?? stderrDiscard?.[0];
+      if (harmless) {
+        if (output && !/\s$/.test(output)) output += " ";
+        index += harmless.length - 1;
+        continue;
+      }
+    }
+    output += char;
+  }
+  return output;
+}
 
 /**
  * Splits a compound command on its top-level separators (&&, ||, |, ;,
@@ -539,7 +621,7 @@ const RISK_SEVERITY: Record<ShellCommandRisk, number> = { low: 0, medium: 1, hig
  * interpreter stays high regardless (`curl … | sh` executes the piped stream
  * even though each segment looks tame on its own).
  */
-function classifyCompoundCommandRisk(command: string): ShellCommandRisk {
+function classifyCompoundCommandRisk(command: string, platform: string): ShellCommandRisk {
   const segments = splitCompoundShellSegments(command);
   if (!segments || segments.length === 0) return "high";
   if (segments.length === 1 && segments[0]?.text === command) return "high";
@@ -547,25 +629,25 @@ function classifyCompoundCommandRisk(command: string): ShellCommandRisk {
   for (const segment of segments) {
     const segmentBase = normalizeCommandToken(parseShellCommand(segment.text).tokens[0] ?? "");
     if (segment.viaPipe && HIGH_RISK_INLINE_SCRIPT_COMMANDS.includes(segmentBase)) return "high";
-    const risk = classifyCommandRisk(segment.text);
+    const risk = classifyCommandRiskForPlatform(segment.text, platform);
     if (RISK_SEVERITY[risk] > RISK_SEVERITY[worst]) worst = risk;
   }
   return worst;
 }
 
-export function classifyCommandRisk(command: string): ShellCommandRisk {
-  const normalized = command.trim();
+export function classifyCommandRiskForPlatform(command: string, platform: string): ShellCommandRisk {
+  const normalized = stripHarmlessStderrRedirections(command, platform).trim();
   if (!normalized) return "low";
 
   const outputRedirection = parseSimpleOutputRedirection(normalized);
   if (outputRedirection) {
-    const sourceRisk = classifyCommandRisk(outputRedirection.sourceCommand);
+    const sourceRisk = classifyCommandRiskForPlatform(outputRedirection.sourceCommand, platform);
     return sourceRisk === "high" ? "high" : "medium";
   }
 
   const parsed = parseShellCommand(normalized);
   if (parsed.unterminatedQuote) return "high";
-  if (parsed.sawControlSyntax) return classifyCompoundCommandRisk(normalized);
+  if (parsed.sawControlSyntax) return classifyCompoundCommandRisk(normalized, platform);
   if (parsed.tokens.length === 0) return "low";
 
   const [rawBase, ...rawArgs] = parsed.tokens;
@@ -582,6 +664,10 @@ export function classifyCommandRisk(command: string): ShellCommandRisk {
   if (PACKAGE_MANAGER_COMMANDS.includes(base)) return classifyPackageManagerCommand(base, args);
   if (isLowRiskBaseCommand(base, args)) return "low";
   return "medium";
+}
+
+export function classifyCommandRisk(command: string): ShellCommandRisk {
+  return classifyCommandRiskForPlatform(command, runtimeShellPlatform());
 }
 
 // A command's base binary is "known" when the risk classifier recognizes it
@@ -602,7 +688,7 @@ const KNOWN_BASE_COMMANDS = new Set<string>([
 ]);
 
 export function isKnownBinary(command: string): boolean {
-  const normalized = command.trim();
+  const normalized = stripHarmlessStderrRedirections(command).trim();
   const outputRedirection = parseSimpleOutputRedirection(normalized);
   if (outputRedirection) return isKnownBinary(outputRedirection.sourceCommand);
   const parsed = parseShellCommand(normalized);
@@ -645,14 +731,18 @@ export function embeddedClassifyCommandRiskSource(functionName = "classify"): st
     isVersionOrHelpCommand.toString(),
     gitSubcommandAndArgs.toString(),
     classifyGitCommand.toString(),
+    isDestructiveRootScaffoldCommand.toString(),
     classifyPackageManagerCommand.toString(),
     classifyInterpreterCommand.toString(),
     classifyDockerCommand.toString(),
     classifyKubectlCommand.toString(),
     isLowRiskBaseCommand.toString(),
     parseSimpleOutputRedirection.toString(),
+    runtimeShellPlatform.toString(),
+    stripHarmlessStderrRedirections.toString(),
     splitCompoundShellSegments.toString(),
     classifyCompoundCommandRisk.toString(),
+    classifyCommandRiskForPlatform.toString(),
     classifyCommandRisk.toString(),
     functionName === "classifyCommandRisk" ? "" : `const ${functionName} = classifyCommandRisk;`
   ].filter(Boolean).join("\n\n");

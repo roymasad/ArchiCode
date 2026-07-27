@@ -98,6 +98,7 @@ export const useArchicodeStore = create<ArchicodeState>((set, get) => {
   codebaseOnboarding: null,
   projectSettingsRequest: null,
   pendingRunKeys: [],
+  runTargetRefreshPendingRunIds: [],
   runtimeServices: [],
   patchProposals: [],
   providerHealth: {},

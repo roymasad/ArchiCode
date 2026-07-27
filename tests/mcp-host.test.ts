@@ -358,7 +358,7 @@ describe("Hosted ArchiCode MCP", () => {
     const aliasArtifact = JSON.parse(aliasArtifactResult.result.content[0].text);
     expect(aliasArtifact).toMatchObject({
       id: hostedNote.attachmentIds[0],
-      path: expect.stringContaining("note-notes.md")
+      path: expect.stringMatching(/note-notes-.+\.md$/)
     });
   });
 

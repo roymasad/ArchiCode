@@ -92,7 +92,7 @@ import {
 } from "./ui";
 
 
-import { AutoSizeTextArea, type CustomNodePropertyType, GroupColorSwatches, type NodeRule, type NoteFilter, type ReadinessItem, acceptanceCriteriaFieldHint, appendCustomNodeTypeHistory, appendLocalEdgeLabelHistory, buildQuestionAnswerThreads, clampNodeSize, createNodeRuleId, customKeysFieldHint, customPropertyId, customPropertyTypeLabels, customPropertyTypeOptions, defaultAccentColor, defaultEdgeWidth, defaultNodeSize, descriptionFieldHint, displayNoteLabel, edgeColorOptions, edgeLineStyleOptions, fileNameFromPath, flagTooltips, flags, groupFieldHint, inferRuleTitle, isBuiltInNodeType, isDefaultVisibleNote, isImageArtifact, isNonImageArtifact, isResolvableNote, isSystemGeneratedNote, mixedColorValue, mixedGroupValue, moduleProfileAutoValue, moduleProfileNoneValue, noGroupValue, nodeColorSwatches, nodeShapeOptions, nodeSizeBounds, noteFilterOptions, noteSearchText, removeCustomNodeTypeHistory, renderCustomPropertyWidget, sortNodeNotes, stageFieldHint, stages, statusTone, techStackFieldHint, titleFieldHint, typeFieldHint, uniqueArtifacts, utilityTabValues, withCustomPropertyValue, withoutCustomProperty, writeClipboardText } from "./nodeInspectorShared";
+import { AutoSizeTextArea, type CustomNodePropertyType, DraftNumberInput, GroupColorSwatches, type NodeRule, type NoteFilter, type ReadinessItem, acceptanceCriteriaFieldHint, appendCustomNodeTypeHistory, appendLocalEdgeLabelHistory, buildQuestionAnswerThreads, clampNodeSize, createNodeRuleId, customKeysFieldHint, customPropertyId, customPropertyTypeLabels, customPropertyTypeOptions, defaultAccentColor, defaultEdgeWidth, defaultNodeSize, descriptionFieldHint, displayNoteLabel, edgeColorOptions, edgeLineStyleOptions, fileNameFromPath, flagTooltips, flags, groupFieldHint, inferRuleTitle, isBuiltInNodeType, isDefaultVisibleNote, isImageArtifact, isNonImageArtifact, isResolvableNote, isSystemGeneratedNote, mixedColorValue, mixedGroupValue, moduleProfileAutoValue, moduleProfileNoneValue, noGroupValue, nodeColorSwatches, nodeShapeOptions, nodeSizeBounds, noteFilterOptions, noteSearchText, removeCustomNodeTypeHistory, renderCustomPropertyWidget, sortNodeNotes, stageFieldHint, stages, statusTone, techStackFieldHint, titleFieldHint, typeFieldHint, uniqueArtifacts, utilityTabValues, withCustomPropertyValue, withoutCustomProperty, writeClipboardText } from "./nodeInspectorShared";
 
 const ruleKindOptions: Array<{ value: NonNullable<NodeRule["kind"]>; label: string; hint: string; tooltip: string }> = [
   {
@@ -548,12 +548,18 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
   const [typePickerQuery, setTypePickerQuery] = useState("");
   const [detailFlowPickerOpen, setDetailFlowPickerOpen] = useState(false);
   const [detailFlowPickerQuery, setDetailFlowPickerQuery] = useState("");
+  const [edgeLabelDraft, setEdgeLabelDraft] = useState("");
+  const [titleDraft, setTitleDraft] = useState("");
   const [typeDraft, setTypeDraft] = useState("");
+  const [descriptionDraft, setDescriptionDraft] = useState("");
   const [techStackDraft, setTechStackDraft] = useState("");
   const [acceptanceCriteriaDraft, setAcceptanceCriteriaDraft] = useState("");
+  const titleDraftLastSyncedRef = useRef<string | null>(null);
   const typeDraftLastSyncedRef = useRef<string | null>(null);
+  const descriptionDraftLastSyncedRef = useRef<string | null>(null);
   const techStackDraftLastSyncedRef = useRef<string | null>(null);
   const acceptanceCriteriaDraftLastSyncedRef = useRef<string | null>(null);
+  const edgeLabelDraftLastSyncedRef = useRef<string | null>(null);
   const detailsScrollViewportRef = useRef<HTMLDivElement | null>(null);
   const detailsScrollTopRef = useRef(0);
   const lastDetailsNodeIdRef = useRef<string | null>(null);
@@ -639,6 +645,20 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
   }, [edge?.id]);
 
   useEffect(() => {
+    const value = edge?.label ?? "";
+    edgeLabelDraftLastSyncedRef.current = value;
+    setEdgeLabelDraft(value);
+  }, [edge?.id]);
+
+  useEffect(() => {
+    if (!edge) return;
+    const value = edge.label ?? "";
+    if (value === edgeLabelDraftLastSyncedRef.current) return;
+    edgeLabelDraftLastSyncedRef.current = value;
+    setEdgeLabelDraft(value);
+  }, [edge?.label]);
+
+  useEffect(() => {
     if (inspectorTab !== "advanced") {
       setImplementationScopeExpanded(false);
       setSemanticContextExpanded(false);
@@ -659,6 +679,19 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
   }, [node?.id]);
 
   useEffect(() => {
+    const value = node?.title ?? "";
+    titleDraftLastSyncedRef.current = value;
+    setTitleDraft(value);
+  }, [node?.id]);
+
+  useEffect(() => {
+    if (!node) return;
+    if (node.title === titleDraftLastSyncedRef.current) return;
+    titleDraftLastSyncedRef.current = node.title;
+    setTitleDraft(node.title);
+  }, [node?.title]);
+
+  useEffect(() => {
     const value = node?.type ?? "";
     typeDraftLastSyncedRef.current = value;
     setTypeDraft(value);
@@ -670,6 +703,19 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
     typeDraftLastSyncedRef.current = node.type;
     setTypeDraft(node.type);
   }, [node?.type]);
+
+  useEffect(() => {
+    const value = node?.description ?? "";
+    descriptionDraftLastSyncedRef.current = value;
+    setDescriptionDraft(value);
+  }, [node?.id]);
+
+  useEffect(() => {
+    if (!node) return;
+    if (node.description === descriptionDraftLastSyncedRef.current) return;
+    descriptionDraftLastSyncedRef.current = node.description;
+    setDescriptionDraft(node.description);
+  }, [node?.description]);
 
   useEffect(() => {
     const value = node?.techStack.join(", ") ?? "";
@@ -744,6 +790,8 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
   const applyFieldEnhancement = () => {
     if (!node || !enhancePreview) return;
     if (enhancePreview.field === "description") {
+      descriptionDraftLastSyncedRef.current = enhancePreview.draft;
+      setDescriptionDraft(enhancePreview.draft);
       updateNodeKeepingDetailsScroll({ id: node.id, description: enhancePreview.draft });
     } else {
       updateNodeKeepingDetailsScroll({
@@ -759,13 +807,15 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
     setLargeTextEditor({
       field,
       nodeId: node.id,
-      draft: field === "description" ? node.description : acceptanceCriteriaDraft
+      draft: field === "description" ? descriptionDraft : acceptanceCriteriaDraft
     });
   };
 
   const saveLargeTextEditor = () => {
     if (!node || !largeTextEditor || largeTextEditor.nodeId !== node.id) return;
     if (largeTextEditor.field === "description") {
+      descriptionDraftLastSyncedRef.current = largeTextEditor.draft;
+      setDescriptionDraft(largeTextEditor.draft);
       updateNodeKeepingDetailsScroll({ id: node.id, description: largeTextEditor.draft });
     } else {
       const parsed = largeTextEditor.draft.split("\n").map((item) => item.trim()).filter(Boolean);
@@ -1376,7 +1426,7 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
         </div>
         <Field label={t("Label")}>
           <TextInput
-            value={edge.label ?? ""}
+            value={edgeLabelDraft}
             onFocus={(event) => {
               focusedEdgeLabelRef.current = event.currentTarget.value.trim();
               addSessionEdgeLabel(focusedEdgeLabelRef.current);
@@ -1384,17 +1434,28 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
             onBlur={(event) => {
               const previousLabel = focusedEdgeLabelRef.current;
               const nextLabel = event.currentTarget.value;
+              const movingToPreset = event.relatedTarget instanceof HTMLElement &&
+                Boolean(event.relatedTarget.closest("[data-edge-label-preset]"));
               focusedEdgeLabelRef.current = null;
+              edgeLabelDraftLastSyncedRef.current = nextLabel;
+              const labelUpdate = !movingToPreset && nextLabel !== (edge.label ?? "")
+                ? updateSelectedEdge(nextLabel)
+                : null;
               void (async () => {
-                await rememberEdgeLabel(previousLabel);
-                await rememberEdgeLabel(nextLabel);
+                try {
+                  if (labelUpdate) await labelUpdate;
+                  await rememberEdgeLabel(previousLabel);
+                  await rememberEdgeLabel(nextLabel);
+                } catch {
+                  // Store actions surface their own inspector error.
+                }
               })();
             }}
             onKeyDown={(event) => {
               if (event.key !== "Enter") return;
               event.currentTarget.blur();
             }}
-            onChange={(event) => updateSelectedEdge(event.target.value)}
+            onChange={(event) => setEdgeLabelDraft(event.target.value)}
           />
         </Field>
         {edgeLabelHistory.length ? (
@@ -1416,11 +1477,20 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
                     <button
                       key={label}
                       type="button"
+                      data-edge-label-preset
                       className={isActive ? "is-active" : ""}
                       aria-pressed={isActive}
                       onClick={() => {
-                        void rememberEdgeLabel(label);
-                        void updateSelectedEdge(label);
+                        edgeLabelDraftLastSyncedRef.current = label;
+                        setEdgeLabelDraft(label);
+                        void (async () => {
+                          try {
+                            await updateSelectedEdge(label);
+                            await rememberEdgeLabel(label);
+                          } catch {
+                            // Store actions surface their own inspector error.
+                          }
+                        })();
                       }}
                     >
                       {label}
@@ -1558,8 +1628,8 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
       }));
     };
     const updateSelectedNodeSize = (axis: keyof typeof nodeSizeBounds, rawValue: number) => {
-      if (!Number.isFinite(rawValue)) return;
-      void applyPresentationAction("Resize selected nodes", flow.id, selectedNodes.map((selectedNode) => {
+      if (!Number.isFinite(rawValue)) return false;
+      return applyPresentationAction("Resize selected nodes", flow.id, selectedNodes.map((selectedNode) => {
         const currentSize = selectedNode.size ?? defaultNodeSize;
         return {
           nodeId: selectedNode.id,
@@ -1597,6 +1667,7 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
     const selectedHeight = selectedNodes.every((selectedNode) => (selectedNode.size ?? defaultNodeSize).height === (selectedNodes[0].size ?? defaultNodeSize).height)
       ? (selectedNodes[0].size ?? defaultNodeSize).height
       : "";
+    const selectedNodeSizeDraftKey = selectedNodes.map((selectedNode) => selectedNode.id).join(":");
     const selectedGroupId = selectedNodes.every((selectedNode) => (selectedNode.groupId ?? noGroupValue) === (selectedNodes[0].groupId ?? noGroupValue))
       ? selectedNodes[0].groupId ?? noGroupValue
       : mixedGroupValue;
@@ -1679,26 +1750,26 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
             <div className="node-size-editor">
               <label>
                 <span>{t("Width")}</span>
-                <TextInput
-                  type="number"
+                <DraftNumberInput
+                  syncKey={`${selectedNodeSizeDraftKey}:width`}
                   min={nodeSizeBounds.width.min}
                   max={nodeSizeBounds.width.max}
                   step={8}
                   value={selectedWidth}
                   placeholder={t("Mixed")}
-                  onChange={(event) => updateSelectedNodeSize("width", event.target.valueAsNumber)}
+                  onCommit={(value) => updateSelectedNodeSize("width", value)}
                 />
               </label>
               <label>
                 <span>{t("Height")}</span>
-                <TextInput
-                  type="number"
+                <DraftNumberInput
+                  syncKey={`${selectedNodeSizeDraftKey}:height`}
                   min={nodeSizeBounds.height.min}
                   max={nodeSizeBounds.height.max}
                   step={8}
                   value={selectedHeight}
                   placeholder={t("Mixed")}
-                  onChange={(event) => updateSelectedNodeSize("height", event.target.valueAsNumber)}
+                  onCommit={(value) => updateSelectedNodeSize("height", value)}
                 />
               </label>
             </div>
@@ -1833,11 +1904,11 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
   };
 
   const updateNodeSize = (axis: keyof typeof nodeSizeBounds, rawValue: number) => {
-    if (!Number.isFinite(rawValue)) return;
+    if (!Number.isFinite(rawValue)) return false;
     const currentSize = node.size ?? defaultNodeSize;
     const size = { ...currentSize, [axis]: clampNodeSize(rawValue, axis) };
     const scrollTop = detailsScrollViewportRef.current?.scrollTop ?? detailsScrollTopRef.current;
-    void applyPresentationAction("Resize node", flow.id, [{
+    return applyPresentationAction("Resize node", flow.id, [{
       nodeId: node.id,
       field: "size",
       expected: node.size ?? null,
@@ -2127,7 +2198,16 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
             </div>
 
             <Field label={t("Title")} hint={titleFieldHint}>
-              <TextInput value={node.title} onChange={(event) => updateNodeKeepingDetailsScroll({ id: node.id, title: event.target.value })} />
+              <TextInput
+                value={titleDraft}
+                onChange={(event) => setTitleDraft(event.target.value)}
+                onBlur={(event) => {
+                  const value = event.target.value;
+                  titleDraftLastSyncedRef.current = value;
+                  if (value === node.title) return;
+                  updateNodeKeepingDetailsScroll({ id: node.id, title: value });
+                }}
+              />
             </Field>
 
             <Field label={t("Type")} hint={typeFieldHint}>
@@ -2262,8 +2342,14 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
                 className="inspector-long-text"
                 minRows={3}
                 maxRows={12}
-                value={node.description}
-                onChange={(event) => updateNodeKeepingDetailsScroll({ id: node.id, description: event.target.value })}
+                value={descriptionDraft}
+                onChange={(event) => setDescriptionDraft(event.target.value)}
+                onBlur={(event) => {
+                  const value = event.target.value;
+                  descriptionDraftLastSyncedRef.current = value;
+                  if (value === node.description) return;
+                  updateNodeKeepingDetailsScroll({ id: node.id, description: value });
+                }}
               />
             </Field>
 
@@ -2779,24 +2865,24 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
                   <div className="node-size-editor">
                     <label>
                       <span>{t("Width")}</span>
-                      <TextInput
-                        type="number"
+                      <DraftNumberInput
+                        syncKey={`${node.id}:width`}
                         min={nodeSizeBounds.width.min}
                         max={nodeSizeBounds.width.max}
                         step={8}
                         value={currentNodeSize.width}
-                        onChange={(event) => updateNodeSize("width", event.target.valueAsNumber)}
+                        onCommit={(value) => updateNodeSize("width", value)}
                       />
                     </label>
                     <label>
                       <span>{t("Height")}</span>
-                      <TextInput
-                        type="number"
+                      <DraftNumberInput
+                        syncKey={`${node.id}:height`}
                         min={nodeSizeBounds.height.min}
                         max={nodeSizeBounds.height.max}
                         step={8}
                         value={currentNodeSize.height}
-                        onChange={(event) => updateNodeSize("height", event.target.valueAsNumber)}
+                        onCommit={(value) => updateNodeSize("height", value)}
                       />
                     </label>
                   </div>

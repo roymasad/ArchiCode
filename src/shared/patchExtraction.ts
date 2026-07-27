@@ -167,13 +167,65 @@ function normalizePatchPayload(parsed: unknown, runId: string): unknown {
   const payload = "archicodePatch" in record ? record.archicodePatch : record;
   if (!payload || typeof payload !== "object") return payload;
   const payloadRecord = payload as Record<string, unknown>;
-  return {
+  const runSummaryRecord = payloadRecord.runSummary && typeof payloadRecord.runSummary === "object"
+    ? payloadRecord.runSummary as Record<string, unknown>
+    : undefined;
+  const normalized: Record<string, unknown> = {
     ...payloadRecord,
     runId,
     operations: Array.isArray(payloadRecord.operations)
       ? payloadRecord.operations.map(normalizeOperation)
       : payloadRecord.operations
   };
+  // Direct-write providers occasionally place the required patch summary in
+  // runSummary. The intent is unambiguous and the rest of the handoff can
+  // still contain exact per-file attribution, so preserve it instead of
+  // quarantining an otherwise useful completion sidecar.
+  if (typeof normalized.summary !== "string" && typeof runSummaryRecord?.summary === "string") {
+    normalized.summary = runSummaryRecord.summary;
+  }
+  if (payloadRecord.sourceAttribution === null) delete normalized.sourceAttribution;
+  if (runSummaryRecord) {
+    normalized.runSummary = normalizeRunSummary(runSummaryRecord);
+  }
+  return normalized;
+}
+
+function normalizeRunSummary(runSummary: Record<string, unknown>): Record<string, unknown> {
+  const normalized = { ...runSummary };
+  // `summary` is a tolerated provider alias that normalizePatchPayload lifts
+  // to archicodePatch.summary. Do not keep the duplicate in the strict shape.
+  delete normalized.summary;
+  for (const key of [
+    "goal",
+    "approach",
+    "assumptions",
+    "verificationPlan",
+    "risks",
+    "implementationStatus",
+    "notes",
+    "nextSourceSlice",
+    "verificationNotes",
+    "needsReplan",
+    "replanReason",
+    "implementationEffort",
+    "suggestedQuestions",
+    "sourceAttribution",
+    "implementationTasks"
+  ]) {
+    if (normalized[key] === null) delete normalized[key];
+  }
+  if (Array.isArray(normalized.implementationTasks)) {
+    normalized.implementationTasks = normalized.implementationTasks.map((task) => {
+      if (!task || typeof task !== "object") return task;
+      const normalizedTask = { ...(task as Record<string, unknown>) };
+      for (const key of ["id", "summary", "verificationCommand", "lightVerificationCommand", "batchBudget"]) {
+        if (normalizedTask[key] === null) delete normalizedTask[key];
+      }
+      return normalizedTask;
+    });
+  }
+  return normalized;
 }
 
 function normalizeOperation(operation: unknown): unknown {

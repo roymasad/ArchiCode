@@ -257,7 +257,7 @@ const readTools: ToolSpec[] = [
     maxDepth: { type: "integer", minimum: 1, maximum: 4 }
   }, ["action"]),
   tool("archicode_list_runs", "List recent ArchiCode runs and their artifacts.", {
-    status: { type: "string", enum: ["preparing", "queued", "needs-permission", "running", "planning", "awaiting-plan-review", "coding", "awaiting-code-review", "debugging", "needs-replan", "verifying", "succeeded", "failed", "cancelled"] },
+    status: { type: "string", enum: ["preparing", "queued", "needs-permission", "running", "planning", "awaiting-plan-review", "coding", "awaiting-code-review", "debugging", "needs-retry", "needs-replan", "verifying", "succeeded", "failed", "cancelled"] },
     maxResults: { type: "integer", minimum: 1, maximum: 50 },
     maxLogs: { type: "integer", minimum: 0, maximum: 200 }
   }),

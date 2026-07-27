@@ -14,6 +14,7 @@ import { composerDraftText, serializeComposerDraft, composerHasContent } from ".
 import { canRetryResearchMessage } from "../utils/researchRetry";
 import { localProviderUsageUnavailableDetail } from "../utils/providerProfiles";
 import { ContextSizeIndicator } from "./ContextSizeIndicator";
+import { isSafeMarkdownHref, openExternalMarkdownHref } from "./ResearchMarkdown";
 import { Badge, Button, EmptyState, IconButton, MenuContent, MenuItem, MenuLabel, MenuRoot, MenuSeparator, MenuTrigger, PopoverContent, PopoverRoot, PopoverTrigger, ScrollArea, Select, Switch, TextArea, Tooltip } from "./ui";
 
 
@@ -86,13 +87,13 @@ export function ResearchMemoryPanel({ session }: { session: ResearchChatSession 
             {memory.links.length ? <Badge tone="neutral">{t("{{length}} link {{value2}}", { length: memory.links.length, value2: memory.links.length === 1 ? "" : "s" })}</Badge> : null}
           </div>
         </div>
-        {memory.summary.trim() ? <p>{memory.summary.trim()}</p> : null}
+        {memory.summary.trim() ? <p className="research-memory-summary">{memory.summary.trim()}</p> : null}
         <div className="research-memory-grid">
           {activeWork.length ? <MemoryList title={t("Active work")} items={activeWork.map(formatResearchOrchestrationTodo)} /> : null}
           {decisions.length ? <MemoryList title={t("Decisions")} items={decisions.map((item) => item.text)} /> : null}
           {openTodos.length ? <MemoryList title={t("Todos")} items={openTodos.map((item) => `${item.title}${item.notes ? ` - ${item.notes}` : ""}`)} /> : null}
           {openQuestions.length ? <MemoryList title={t("Questions")} items={openQuestions.map((item) => item.question)} /> : null}
-          {links.length ? <MemoryList title={t("Links")} items={links.map((item) => item.title ? `${item.title}: ${item.url}` : item.url)} /> : null}
+          {links.length ? <MemoryLinkList title={t("Links")} items={links} /> : null}
           {facts.length ? <MemoryList title={t("Facts")} items={facts.map((item) => item.text)} /> : null}
           {assumptions.length ? <MemoryList title={t("Assumptions")} items={assumptions.map((item) => item.text)} /> : null}
           {graphRefs.length ? <MemoryList title={t("Graph refs")} items={graphRefs.map(formatMemoryGraphRef)} /> : null}
@@ -330,6 +331,42 @@ export function MemoryList({ title, items }: { title: string; items: string[] })
       <span>{title}</span>
       <ul>
         {items.map((item, index) => <li key={`${title}-${index}`}>{item}</li>)}
+      </ul>
+    </div>
+  );
+}
+
+export function MemoryLinkList({
+  title,
+  items
+}: {
+  title: string;
+  items: ResearchChatSession["memory"]["links"];
+}) {
+  return (
+    <div className="research-memory-list">
+      <span>{title}</span>
+      <ul>
+        {items.map((item) => {
+          const safe = isSafeMarkdownHref(item.url);
+          return (
+            <li key={item.id}>
+              {safe ? (
+                <a
+                  href={item.url}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    openExternalMarkdownHref(item.url);
+                  }}
+                  rel="noreferrer"
+                >
+                  {item.title || item.url}
+                </a>
+              ) : item.title || item.url}
+              {item.note ? <small>{` — ${item.note}`}</small> : null}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { constants } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LlmPhase, McpServer, PhaseModelPolicy } from "../../shared/schema";
 import { gaiaAgent, pandoraAgent } from "../../shared/agentIdentities";
-import { type Provider, type ProviderCallOptions, type ProviderHealthResult, type ProviderProgressEvent, type ProviderTokenKind, type ResearchProviderOptions, codingSourceHandoffInstructions, directWriteSourceAttributionInstructions, emitUnavailableUsage, extractContextWindowFromModels, extractLocalResearchTurn, extractModelIdsFromModels, extractionSystemPrompt, formatLocalResearchTranscript, imageAttachmentText, inferModelCapabilityProfile, localAskModeMcpRequestInstructions, localResearchToolLoopInstructions, localResearchTranscriptFromContinuation, localResearchTurnValidationFeedback, orchestratorSystemInstructions, phasePolicyText, planningPatchJsonContract, planningQuestionGateInstructions, researchSystemInstructions, researchUserPromptText, resolvePhaseModelPolicy, sourceProposalBatchingInstructions, textAttachmentText } from "../providers";
+import { type Provider, type ProviderCallOptions, type ProviderHealthResult, type ProviderProgressEvent, type ProviderTokenKind, type ResearchProviderOptions, codingSourceHandoffInstructions, directWriteSourceAttributionInstructions, emitUnavailableUsage, extractContextWindowFromModels, extractLocalResearchTurn, extractModelIdsFromModels, extractionSystemPrompt, formatLocalResearchTranscript, imageAttachmentText, implementationStepReviewInstructions, inferModelCapabilityProfile, isImplementationCheckpointReview, localAskModeMcpRequestInstructions, localResearchToolLoopInstructions, localResearchTranscriptFromContinuation, localResearchTurnValidationFeedback, orchestratorSystemInstructions, phasePolicyText, planningInstructions, planningPatchJsonContract, projectScaffoldSafetyInstructionLines, researchSystemInstructions, researchUserPromptText, resolvePhaseModelPolicy, semanticSourceSliceInstructions, sourceProposalBatchingInstructions, textAttachmentText } from "../providers";
 import { attachProviderContinuation } from "./anthropic";
 import { runAgentLoop, type AgentToolResult } from "../agentRuntime";
 
@@ -70,14 +71,16 @@ export async function callCodexLocal(provider: Provider, contextText: string, pr
         writeCapable
           ? "You may edit files in the project only within the configured sandbox and folder policy."
           : "The configured Codex Local sandbox is read-only, so do not attempt filesystem edits; return source changes as archicodePatch propose-source-file operations that ArchiCode can apply.",
-        "If the project folder has no app scaffold and the graph provides stack and acceptance criteria, create the smallest runnable scaffold instead of blocking on missing files.",
+        "If the project folder has no app scaffold and the graph provides stack and acceptance criteria, create a coherent runnable product foundation instead of blocking on missing files or stopping at a bare scaffold.",
         "Use Gaia's AI Implement role as a project-creation or project-update pass depending on the current files; in both cases, align code with the latest graph/node state and durable notes/artifacts.",
         "For a new frontend scaffold, include complete file contents for package.json, index.html, src entry files, routes/views/components, styles, and any minimal config needed by the selected stack.",
         "Use concrete editable placeholder copy when product identity is unspecified; do not ask a question solely for naming, branding, or marketing copy in a starter template.",
-        "Implement the smallest useful change from the selected node or diagram context, and add/update tests when the stack already supports them and the task warrants it.",
+        "Keep scope focused but execute it completely: deliver polished UI/UX for user-facing work and simple, maintainable engineering without lazy shortcuts or speculative architecture. Add or update tests when the stack supports them and the task warrants it.",
         "Do not run build, test, lint, or typecheck commands just to prove the handoff; ArchiCode owns finite verification after source changes. Run a finite verification command only when you need its failure output to repair your own change before returning.",
         "Do not run the app, dev server, preview server, simulator, emulator, or watch process. Runtime launch belongs to the Run App button and run profiles.",
+        ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
         "When adding a new scaffold or runnable module, note missing local browser, desktop, mobile, Docker, or module-specific run targets in the run summary; do not return run-profile operations during coding.",
+        writeCapable ? semanticSourceSliceInstructions : "",
         writeCapable
           ? directWriteSourceAttributionInstructions
           : codingSourceHandoffInstructions,
@@ -92,17 +95,24 @@ export async function callCodexLocal(provider: Provider, contextText: string, pr
           "This is the debugging phase after a failed coding or verification run.",
           "Prioritize failure logs, recent diffs, changed files, and affected nodes before broad context.",
           "Repair code so the implementation still matches the latest graph/node source of truth, not just the immediate error log.",
+          ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
+          writeCapable ? semanticSourceSliceInstructions : "",
           writeCapable
             ? "Make the smallest repair and update tests if needed. Do not launch the app/runtime; use logs and source evidence instead."
             : "The configured Codex Local sandbox is read-only, so return the smallest repair as complete propose-source-file operations instead of attempting filesystem edits.",
           writeCapable ? directWriteSourceAttributionInstructions : codingSourceHandoffInstructions,
           writeCapable ? "" : sourceProposalBatchingInstructions
         ]
+      : isImplementationCheckpointReview(phase, promptSummary)
+        ? [
+            "This is a non-mutating implementation checkpoint review.",
+            implementationStepReviewInstructions
+          ]
     : [
         `You are ${gaiaAgent.title}, ArchiCode's implementation agent.`,
         "This is the mandatory planning phase before coding.",
         "Do not edit project files during planning.",
-        planningQuestionGateInstructions,
+        planningInstructions(options.planningQuestionsAllowed),
         planningPatchJsonContract,
         "If missing user input or material ambiguity remains, return focused llm-question notes.",
         "If sufficient, produce a concrete user-facing plan with goal, approach, assumptions, implementation steps, verification, and risks. Return graph proposals as archicodePatch JSON when useful."
@@ -111,7 +121,7 @@ export async function callCodexLocal(provider: Provider, contextText: string, pr
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-    orchestratorSystemInstructions(),
+    orchestratorSystemInstructions(phase, promptSummary),
     "",
     "You are being called as ArchiCode's local Codex provider through the user's installed Codex app/CLI.",
     localAskModeMcpRequestInstructions,
@@ -397,14 +407,16 @@ export async function callClaudeLocal(provider: Provider, contextText: string, p
         writeCapable
           ? "You may edit files in the project only within the configured local provider access mode and ArchiCode-mounted tools."
           : "The configured Claude Code access mode is read-only here, so do not attempt filesystem edits; return source changes as archicodePatch propose-source-file operations that ArchiCode can apply.",
-        "If the project folder has no app scaffold and the graph provides stack and acceptance criteria, create the smallest runnable scaffold instead of blocking on missing files.",
+        "If the project folder has no app scaffold and the graph provides stack and acceptance criteria, create a coherent runnable product foundation instead of blocking on missing files or stopping at a bare scaffold.",
         "Use Gaia's AI Implement role as a project-creation or project-update pass depending on the current files; in both cases, align code with the latest graph/node state and durable notes/artifacts.",
         "For a new frontend scaffold, include complete file contents for package.json, index.html, src entry files, routes/views/components, styles, and any minimal config needed by the selected stack.",
         "Use concrete editable placeholder copy when product identity is unspecified; do not ask a question solely for naming, branding, or marketing copy in a starter template.",
-        "Implement the smallest useful change from the selected node or diagram context, and add/update tests when the stack already supports them and the task warrants it.",
+        "Keep scope focused but execute it completely: deliver polished UI/UX for user-facing work and simple, maintainable engineering without lazy shortcuts or speculative architecture. Add or update tests when the stack supports them and the task warrants it.",
         "Do not run build, test, lint, or typecheck commands just to prove the handoff; ArchiCode owns finite verification after source changes. Run a finite verification command only when you need its failure output to repair your own change before returning.",
         "Do not run the app, dev server, preview server, simulator, emulator, or watch process. Runtime launch belongs to the Run App button and run profiles.",
+        ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
         "When adding a new scaffold or runnable module, note missing local browser, desktop, mobile, Docker, or module-specific run targets in the run summary; do not return run-profile operations during coding.",
+        writeCapable ? semanticSourceSliceInstructions : "",
         writeCapable
           ? directWriteSourceAttributionInstructions
           : codingSourceHandoffInstructions,
@@ -419,17 +431,24 @@ export async function callClaudeLocal(provider: Provider, contextText: string, p
           "This is the debugging phase after a failed coding or verification run.",
           "Prioritize failure logs, recent diffs, changed files, and affected nodes before broad context.",
           "Repair code so the implementation still matches the latest graph/node source of truth, not just the immediate error log.",
+          ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
+          writeCapable ? semanticSourceSliceInstructions : "",
           writeCapable
             ? "Make the smallest repair and update tests if needed. Do not launch the app/runtime; use logs and source evidence instead."
             : "The configured Claude Code access mode is read-only here, so return the smallest repair as complete propose-source-file operations instead of attempting filesystem edits.",
           writeCapable ? directWriteSourceAttributionInstructions : codingSourceHandoffInstructions,
           writeCapable ? "" : sourceProposalBatchingInstructions
         ]
+      : isImplementationCheckpointReview(phase, promptSummary)
+        ? [
+            "This is a non-mutating implementation checkpoint review.",
+            implementationStepReviewInstructions
+          ]
       : [
           `You are ${gaiaAgent.title}, ArchiCode's implementation agent.`,
           "This is the mandatory planning phase before coding.",
           "Do not edit project files during planning.",
-          planningQuestionGateInstructions,
+          planningInstructions(options.planningQuestionsAllowed),
           planningPatchJsonContract,
           "If missing user input or material ambiguity remains, return focused llm-question notes.",
           "If sufficient, produce a concrete user-facing plan with goal, approach, assumptions, implementation steps, verification, and risks. Return graph proposals as archicodePatch JSON when useful."
@@ -438,7 +457,7 @@ export async function callClaudeLocal(provider: Provider, contextText: string, p
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-    orchestratorSystemInstructions(),
+    orchestratorSystemInstructions(phase, promptSummary),
     "",
     "You are being called as ArchiCode's local Claude Code provider through the user's installed Claude Code CLI.",
     localAskModeMcpRequestInstructions,
@@ -549,13 +568,21 @@ export function openCodeProcessEnv(provider: Provider, phase: LlmPhase): NodeJS.
   };
 }
 
-function localCodingPhaseInstructions(provider: Provider, phase: LlmPhase, providerName: string): string[] {
+function localCodingPhaseInstructions(
+  provider: Provider,
+  phase: LlmPhase,
+  providerName: string,
+  planningQuestionsAllowed = true,
+  promptSummary = ""
+): string[] {
   const writeCapable = provider.localSandbox !== "read-only";
   if (phase === "coding") return [
     `You are ${gaiaAgent.title}, ArchiCode's implementation agent.`,
     writeCapable
-      ? "Implement the requested change directly in the project. Keep edits bounded to the project and do not start a server, watcher, simulator, or other long-running process."
+      ? "Implement the requested change directly in the project. Keep edits bounded to the project, complete the requested product slice to a polished and maintainable standard, and do not start a server, watcher, simulator, or other long-running process."
       : `${providerName} is configured read-only. Do not edit files; return complete source changes using ArchiCode's propose-source-file operations.`,
+    ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
+    writeCapable ? semanticSourceSliceInstructions : "",
     writeCapable ? directWriteSourceAttributionInstructions : codingSourceHandoffInstructions,
     writeCapable ? "" : sourceProposalBatchingInstructions
   ];
@@ -565,12 +592,19 @@ function localCodingPhaseInstructions(provider: Provider, phase: LlmPhase, provi
     writeCapable
       ? "Edit the project directly and run only finite checks needed to validate the repair."
       : "Do not edit files; return complete repairs using ArchiCode's propose-source-file operations.",
-    writeCapable ? directWriteSourceAttributionInstructions : ""
+    ...(writeCapable ? projectScaffoldSafetyInstructionLines : []),
+    writeCapable ? semanticSourceSliceInstructions : "",
+    writeCapable ? directWriteSourceAttributionInstructions : codingSourceHandoffInstructions,
+    writeCapable ? "" : sourceProposalBatchingInstructions
+  ];
+  if (isImplementationCheckpointReview(phase, promptSummary)) return [
+    "This is a non-mutating implementation checkpoint review.",
+    implementationStepReviewInstructions
   ];
   return [
     `You are ${gaiaAgent.title}, ArchiCode's implementation agent.`,
     "This is a planning or review phase. Do not edit project files.",
-    planningQuestionGateInstructions,
+    planningInstructions(planningQuestionsAllowed),
     planningPatchJsonContract
   ];
 }
@@ -583,10 +617,10 @@ export async function callOpenCodeLocal(provider: Provider, contextText: string,
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-        orchestratorSystemInstructions(),
+        orchestratorSystemInstructions(phase, promptSummary),
         "",
         "You are being called as ArchiCode's local OpenCode provider through a one-shot OpenCode CLI process.",
-        ...localCodingPhaseInstructions(provider, phase, "OpenCode"),
+        ...localCodingPhaseInstructions(provider, phase, "OpenCode", options.planningQuestionsAllowed, promptSummary),
         phasePolicyText(phase, policy, profile),
         options.selectedSkillsPrompt?.trim() ?? "",
         imageAttachmentText(options.imageAttachments),
@@ -672,10 +706,10 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-        orchestratorSystemInstructions(),
+        orchestratorSystemInstructions(phase, promptSummary),
         "",
         "You are being called as ArchiCode's local Google Antigravity provider through a one-shot agy --print process.",
-        ...localCodingPhaseInstructions(provider, phase, "Antigravity"),
+        ...localCodingPhaseInstructions(provider, phase, "Antigravity", options.planningQuestionsAllowed, promptSummary),
         phasePolicyText(phase, policy, profile),
         options.selectedSkillsPrompt?.trim() ?? "",
         imageAttachmentText(options.imageAttachments),
@@ -888,10 +922,10 @@ export async function callKimiLocal(provider: Provider, contextText: string, pro
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-        orchestratorSystemInstructions(),
+        orchestratorSystemInstructions(phase, promptSummary),
         "",
         "You are being called as ArchiCode's local Kimi Code provider through a fresh one-shot kimi --prompt process.",
-        ...localCodingPhaseInstructions(provider, phase, "Kimi Code"),
+        ...localCodingPhaseInstructions(provider, phase, "Kimi Code", options.planningQuestionsAllowed, promptSummary),
         kimiPermissionInstructions(provider, phase),
         phasePolicyText(phase, policy, profile),
         options.selectedSkillsPrompt?.trim() ?? "",
@@ -1102,10 +1136,10 @@ export async function callGrokLocal(provider: Provider, contextText: string, pro
   const prompt = options.bareExtraction
     ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
     : [
-        orchestratorSystemInstructions(),
+        orchestratorSystemInstructions(phase, promptSummary),
         "",
         "You are being called as ArchiCode's local Grok Build provider through a one-shot grok process.",
-        ...localCodingPhaseInstructions(provider, phase, "Grok Build"),
+        ...localCodingPhaseInstructions(provider, phase, "Grok Build", options.planningQuestionsAllowed, promptSummary),
         phasePolicyText(phase, policy, profile),
         options.selectedSkillsPrompt?.trim() ?? "",
         imageAttachmentText(options.imageAttachments),
@@ -2873,7 +2907,7 @@ export async function runLocalProcess(
   cwd?: string,
   onProgress?: (event: ProviderProgressEvent) => void,
   signal?: AbortSignal,
-  options?: { inactivityTimeoutMs?: number; env?: NodeJS.ProcessEnv }
+  options?: { inactivityTimeoutMs?: number; env?: NodeJS.ProcessEnv; trackWorkspaceActivity?: boolean }
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   const resolved = await resolveLocalCommand(command);
   const spawnPlan = await windowsSpawnPlan(resolved.command, args);
@@ -2897,6 +2931,9 @@ export async function runLocalProcess(
       ? Math.floor(Number(options?.inactivityTimeoutMs))
       : LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS;
     let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+    const workspaceWatchers = new Set<FSWatcher>();
+    let workspaceActivityObserved = false;
+    let workspacePoll: ReturnType<typeof setInterval> | undefined;
 
     const cleanupChild = (killProcessGroup = false): void => {
       if (child.pid) {
@@ -2947,7 +2984,10 @@ export async function runLocalProcess(
       cleanupControls();
       const minutes = inactivityTimeoutMs / 60_000;
       const duration = Number.isInteger(minutes) ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${inactivityTimeoutMs}ms`;
-      reject(new Error(`Local provider call produced no output for ${duration}. The CLI process and its child processes were stopped.`));
+      reject(new Error(
+        `Local provider call produced no output${workspaceActivityObserved ? " or further workspace activity" : ""} for ${duration}. ` +
+        "The CLI process and its child processes were stopped."
+      ));
     }
     function resetInactivityTimer(): void {
       if (inactivityTimer) clearTimeout(inactivityTimer);
@@ -2955,12 +2995,110 @@ export async function runLocalProcess(
     }
     const cleanupControls = (): void => {
       signal?.removeEventListener("abort", abort);
+      for (const watcher of workspaceWatchers) watcher.close();
+      workspaceWatchers.clear();
+      if (workspacePoll) {
+        clearInterval(workspacePoll);
+        workspacePoll = undefined;
+      }
       if (inactivityTimer) {
         clearTimeout(inactivityTimer);
         inactivityTimer = undefined;
       }
     };
     signal?.addEventListener("abort", abort, { once: true });
+    if (cwd && options?.trackWorkspaceActivity !== false) {
+      const onWorkspaceActivity = (_eventType: string, fileName: string | Buffer | null): void => {
+        if (settled || !fileName) return;
+        const normalized = String(fileName).replace(/\\/g, "/").replace(/^\.\/+/, "");
+        const firstSegment = normalized.split("/")[0];
+        if (firstSegment === ".archicode" || firstSegment === ".git") return;
+        workspaceActivityObserved = true;
+        resetInactivityTimer();
+      };
+      const watchDirectory = (directory: string): void => {
+        try {
+          const watcher = watch(directory, onWorkspaceActivity);
+          workspaceWatchers.add(watcher);
+          watcher.on("error", () => {
+            watcher.close();
+            workspaceWatchers.delete(watcher);
+          });
+        } catch {
+          // The stream timer remains the fallback for an unwatchable folder.
+        }
+      };
+      const directories = [cwd];
+      const skipDescendants = new Set([".archicode", ".git", "node_modules"]);
+      for (let index = 0; index < directories.length && directories.length < 512; index += 1) {
+        const directory = directories[index]!;
+        if (index > 0 && skipDescendants.has(path.basename(directory))) continue;
+        let entries;
+        try {
+          entries = readdirSync(directory, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          const child = path.join(directory, entry.name);
+          if (!directories.includes(child)) directories.push(child);
+          if (skipDescendants.has(entry.name)) continue;
+          if (directories.length >= 512) break;
+        }
+      }
+      for (const directory of directories) {
+        if (path.basename(directory) === ".archicode" || path.basename(directory) === ".git") continue;
+        watchDirectory(directory);
+      }
+      const workspaceSignature = (): string => {
+        const hash = createHash("sha256");
+        const queue = [cwd];
+        const noDescend = new Set([
+          ".archicode", ".git", "node_modules", "dist", "build", "coverage",
+          "target", ".cache", ".vite", ".next", ".nuxt", ".output"
+        ]);
+        let visited = 0;
+        for (let index = 0; index < queue.length && visited < 1_500; index += 1) {
+          const directory = queue[index]!;
+          let entries;
+          try {
+            entries = readdirSync(directory, { withFileTypes: true })
+              .sort((left, right) => left.name.localeCompare(right.name));
+          } catch {
+            continue;
+          }
+          for (const entry of entries) {
+            if (visited >= 1_500) break;
+            if (entry.name === ".archicode" || entry.name === ".git") continue;
+            const absolute = path.join(directory, entry.name);
+            let stats;
+            try {
+              stats = statSync(absolute);
+            } catch {
+              continue;
+            }
+            visited += 1;
+            hash.update(path.relative(cwd, absolute).replace(/\\/g, "/"));
+            hash.update(`\0${stats.mtimeMs}\0${stats.size}\0`);
+            if (entry.isDirectory() && !entry.isSymbolicLink() && !noDescend.has(entry.name)) {
+              queue.push(absolute);
+            }
+          }
+        }
+        return hash.digest("hex");
+      };
+      let lastWorkspaceSignature = workspaceSignature();
+      const pollIntervalMs = Math.min(5_000, Math.max(100, Math.floor(inactivityTimeoutMs / 3)));
+      workspacePoll = setInterval(() => {
+        if (settled) return;
+        const nextSignature = workspaceSignature();
+        if (nextSignature === lastWorkspaceSignature) return;
+        lastWorkspaceSignature = nextSignature;
+        workspaceActivityObserved = true;
+        resetInactivityTimer();
+      }, pollIntervalMs);
+    }
     resetInactivityTimer();
 
     child.on("error", (error) => {

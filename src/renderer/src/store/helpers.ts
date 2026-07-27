@@ -594,6 +594,7 @@ export function projectScopedResetState(): Partial<ArchicodeState> {
     codebaseOnboarding: null,
     projectSettingsRequest: null,
     pendingRunKeys: [],
+    runTargetRefreshPendingRunIds: [],
     providerHealth: {},
     patchProposals: [],
     runtimeServices: [],

@@ -1,5 +1,6 @@
 import type { LlmPhase, ModelCapabilityProfile, PhaseModelPolicy, ProjectSettings } from "../../shared/schema";
 import { defaultPhaseModelPolicies } from "../../shared/schema";
+import { requestTemperatureFor } from "../../shared/temperatureControls";
 import type { ProviderMcpTool } from "../mcp";
 import { runAgentLoop, type AgentToolResult } from "../agentRuntime";
 import {
@@ -110,10 +111,10 @@ export function applyAnthropicGenerationControls(
         budget_tokens: anthropicThinkingBudget(effort, maxTokens)
       };
     }
-    if (profile.supportsTemperature) body.temperature = 1;
     return;
   }
-  if (profile.supportsTemperature && policy.temperature !== undefined) body.temperature = policy.temperature;
+  const temperature = requestTemperatureFor(profile.providerKind, profile.model, policy);
+  if (temperature !== undefined) body.temperature = temperature;
 }
 
 export type AnthropicContentBlock = Record<string, unknown> & {
@@ -173,11 +174,9 @@ export function anthropicBodyWithoutThinkingControls(
   const retryBody = { ...body };
   delete retryBody.thinking;
   delete retryBody.output_config;
-  if (profile.supportsTemperature && policy.temperature !== undefined) {
-    retryBody.temperature = policy.temperature;
-  } else {
-    delete retryBody.temperature;
-  }
+  const temperature = requestTemperatureFor(profile.providerKind, profile.model, policy);
+  if (temperature !== undefined) retryBody.temperature = temperature;
+  else delete retryBody.temperature;
   return retryBody;
 }
 
@@ -395,7 +394,7 @@ export async function callAnthropicCompatible(
 ): Promise<string> {
   const baseUrl = provider.baseUrl ?? "https://api.anthropic.com";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
-  const body = buildAnthropicCompatibleBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff);
+  const body = buildAnthropicCompatibleBody(provider, contextText, promptSummary, webSearchEnabled, phase, policy, profile, options.selectedSkillsPrompt, options.imageAttachments, options.bareExtraction, options.structuredSourceHandoff, options.planningQuestionsAllowed);
   const imageContent = profile.supportsImageInput ? await anthropicImageContent(options.imageAttachments) : [];
   if (imageContent.length || options.textAttachments?.length) {
     const messages = body.messages as Array<Record<string, unknown>>;
@@ -778,7 +777,8 @@ export function buildAnthropicCompatibleBody(
   selectedSkillsPrompt = "",
   imageAttachments?: ProviderImageAttachment[],
   bareExtraction = false,
-  structuredSourceHandoff = false
+  structuredSourceHandoff = false,
+  planningQuestionsAllowed = true
 ): Record<string, unknown> {
   const maxTokens = anthropicMaxTokensForPhase(phase, policy, profile);
   const promptParts = bareExtraction ? null : orchestratorUserPromptParts(
@@ -792,13 +792,14 @@ export function buildAnthropicCompatibleBody(
     profile,
     selectedSkillsPrompt,
     imageAttachments,
-    structuredSourceHandoff
+    structuredSourceHandoff,
+    planningQuestionsAllowed
   );
   const body: Record<string, unknown> = {
     model: policy.modelOverride?.trim() || provider.model || "claude-sonnet-4-6",
     max_tokens: maxTokens,
     // Stable across orchestrator invocations, so cache it as the system prefix.
-    system: [{ type: "text", text: bareExtraction ? extractionSystemPrompt : orchestratorSystemInstructions(), cache_control: { type: "ephemeral" } }],
+    system: [{ type: "text", text: bareExtraction ? extractionSystemPrompt : orchestratorSystemInstructions(phase, promptSummary), cache_control: { type: "ephemeral" } }],
     messages: [
       {
         role: "user",

@@ -1,5 +1,6 @@
 import { t } from "@renderer/i18n";
 import type { Run } from "@shared/schema";
+import { isAutomaticVerificationRepairActive } from "@shared/runStatus";
 import { verificationOutcome } from "./runStatus";
 
 export type RunStageTone = "neutral" | "accent" | "success" | "warning" | "danger";
@@ -57,14 +58,16 @@ export function runStageItems(run: Run, options: RunStageOptions = {}): RunStage
     run.phase === "verifying" &&
     run.sourceDiffArtifactIds.length > 0;
   const codingStarted = hasLog(run, /Coding phase started|API coding phase started|Debugging phase started/i) ||
-    ["coding", "debugging", "awaiting-code-review", "verifying", "succeeded"].includes(run.status);
+    ["coding", "debugging", "needs-retry", "awaiting-code-review", "verifying", "succeeded"].includes(run.status);
   const codingChanged = codingStarted && (run.sourceDiffArtifactIds.length > 0 || hasLog(run, /Source diff artifact/i));
   const codingNoop = hasProblemNoSourceChanges(run);
   const codingNoopBenign = hasBenignNoSourceChanges(run);
   const verificationStarted = hasLog(run, /Verification phase started|Command exited/i) || run.phase === "verifying";
   const latestVerificationOutcome = verificationOutcome(run);
+  const verificationRepairing = isAutomaticVerificationRepairActive(run);
   const verificationSucceeded = latestVerificationOutcome === "passed";
-  const verificationFailed = latestVerificationOutcome === "failed" || latestVerificationOutcome === "unknown";
+  const verificationFailed = !verificationRepairing &&
+    (latestVerificationOutcome === "failed" || latestVerificationOutcome === "unknown");
   const verificationRunning = run.phase === "verifying" && (run.status === "running" || run.status === "verifying");
   const verificationWaiting = (autoPlanReviewSkipped || autoCodeReviewSkipped) &&
     !verificationStarted &&
@@ -84,8 +87,8 @@ export function runStageItems(run: Run, options: RunStageOptions = {}): RunStage
     },
     {
       label: t("Code"),
-      tone: codingNoop ? "danger" : codingNoopBenign ? "success" : run.status === "coding" || run.status === "debugging" ? "accent" : run.status === "awaiting-code-review" ? "warning" : codingChanged ? "success" : codingStarted && run.status === "failed" ? "danger" : codingStarted ? "neutral" : "neutral",
-      detail: t(codingNoop ? "no changes" : codingNoopBenign ? "not needed" : run.status === "coding" ? "running" : run.status === "awaiting-code-review" ? "review" : verificationRetry ? "reused" : codingChanged ? "changed" : codingStarted ? "not needed" : planningFailed ? "not run" : "waiting")
+      tone: codingNoop ? "danger" : codingNoopBenign ? "success" : run.status === "coding" || run.status === "debugging" ? "accent" : run.status === "needs-retry" || run.status === "awaiting-code-review" ? "warning" : codingChanged ? "success" : codingStarted && run.status === "failed" ? "danger" : codingStarted ? "neutral" : "neutral",
+      detail: t(codingNoop ? "no changes" : codingNoopBenign ? "not needed" : run.status === "coding" ? "running" : run.status === "needs-retry" ? "retry" : run.status === "awaiting-code-review" ? "review" : verificationRetry ? "reused" : codingChanged ? "changed" : codingStarted ? "not needed" : planningFailed ? "not run" : "waiting")
     },
     {
       label: t("Code review"),
@@ -94,8 +97,8 @@ export function runStageItems(run: Run, options: RunStageOptions = {}): RunStage
     },
     {
       label: t("Verify"),
-      tone: verificationFailed ? "danger" : verificationRunning ? "accent" : verificationSucceeded ? "success" : run.status === "succeeded" && !codingNoop ? "success" : "neutral",
-      detail: t(verificationFailed ? "failed" : verificationRunning ? "running" : verificationSucceeded ? "passed" : run.status === "succeeded" && !codingNoop ? "done" : verificationStarted ? "done" : verificationWaiting ? "waiting" : "not run")
+      tone: verificationRepairing ? "accent" : verificationFailed ? "danger" : verificationRunning ? "accent" : verificationSucceeded ? "success" : run.status === "succeeded" && !codingNoop ? "success" : "neutral",
+      detail: t(verificationRepairing ? "repairing" : verificationFailed ? "failed" : verificationRunning ? "running" : verificationSucceeded ? "passed" : run.status === "succeeded" && !codingNoop ? "done" : verificationStarted ? "done" : verificationWaiting ? "waiting" : "not run")
     }
   ];
 }

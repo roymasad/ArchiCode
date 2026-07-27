@@ -15,6 +15,10 @@ export type ResearchMemoryTurnInput = {
   assistantMessage: ResearchChatMessage;
 };
 
+export type HostObservedResearchMemoryOptions = {
+  semanticMemoryCaptured?: boolean;
+};
+
 export function withCurrentTurnTodoSources(delta: ResearchMemoryDelta, turn: ResearchMemoryTurnInput): ResearchMemoryDelta {
   const turnSourceIds = [turn.userMessage.id, turn.assistantMessage.id].filter(Boolean);
   if (!turnSourceIds.length || !delta.todos.length) return delta;
@@ -130,11 +134,7 @@ export function researchMemoryDeltaHasContent(delta: ResearchMemoryDelta): boole
   );
 }
 
-/**
- * Applies an optional semantic memory delta supplied by the model. Observable
- * continuity is folded separately from persisted host events, so omitting this
- * tool is ordinary completion rather than a missing bookkeeping decision.
- */
+/** Applies the semantic memory delta supplied by the model's final sink call. */
 export function applyResearchTurnMemory(
   session: ResearchChatSession,
   capturedMemoryDelta: unknown,
@@ -166,19 +166,30 @@ export function applyResearchTurnMemory(
 }
 
 /**
- * Fold host-observed facts into memory without asking the model to perform a
- * bookkeeping tool call. The transcript remains the semantic source; this
- * fold records only facts the host can prove from persisted turn state.
+ * Fold lifecycle facts the host can prove from persisted turn state. Semantic
+ * conversation summary and categorization belong to the model-owned delta.
  */
 export function applyHostObservedResearchMemory(
   session: ResearchChatSession,
-  turn: ResearchMemoryTurnInput
+  turn: ResearchMemoryTurnInput,
+  options: HostObservedResearchMemoryOptions = {}
 ): ResearchChatSession {
   const sourceMessageIds = [turn.userMessage.id, turn.assistantMessage.id];
   const terminalRuns = turn.assistantMessage.subagentRuns.filter((run) =>
     run.status === "completed" || run.status === "failed" || run.status === "blocked" || run.status === "rejected");
+  const failedToolFindings = turn.assistantMessage.mcpToolCalls
+    .filter((call) => call.status === "failed")
+    .map((call) => ({
+      text: `${call.serverLabel ?? call.serverId} ${call.toolName} failed: ${call.error ?? "No error detail was recorded."}`,
+      sourceMessageIds
+    }));
+  const observed = hostObservedResearchMemoryDelta(turn);
   const delta = researchMemoryDeltaSchema.parse({
-    summary: session.summary || session.memory.summary,
+    ...(!options.semanticMemoryCaptured ? observed : {
+      links: observed.links,
+      graphRefs: observed.graphRefs,
+      fileRefs: observed.fileRefs
+    }),
     runRefs: terminalRuns.map((run) => ({
       runId: run.id,
       title: run.title,
@@ -192,6 +203,7 @@ export function applyHostObservedResearchMemory(
         text: `${run.title}: ${run.error ?? run.resultSummary ?? run.status}`,
         sourceMessageIds
       }))
+      .concat(failedToolFindings)
   });
   if (!researchMemoryDeltaHasContent(delta)) return session;
   const memory = applyResearchMemoryDelta(session.memory, delta, iso());
@@ -201,6 +213,145 @@ export function applyHostObservedResearchMemory(
     summary: memory.summary || session.summary,
     updatedAt: iso()
   });
+}
+
+export function hostObservedResearchMemoryDelta(turn: ResearchMemoryTurnInput): ResearchMemoryDelta {
+  const sourceMessageIds = [turn.userMessage.id, turn.assistantMessage.id];
+  const userText = plainResearchMemoryText(turn.userMessage.content);
+  const assistantText = plainResearchMemoryText(firstResearchAnswerParagraph(turn.assistantMessage.content));
+  const ephemeral = isEphemeralResearchTurn(userText);
+  const summary = !ephemeral && userText && assistantText
+    ? `User asked: ${compactObservedMemoryText(userText, 280)}\nArchi answered: ${compactObservedMemoryText(assistantText, 420)}`
+    : undefined;
+  const facts = summary && looksLikeResearchInformationRequest(userText)
+    ? [{ text: compactObservedMemoryText(assistantText, 520), sourceMessageIds }]
+    : [];
+  const references = observedResearchReferences(turn, sourceMessageIds);
+  return researchMemoryDeltaSchema.parse({
+    summary,
+    facts,
+    links: references.links,
+    graphRefs: references.graphRefs,
+    fileRefs: references.fileRefs
+  });
+}
+
+function firstResearchAnswerParagraph(value: string): string {
+  return value.split(/\n\s*\n/).map((part) => part.trim()).find(Boolean) ?? value;
+}
+
+function compactObservedMemoryText(value: string, limit: number): string {
+  const text = value.trim();
+  if (text.length <= limit) return text;
+  const clipped = text.slice(0, Math.max(0, limit - 1)).trimEnd();
+  const sentenceEnd = Math.max(clipped.lastIndexOf(". "), clipped.lastIndexOf("? "), clipped.lastIndexOf("! "));
+  return `${(sentenceEnd >= Math.floor(limit * 0.55) ? clipped.slice(0, sentenceEnd + 1) : clipped).trimEnd()}…`;
+}
+
+function plainResearchMemoryText(value: string): string {
+  return value
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/```[\w.-]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s{0,3}>\s?/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^\s*\d+[.)]\s+/gm, "")
+    .replace(/^\s*[-*_]{3,}\s*$/gm, "")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/__([^_\n]+)__/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/_([^_\n]+)_/g, "$1")
+    .replace(/~~([^~\n]+)~~/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isEphemeralResearchTurn(userText: string): boolean {
+  return /^(?:hi|hello|hey|hiya|yo|thanks|thank you|ok(?:ay)?|got it|cool|great|bye)[!.? ]*$/i.test(userText);
+}
+
+function looksLikeResearchInformationRequest(userText: string): boolean {
+  return /\?$/.test(userText) ||
+    /^(?:what|who|where|when|why|how|which|describe|explain|tell me|check|look up|find out|is |are |does |do |can you tell)\b/i.test(userText);
+}
+
+type ObservedResearchReferences = Pick<ResearchMemoryDelta, "links" | "graphRefs" | "fileRefs">;
+
+function observedResearchReferences(
+  turn: ResearchMemoryTurnInput,
+  sourceMessageIds: string[]
+): ObservedResearchReferences {
+  const links: ResearchMemoryDelta["links"] = [];
+  const graphRefs: ResearchMemoryDelta["graphRefs"] = [];
+  const fileRefs: ResearchMemoryDelta["fileRefs"] = [];
+  const seenLinks = new Set<string>();
+  const seenGraphRefs = new Set<string>();
+  const seenFiles = new Set<string>();
+  const markdownLinks = turn.assistantMessage.content.matchAll(/\[([^\]]+)\]\(([^)\s]+)\)/g);
+
+  const addExternalLink = (url: string, title?: string, note?: string): void => {
+    const normalized = url.trim().replace(/[.,;:!?]+$/, "");
+    if (!/^https?:\/\//i.test(normalized) || seenLinks.has(normalized)) return;
+    seenLinks.add(normalized);
+    links.push({ url: normalized, title: title?.trim() || undefined, note, sourceMessageIds });
+  };
+
+  for (const match of markdownLinks) {
+    const title = match[1]?.trim();
+    const href = match[2]?.trim();
+    if (!href) continue;
+    if (/^https?:\/\//i.test(href)) {
+      addExternalLink(href, title);
+      continue;
+    }
+    if (!href.startsWith("archicode://")) continue;
+    try {
+      const url = new URL(href);
+      const parts = url.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
+      if (url.hostname === "project-file" && parts.length) {
+        const filePath = parts.join("/");
+        if (!seenFiles.has(filePath)) {
+          seenFiles.add(filePath);
+          fileRefs.push({ path: filePath, title, sourceMessageIds });
+        }
+        continue;
+      }
+      const graphRef = url.hostname === "project"
+        ? { kind: "project" as const, title, sourceMessageIds }
+        : url.hostname === "flow" && parts[0]
+          ? { kind: "flow" as const, flowId: parts[0], title, sourceMessageIds }
+          : url.hostname === "subflow" && parts[0] && parts[1]
+            ? { kind: "subflow" as const, flowId: parts[0], subflowId: parts[1], title, sourceMessageIds }
+            : url.hostname === "node" && parts[0] && parts[1]
+              ? { kind: "node" as const, flowId: parts[0], nodeId: parts[1], title, sourceMessageIds }
+              : undefined;
+      if (!graphRef) continue;
+      const key = JSON.stringify([graphRef.kind, "flowId" in graphRef ? graphRef.flowId : "", "subflowId" in graphRef ? graphRef.subflowId : "", "nodeId" in graphRef ? graphRef.nodeId : ""]);
+      if (!seenGraphRefs.has(key)) {
+        seenGraphRefs.add(key);
+        graphRefs.push(graphRef);
+      }
+    } catch {
+      // Ignore malformed internal links; they remain visible in the transcript.
+    }
+  }
+
+  for (const match of turn.assistantMessage.content.matchAll(/https?:\/\/[^\s<>)\]]+/g)) {
+    addExternalLink(match[0]);
+  }
+  for (const call of turn.assistantMessage.mcpToolCalls) {
+    if (call.status !== "succeeded") continue;
+    try {
+      const args = JSON.parse(call.argumentsJson || "{}") as Record<string, unknown>;
+      if (typeof args.url === "string") addExternalLink(args.url, undefined, `Used by ${call.serverLabel ?? call.serverId} ${call.toolName}.`);
+    } catch {
+      // Tool arguments are already recorded in the transcript; malformed JSON
+      // should not prevent the rest of the observed references from folding.
+    }
+  }
+  return { links, graphRefs, fileRefs };
 }
 
 export async function requestResearchMemoryDelta(
@@ -248,9 +399,9 @@ export async function requestResearchMemoryDelta(
     "Capture durable decisions, todos, open questions, links, facts, assumptions, graph/run/file/artifact/image references, and debug findings.",
     "When conclusive new evidence contradicts or makes an existing currentMemory fact obsolete, list that fact's exact id in supersedesFactIds and add the corrected fact. Never keep mutually contradictory facts active.",
     "When project files, artifacts, screenshots, or images were read or inspected, capture concise durable findings plus fileRefs, artifactRefs, or imageRefs; do not copy raw file dumps or image data into memory.",
-    "The researchMemoryDelta.summary field is the long-term compass for future research turns: write concise cumulative meeting notes about what has been discussed so far, ordered chronologically where useful.",
+    "The researchMemoryDelta.summary field is the long-term compass for future research turns: write concise cumulative chronological meeting notes in plain text.",
     "When writing summary, preserve important existing currentMemory.summary content and revise it with new durable information, including what the user asked or directed, what Archi answered or clarified, decisions/current direction, unresolved questions, and next likely focus.",
-    "Do not write a raw chat log, generic capability blurb, greeting, acknowledgement, transient explanation, or context-only tangent.",
+    "Do not use Markdown, headings, bullets, raw chat logs, generic capability blurbs, greetings, acknowledgements, transient explanations, or context-only tangents in summary.",
     "Use todo status \"awaiting-approval\" when the next step is blocked on the user reviewing or approving a proposed graph change.",
     "Do not propose graph changes, queue runs, answer the user, use web search, or include prose outside JSON.",
     "Keep entries concise and preserve sourceMessageIds when available."

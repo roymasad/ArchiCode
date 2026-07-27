@@ -4,6 +4,7 @@ import { Bot, ChevronRight, Eye, EyeOff, FileText } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
+import { isAutomaticVerificationRepairActive } from "@shared/runStatus";
 import { useArchicodeStore } from "../store/useArchicodeStore";
 import { rawRunLog, runTraceGroups } from "../utils/runProgress";
 import { Button, EmptyState, StatusPill, TextInput } from "./ui";
@@ -105,15 +106,15 @@ export function RunTrace() {
     return selected.logs.filter((log) => !clearedBefore || log.at > clearedBefore);
   }, [selected, clearedBefore]);
   const visibleRun = useMemo(() => (selected ? { ...selected, logs: visibleLogs } : null), [selected, visibleLogs]);
-  const traceGroups = visibleRun ? runTraceGroups(visibleRun, 120).filter((group) => {
+  const traceGroups = useMemo(() => visibleRun ? runTraceGroups(visibleRun, 120).filter((group) => {
     const needle = query.trim().toLowerCase();
     if (!needle) return true;
     return `${group.label} ${group.detail ?? ""} ${group.raw}`.toLowerCase().includes(needle);
-  }) : [];
-  const rawText = visibleRun ? rawRunLog(visibleRun) : "";
-  const filteredRawText = query.trim()
+  }) : [], [visibleRun, query]);
+  const rawText = useMemo(() => visibleRun ? rawRunLog(visibleRun) : "", [visibleRun]);
+  const filteredRawText = useMemo(() => query.trim()
     ? rawText.split("\n").filter((line) => line.toLowerCase().includes(query.trim().toLowerCase())).join("\n")
-    : rawText;
+    : rawText, [rawText, query]);
   const hasStoredClear = Boolean(clearedBefore);
   const showStatusPill = !hasStoredClear || visibleLogs.length > 0;
 
@@ -215,7 +216,9 @@ export function RunTrace() {
       <div className="run-trace-head">
         <div className="action-row end">
           {showStatusPill ? (
-            <StatusPill tone={selected.status === "failed" ? "danger" : selected.status === "succeeded" ? "success" : "accent"}>{selected.status}</StatusPill>
+            <StatusPill tone={selected.status === "failed" ? "danger" : selected.status === "succeeded" ? "success" : "accent"}>
+              {isAutomaticVerificationRepairActive(selected) ? t("repairing") : selected.status}
+            </StatusPill>
           ) : null}
           <TextInput className="run-trace-search" value={query} placeholder={t("Search trace")} onChange={(event) => setQuery(event.target.value)} />
           <Button type="button" size="sm" variant={raw ? "secondary" : "primary"} onClick={() => setRaw(false)}>

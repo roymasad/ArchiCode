@@ -4,7 +4,17 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ensureFixtureProject, updateProjectSettings } from "../src/main/storage/projectStore";
-import { listRuntimeServices, runtimeServiceSpawnOptions, shutdownRuntimeServices, startRuntimeService, stopRuntimeService, waitForRuntimeServiceReady } from "../src/main/storage/runtimeServices";
+import {
+  appendRuntimeLog,
+  listRuntimeServices,
+  runtimeServiceSpawnOptions,
+  runtimeUrlFromText,
+  shutdownRuntimeServices,
+  startRuntimeService,
+  stopRuntimeService,
+  waitForRuntimeServiceReady
+} from "../src/main/storage/runtimeServices";
+import { runtimeServiceSchema } from "../src/shared/schema";
 import { runtimeInsight } from "../src/shared/runtimeInsights";
 
 async function waitForRuntimeUrl(root: string, serviceId: string): Promise<string | undefined> {
@@ -17,6 +27,70 @@ async function waitForRuntimeUrl(root: string, serviceId: string): Promise<strin
 }
 
 describe("runtime services", () => {
+  it("keeps the configured app URL authoritative over Vue DevTools output", () => {
+    const configuredUrl = "http://localhost:5173/";
+    const service = runtimeServiceSchema.parse({
+      id: "runtime-url-ranking",
+      projectRoot: "/tmp/project",
+      label: "Local Browser",
+      kind: "web",
+      status: "running",
+      command: "npm run dev",
+      cwd: "/tmp/project",
+      relativeCwd: "",
+      url: configuredUrl,
+      ports: [5173],
+      logs: []
+    });
+
+    const updated = appendRuntimeLog(
+      service,
+      "stdout",
+      "➜ Vue DevTools: Open http://localhost:5173/__devtools__/ as a separate window",
+      configuredUrl
+    );
+
+    expect(updated.url).toBe(configuredUrl);
+    expect(runtimeUrlFromText("Vue DevTools: http://localhost:5173/__devtools__/")).toBeUndefined();
+  });
+
+  it("still accepts a process-emitted base URL when the configured port falls back", () => {
+    const configuredUrl = "http://localhost:5173/";
+    const service = runtimeServiceSchema.parse({
+      id: "runtime-url-fallback",
+      projectRoot: "/tmp/project",
+      label: "Local Browser",
+      kind: "web",
+      status: "running",
+      command: "npm run dev",
+      cwd: "/tmp/project",
+      relativeCwd: "",
+      url: configuredUrl,
+      ports: [5173],
+      logs: []
+    });
+
+    const updated = appendRuntimeLog(
+      service,
+      "stdout",
+      [
+        "➜ Vue DevTools: Open http://localhost:5174/__devtools__/ as a separate window",
+        "➜ Local: http://localhost:5174/"
+      ].join("\n"),
+      configuredUrl
+    );
+
+    expect(updated.url).toBe("http://localhost:5174/");
+  });
+
+  it("supports stack-neutral configured diagnostic URL patterns", () => {
+    expect(runtimeUrlFromText(
+      "Framework monitor: http://localhost:8080/runtime-lab/",
+      undefined,
+      ["\\/runtime-lab(?:\\/|$)"]
+    )).toBeUndefined();
+  });
+
   it("starts runtime commands hidden on Windows while preserving managed stdout pipes", async () => {
     const options = await runtimeServiceSpawnOptions("/tmp/project");
 

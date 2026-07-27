@@ -6,6 +6,25 @@ import { ensureFixtureProject, loadProject, updateProjectSettings } from "../src
 import { approveRun, startAgentRun } from "../src/main/storage/runEngine";
 import type { Run } from "../src/shared/schema";
 
+const TEST_IMPLEMENTATION_PLAN = JSON.stringify({
+  archicodePatch: {
+    schemaVersion: 1,
+    summary: "Plan the requested Delphi preparation.",
+    runSummary: {
+      implementationTasks: [{
+        id: "task-1",
+        title: "Prepare the Delphi audit",
+        summary: "Use the requested Delphi capability to prepare or run the audit.",
+        acceptanceCriteria: ["The requested Delphi capability reaches its approval boundary."],
+        relevantFiles: [],
+        dependencies: [],
+        batchBudget: 1
+      }]
+    },
+    operations: []
+  }
+});
+
 async function waitForRun(root: string, runId: string, predicate: (run: Run) => boolean): Promise<Run> {
   const started = Date.now();
   while (Date.now() - started < 5000) {
@@ -68,7 +87,7 @@ describe("Delphi managed setup in build/debug runs", () => {
           }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "Planning complete." } }] }), {
+      return new Response(JSON.stringify({ choices: [{ message: { content: TEST_IMPLEMENTATION_PLAN } }] }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });
@@ -126,7 +145,7 @@ describe("Delphi managed setup in build/debug runs", () => {
           }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "Planning complete." } }] }), {
+      return new Response(JSON.stringify({ choices: [{ message: { content: TEST_IMPLEMENTATION_PLAN } }] }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });
@@ -192,7 +211,7 @@ describe("Delphi managed setup in build/debug runs", () => {
           }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "Planning complete." } }] }), {
+      return new Response(JSON.stringify({ choices: [{ message: { content: TEST_IMPLEMENTATION_PLAN } }] }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });
@@ -251,7 +270,7 @@ describe("Delphi managed setup in build/debug runs", () => {
           }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "Planning complete." } }] }), {
+      return new Response(JSON.stringify({ choices: [{ message: { content: TEST_IMPLEMENTATION_PLAN } }] }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });
@@ -332,7 +351,7 @@ describe("Delphi managed setup in build/debug runs", () => {
           }] } }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: "Planning complete." } }] }), {
+      return new Response(JSON.stringify({ choices: [{ message: { content: TEST_IMPLEMENTATION_PLAN } }] }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });

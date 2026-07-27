@@ -1,7 +1,7 @@
 import { t } from "@renderer/i18n";
 import { Handle, NodeResizer, useViewport, type NodeProps } from "@xyflow/react";
 import { AlertTriangle, Boxes, CheckCircle2, ChevronRight, EyeOff, FileCode2, Layers3, Loader2, Lock, MessageSquare, Paperclip, Pin, Wrench } from "lucide-react";
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { ArchicodeNode } from "@shared/schema";
 import { nodePolicyViolationTooltip, type NodeSignalCounts } from "../utils/nodeSignals";
 import { useArchicodeStore } from "../store/useArchicodeStore";
@@ -16,6 +16,7 @@ const nodeSizeBounds = {
 };
 
 export const nodeDetailZoomThreshold = 0.42;
+export const nodeTooltipInactivityDelayMs = 1_000;
 
 const stageLabels: Record<ArchicodeNode["stage"], string> = {
   planned: "Planned",
@@ -149,6 +150,9 @@ function primaryNodeSignal(flags: Set<ArchicodeNode["flags"][number]>, signals?:
 export function ArchicodeNodeCard({ data, selected, dragging }: NodeProps) {
   const node = data.node as ArchicodeNode;
   const signals = data.signals as NodeSignalCounts | undefined;
+  const [nodeTooltipOpen, setNodeTooltipOpen] = useState(false);
+  const nodeTooltipDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nodeTooltipPointerInsideRef = useRef(false);
   const { zoom } = useViewport();
   const updateNode = useArchicodeStore((state) => state.updateNode);
   const isSelected = selected || Boolean(data.selectedExternally);
@@ -168,6 +172,30 @@ export function ArchicodeNodeCard({ data, selected, dragging }: NodeProps) {
   const overviewLabelOffsetX = typeof overviewLabelOffset?.x === "number" ? overviewLabelOffset.x : 0;
   const overviewLabelOffsetY = typeof overviewLabelOffset?.y === "number" ? overviewLabelOffset.y : 0;
   const shape = node.visual?.shape ?? "rounded";
+  const clearNodeTooltipDelay = () => {
+    if (nodeTooltipDelayRef.current === null) return;
+    clearTimeout(nodeTooltipDelayRef.current);
+    nodeTooltipDelayRef.current = null;
+  };
+  const scheduleNodeTooltip = () => {
+    if (dragging || nodeTooltipOpen) return;
+    clearNodeTooltipDelay();
+    nodeTooltipDelayRef.current = setTimeout(() => {
+      nodeTooltipDelayRef.current = null;
+      if (nodeTooltipPointerInsideRef.current) setNodeTooltipOpen(true);
+    }, nodeTooltipInactivityDelayMs);
+  };
+
+  useEffect(() => {
+    if (!dragging) return;
+    clearNodeTooltipDelay();
+    setNodeTooltipOpen(false);
+  }, [dragging]);
+
+  useEffect(() => () => {
+    clearNodeTooltipDelay();
+  }, []);
+
   const nodeStyle = {
     ...(node.size ? { width: node.size.width, height: node.size.height } : {}),
     ...(node.visual?.backgroundColor ? { "--node-background": node.visual.backgroundColor } : {}),
@@ -178,6 +206,15 @@ export function ArchicodeNodeCard({ data, selected, dragging }: NodeProps) {
     <div
       className={`flow-node shape-${shape} stage-${node.stage} zoom-${zoomMode} ${isSelected ? "is-selected" : ""} ${isOverlapping ? "is-overlapping" : ""} ${node.locked ? "is-locked" : ""} ${node.ignored ? "is-ignored" : ""} ${isBusyTests ? "is-authoring-tests" : ""} ${signals?.policyViolations ? "has-policy-violation" : ""} ${isHistoricalChange ? "is-historical-change" : ""} ${previewState ? `is-preview-${previewState}` : ""} ${previewFocused ? "is-preview-focused" : ""}`}
       style={nodeStyle}
+      onPointerEnter={() => {
+        nodeTooltipPointerInsideRef.current = true;
+        scheduleNodeTooltip();
+      }}
+      onPointerMove={scheduleNodeTooltip}
+      onPointerLeave={() => {
+        nodeTooltipPointerInsideRef.current = false;
+        clearNodeTooltipDelay();
+      }}
     >
       {isBusyTests ? (
         <NodeSignalTip label={t("Generating acceptance tests… An AI agent is writing test files for this node's criteria. This can take a minute.")}>
@@ -280,7 +317,7 @@ export function ArchicodeNodeCard({ data, selected, dragging }: NodeProps) {
             "--overview-label-offset-y": `${overviewLabelOffsetY / Math.max(zoom, 0.05)}px`
           } as CSSProperties}
         >
-          <strong title={node.title}>{node.title}</strong>
+          <strong>{node.title}</strong>
           {primarySignal || node.locked || node.ignored ? (
             <div className="node-overview-meta">
               {primarySignal ? (
@@ -309,7 +346,16 @@ export function ArchicodeNodeCard({ data, selected, dragging }: NodeProps) {
     </div>
   );
   return (
-    <Tooltip disabled={dragging} content={<NodeContextTooltip node={node} signals={signals} />}>
+    <Tooltip
+      disabled={dragging}
+      open={nodeTooltipOpen}
+      onOpenChange={(open) => {
+        if (open) return;
+        clearNodeTooltipDelay();
+        setNodeTooltipOpen(false);
+      }}
+      content={<NodeContextTooltip node={node} signals={signals} />}
+    >
       {card}
     </Tooltip>
   );

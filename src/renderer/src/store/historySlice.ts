@@ -1,15 +1,12 @@
 import type { GraphHistoryVersion } from "@shared/graphHistory";
 import type { PresentationNodeMutation } from "@shared/schema";
+import { isRunBlockingProjectChanges } from "@shared/runStatus";
 import type { ArchicodeState, PresentationHistoryEntry, StoreGet, StoreSet } from "./types";
 
 const PRESENTATION_HISTORY_LIMIT = 50;
-const BLOCKING_RUN_STATUSES = new Set([
-  "preparing", "queued", "needs-permission", "running", "planning", "awaiting-plan-review",
-  "coding", "awaiting-code-review", "debugging", "needs-replan", "verifying"
-]);
 
 function hasActiveRun(bundle: ArchicodeState["bundle"]): boolean {
-  return Boolean(bundle?.runs.some((run) => BLOCKING_RUN_STATUSES.has(run.status)));
+  return Boolean(bundle?.runs.some(isRunBlockingProjectChanges));
 }
 
 function editingLockedMessage(): string {

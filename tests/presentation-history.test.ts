@@ -1,10 +1,41 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { applyPresentationPatch, ensureFixtureProject, updateNode } from "../src/main/storage/projectStore";
 
 describe("guarded presentation history persistence", () => {
+  it("allows canvas presentation edits while an implementation is paused for retry", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-presentation-paused-retry-"));
+    const initial = await ensureFixtureProject(root);
+    const flow = initial.flows[0]!;
+    const node = flow.nodes[0]!;
+    const createdAt = new Date().toISOString();
+    await writeFile(path.join(root, ".archicode", "runs", "run-paused.json"), JSON.stringify({
+      id: "run-paused",
+      flowId: flow.id,
+      nodeId: node.id,
+      providerId: "codex-local",
+      status: "needs-retry",
+      phase: "needs-retry",
+      promptSummary: "Paused implementation",
+      permission: { decision: "allowed" },
+      logs: [],
+      runInstructions: "Retry the preserved todo.",
+      createdAt,
+      startedAt: createdAt
+    }, null, 2));
+
+    const moved = { x: node.position.x + 80, y: node.position.y + 40 };
+    const result = await applyPresentationPatch(root, {
+      flowId: flow.id,
+      mutations: [{ nodeId: node.id, field: "position", expected: node.position, value: moved }]
+    });
+
+    expect(result.status).toBe("applied");
+    expect(result.bundle.flows[0]?.nodes.find((item) => item.id === node.id)?.position).toEqual(moved);
+  });
+
   it("reverses presentation fields without overwriting a later semantic edit", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-presentation-history-"));
     const initial = await ensureFixtureProject(root);

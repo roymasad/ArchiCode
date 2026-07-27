@@ -30,7 +30,7 @@ import {
   XCircle
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode, TextareaHTMLAttributes } from "react";
+import type { InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from "react";
 import { nodeFlagSchema, nodeStageSchema, type Artifact, type Note, type NodeFlag, type NodeStage, type ProjectSettings } from "@shared/schema";
 import type { ArchicodeNode, Flow, FlowEdge } from "@shared/schema";
 import { subflowDepth } from "@shared/graph";
@@ -266,41 +266,78 @@ export function renderCustomPropertyWidget(
   property: CustomNodeProperty,
   onChange: (value: string) => void
 ): ReactNode {
-  const value = node.customProperties?.[property.id] ?? "";
+  return <CustomPropertyWidget node={node} property={property} onChange={onChange} />;
+}
+
+function CustomPropertyWidget({
+  node,
+  property,
+  onChange
+}: {
+  node: ArchicodeNode;
+  property: CustomNodeProperty;
+  onChange: (value: string) => void;
+}) {
+  const storedValue = node.customProperties?.[property.id] ?? "";
+  const [draft, setDraft] = useState(storedValue);
+  const lastSyncedRef = useRef(storedValue);
+
+  useEffect(() => {
+    lastSyncedRef.current = storedValue;
+    setDraft(storedValue);
+  }, [node.id, property.id]);
+
+  useEffect(() => {
+    if (storedValue === lastSyncedRef.current) return;
+    lastSyncedRef.current = storedValue;
+    setDraft(storedValue);
+  }, [storedValue]);
+
+  const commit = (nextValue = draft) => {
+    lastSyncedRef.current = nextValue;
+    setDraft(nextValue);
+    if (nextValue !== storedValue) onChange(nextValue);
+  };
+
   if (property.type === "long-text") {
     return (
       <AutoSizeTextArea
         className="custom-node-property-textarea"
         minRows={2}
         maxRows={8}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={(event) => commit(event.currentTarget.value)}
       />
     );
   }
   if (property.type === "checkbox") {
     return (
       <Switch
-        checked={value === "true"}
-        onCheckedChange={(checked) => onChange(checked ? "true" : "false")}
-        label={value === "true" ? t("Yes") : t("No")}
+        checked={draft === "true"}
+        onCheckedChange={(checked) => commit(checked ? "true" : "false")}
+        label={draft === "true" ? t("Yes") : t("No")}
       />
     );
   }
   if (property.type === "color") {
-    const pickerValue = isHexColor(value) ? value : fallbackCustomColor;
+    const pickerValue = isHexColor(draft) ? draft : fallbackCustomColor;
     return (
       <div className="custom-node-property-color">
         <input
           type="color"
           value={pickerValue}
           aria-label={t("{{label}} color", { label: property.label })}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => commit(event.target.value)}
         />
         <TextInput
-          value={value}
+          value={draft}
           placeholder={t("#7bc6d5")}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={(event) => commit(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
         />
       </div>
     );
@@ -308,9 +345,69 @@ export function renderCustomPropertyWidget(
   return (
     <TextInput
       type={property.type === "number" ? "number" : property.type === "date" ? "date" : property.type === "url" ? "url" : "text"}
-      value={value}
+      value={draft}
       placeholder={property.type === "url" ? "https://example.com" : undefined}
-      onChange={(event) => onChange(event.target.value)}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={(event) => commit(event.currentTarget.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+      }}
+    />
+  );
+}
+
+export type DraftNumberInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "onBlur"> & {
+  syncKey: string;
+  value: number | "";
+  onCommit: (value: number) => boolean | void | Promise<boolean | void>;
+};
+
+export function DraftNumberInput({ syncKey, value, onCommit, onKeyDown, ...props }: DraftNumberInputProps) {
+  const normalizedValue = value === "" ? "" : String(value);
+  const normalizedValueRef = useRef(normalizedValue);
+  const lastSyncedRef = useRef(normalizedValue);
+  const [draft, setDraft] = useState(normalizedValue);
+  normalizedValueRef.current = normalizedValue;
+
+  useEffect(() => {
+    lastSyncedRef.current = normalizedValue;
+    setDraft(normalizedValue);
+  }, [syncKey]);
+
+  useEffect(() => {
+    if (normalizedValue === lastSyncedRef.current) return;
+    lastSyncedRef.current = normalizedValue;
+    setDraft(normalizedValue);
+  }, [normalizedValue]);
+
+  const commit = async () => {
+    const submittedDraft = draft.trim();
+    const parsed = Number(submittedDraft);
+    if (!submittedDraft || !Number.isFinite(parsed)) {
+      lastSyncedRef.current = normalizedValueRef.current;
+      setDraft(normalizedValueRef.current);
+      return;
+    }
+    lastSyncedRef.current = submittedDraft;
+    const result = await onCommit(parsed);
+    if (result === false) {
+      const fallbackValue = normalizedValueRef.current;
+      lastSyncedRef.current = fallbackValue;
+      setDraft((current) => current === submittedDraft ? fallbackValue : current);
+    }
+  };
+
+  return (
+    <TextInput
+      {...props}
+      type="number"
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => void commit()}
+      onKeyDown={(event) => {
+        onKeyDown?.(event);
+        if (!event.defaultPrevented && event.key === "Enter") event.currentTarget.blur();
+      }}
     />
   );
 }
@@ -514,4 +611,3 @@ export const flagTooltips: Record<NodeFlag, string> = {
   "modified-not-built": "The node changed but has not been verified by a build run yet.",
   "user-approved": "The user approved this node state."
 };
-

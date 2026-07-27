@@ -15,6 +15,7 @@ import {
 } from "./projectStore";
 import type { PersistedPatchProposal } from "./patches";
 import { exists, id, iso, projectStatePath, readJson, readTextIfExists, writeJson } from "./persistence";
+import { isRunScaffoldStagingPath } from "./sourceSnapshot";
 
 export async function inferProjectCommands(projectRoot: string, bundle: ProjectBundle | null): Promise<{
   install?: string;
@@ -704,7 +705,7 @@ export function workspacePatterns(packageJson: PackageJsonForInference): string[
 
 export async function expandWorkspacePattern(projectRoot: string, pattern: string): Promise<string[]> {
   const normalized = pattern.replace(/\\/g, "/").replace(/\/+$/g, "");
-  if (!normalized || normalized.includes("**")) return [];
+  if (!normalized || normalized.includes("**") || isRunScaffoldStagingPath(normalized)) return [];
   if (!normalized.includes("*")) {
     return (await exists(path.join(projectRoot, normalized, "package.json"))) ? [normalized] : [];
   }
@@ -717,6 +718,7 @@ export async function expandWorkspacePattern(projectRoot: string, pattern: strin
   const matches: string[] = [];
   for (const entry of entries) {
     const relative = [prefix, entry, suffix].filter(Boolean).join("/");
+    if (isRunScaffoldStagingPath(relative)) continue;
     if (await exists(path.join(projectRoot, relative, "package.json"))) matches.push(relative);
   }
   return matches;
@@ -750,6 +752,7 @@ export async function discoverShallowPackageDirs(projectRoot: string, maxDepth =
     for (const entry of entries) {
       if (!entry.isDirectory() || PACKAGE_DISCOVERY_IGNORE_DIRS.has(entry.name)) continue;
       const childRelative = [relativeDir, entry.name].filter(Boolean).join("/");
+      if (isRunScaffoldStagingPath(childRelative)) continue;
       if (await exists(path.join(projectRoot, childRelative, "package.json"))) dirs.add(childRelative);
       await visit(childRelative, depth + 1);
     }
@@ -768,6 +771,7 @@ export async function discoverPackageDirs(projectRoot: string, packageJson: Pack
     if (!(await exists(basePath))) continue;
     for (const entry of await readdir(basePath)) {
       const relative = `${base}/${entry}`;
+      if (isRunScaffoldStagingPath(relative)) continue;
       if (await exists(path.join(projectRoot, relative, "package.json"))) dirs.add(relative);
     }
   }
@@ -787,6 +791,7 @@ export async function inferPackageRuntimeProfiles(
     profiles.push(profileForRootScript(packageJson, scriptName, packageManager));
   }
   for (const dir of await discoverPackageDirs(projectRoot, packageJson)) {
+    if (isRunScaffoldStagingPath(dir)) continue;
     const childJson = await readJson<PackageJsonForInference | null>(path.join(projectRoot, dir, "package.json"), null);
     if (!childJson) continue;
     const profile = profileForPackage(childJson, dir, packageManager);
@@ -829,10 +834,16 @@ export function mergeRunTargetProfiles(
   existingProfiles: ProjectSettings["runTargetProfiles"],
   inferredProfiles: ProjectSettings["runTargetProfiles"]
 ): ProjectSettings["runTargetProfiles"] {
-  if (!existingProfiles.length) return inferredProfiles;
-  const inferredById = new Map(inferredProfiles.map((profile) => [profile.id, profile]));
-  let changed = false;
-  const enrichedProfiles = existingProfiles.map((profile) => {
+  const validExistingProfiles = existingProfiles.filter((profile) => !isRunScaffoldStagingPath(profile.cwd));
+  const validInferredProfiles = inferredProfiles.filter((profile) => !isRunScaffoldStagingPath(profile.cwd));
+  if (!existingProfiles.length) {
+    return validInferredProfiles.length === inferredProfiles.length ? inferredProfiles : validInferredProfiles;
+  }
+  if (!validExistingProfiles.length) return validInferredProfiles;
+  const inferredById = new Map(validInferredProfiles.map((profile) => [profile.id, profile]));
+  let changed = validExistingProfiles.length !== existingProfiles.length ||
+    validInferredProfiles.length !== inferredProfiles.length;
+  const enrichedProfiles = validExistingProfiles.map((profile) => {
     const inferred = inferredById.get(profile.id);
     if (!inferred) return profile;
     const enriched = runTargetProfileSchema.parse({
@@ -854,7 +865,7 @@ export function mergeRunTargetProfiles(
     return enriched;
   });
   const existingIds = new Set(enrichedProfiles.map((profile) => profile.id));
-  const missingProfiles = inferredProfiles.filter((profile) => !existingIds.has(profile.id));
+  const missingProfiles = validInferredProfiles.filter((profile) => !existingIds.has(profile.id));
   return changed || missingProfiles.length ? [...enrichedProfiles, ...missingProfiles] : existingProfiles;
 }
 
@@ -932,6 +943,7 @@ export const runProfilePatchJsonContract = [
   "          \"runCommand\": string,",
   "          \"url\": string,",
   "          \"ports\": number[],",
+  "          \"diagnosticUrlPatterns\": string[],",
   "          \"groupId\": string,",
   "          \"dependsOn\": string[],",
   "          \"inferred\": boolean",
@@ -1083,7 +1095,9 @@ export async function reconcileRuntimeProfilesWithLlm(
       "Use cwd for module directories; do not embed cd ... && ... in commands.",
       "Use mode=create for missing profile ids and mode=replace for corrections to existing ids.",
       "For root package split scripts such as dev:web and dev:api, use cwd \"\" and runCommand \"npm run dev:web\" style commands.",
-      "Include setupCommand, buildCommand, testCommand, url, ports, groupId, dependsOn, and inferred when known."
+      "Never create a runtime profile for a harness-owned gaia-staging-* directory; it is temporary scaffold state, not a runnable project module.",
+      "Include setupCommand, buildCommand, testCommand, url, ports, groupId, dependsOn, and inferred when known.",
+      "Use optional diagnosticUrlPatterns only for stack/runtime-specific monitor, inspector, profiler, or tooling URLs that must never replace the app URL; do not assume a particular framework."
     ],
     project: {
       id: refreshedBundle.project.id,

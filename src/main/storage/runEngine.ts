@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { appendFile, copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -87,7 +87,7 @@ import { createProjectFromTemplate, flutterRunTargetProfiles, type ProjectTempla
 import { extractArchicodePatch, type QuarantinedPatchOperation } from "../../shared/patchExtraction";
 import { compactImplementationScope, implementationScopeAdvisory, semanticRetrievalAdvisory } from "../../shared/implementationScope";
 import { gaiaAgent, pandoraAgent } from "../../shared/agentIdentities";
-import { callProvider, checkProviderHealth, summarizeWithProvider, type ProviderCallOptions, type ProviderHealthResult, type ProviderImageAttachment, type ProviderProgressEvent, type ProviderTextAttachment } from "../providers";
+import { callProvider, checkProviderHealth, gaiaImplementationQualityInstructions, summarizeWithProvider, type ProviderCallOptions, type ProviderHealthResult, type ProviderImageAttachment, type ProviderProgressEvent, type ProviderTextAttachment } from "../providers";
 import { runVerificationCommand, executeMicroRun } from "../microRuns";
 import { registerAllMicroRunAgents } from "../microRunAgents";
 import { detectTechStack, type TechStack } from "../techStack";
@@ -95,7 +95,17 @@ import { architecturePolicyBaselineViolationIds, blockingArchitecturePolicyViola
 import type { TestAuthoringInput, TestAuthoringOutput } from "../microRunAgents/testAuthoring";
 import { createProjectSkill as writeProjectSkill, listProjectSkills as readProjectSkills, selectedSkillsPrompt } from "../skills";
 import { callMcpTool, enabledMcpServers, importMcpServers, listMcpRegistryServers, mcpServerFromRegistryEntry, providerMcpTools, refreshMcpServerCapabilities, type ProviderMcpTool } from "../mcp";
-import { archicodeInternalTools, callArchicodeInternalTool, createArchicodeInternalMcpServer, isArchicodeInternalTool, type InternalConsoleCommandResult } from "../internalTools";
+import {
+  archicodeInternalTools,
+  callArchicodeInternalTool,
+  createArchicodeInternalMcpServer,
+  isArchicodeInternalTool,
+  projectTopLevelDirectories,
+  runOwnedStagingWrite,
+  validateRunOwnedStagingWrite,
+  writeRunOwnedStagingFile,
+  type InternalConsoleCommandResult
+} from "../internalTools";
 import { type ShellCommandRisk, buildSubprocessEnv, classifyCommandRisk, commandAllowedBySettings, isKnownBinary } from "../../shared/execution";
 import { resolveRuntimeExecutablePath } from "../providers/localCli";
 import { assessAgentCommandSafety, type AgentCommandAuthorization } from "../actionSafety";
@@ -104,6 +114,7 @@ import { deriveContextBudgetPlan, estimateTextTokens } from "../../shared/contex
 import { sumLlmUsage, isAllUsageUnavailable } from "../../shared/llmPricing";
 import { isSubflowIgnored, workingNodesForFlow } from "../../shared/graph";
 import { classifyRunFailure } from "../../shared/runFailureTaxonomy";
+import { isRunBlockingProjectChanges } from "../../shared/runStatus";
 import { stripAnsiEscapes } from "../../shared/terminalText";
 import {
   SOURCE_BATCH_FINISH_TOOL,
@@ -182,12 +193,20 @@ import { verifyRunAcceptanceChecks } from "./acceptanceChecks";
 import { AGENT_INSTRUCTION_FILE_CANDIDATES, type AgentInstructionFilePath, readAgentInstructionFile } from "./agentFiles";
 import {
   type FilesystemScopeEvaluation,
-  type SourceSnapshot,
   buildContext,
   evaluateFilesystemScope,
   normalizeForCompare,
   scopeOpenQuestions
 } from "./contextBuilder";
+import {
+  SOURCE_DIFF_IGNORE_DIRS,
+  collectSourceSnapshot,
+  sourceSnapshotFingerprint,
+  type SourceSnapshot
+} from "./sourceSnapshot";
+import { captureImplementationSourceBaseline } from "./implementationSourceBaseline";
+
+export { SOURCE_DIFF_IGNORE_DIRS, collectSourceSnapshot } from "./sourceSnapshot";
 
 
 import {
@@ -233,6 +252,10 @@ import {
   touchProject,
   writeProjectFiles
 } from "./projectStore";
+import {
+  ProjectControlStateViolationError,
+  withProtectedProjectControlState
+} from "./projectStateGuard";
 
 
 import {
@@ -265,6 +288,7 @@ import {
   listPatchProposals,
   proposedSourceContent,
   readArtifactText,
+  recordRunCreatedFilePaths,
   recordRunCreatedFiles,
   recordVerificationGeneratedArtifacts,
   restoreDirectDeletionsRequiringPermission,
@@ -293,8 +317,7 @@ async function resolvedSubprocessEnv(extra: Record<string, string> = {}): Promis
 }
 
 export const SOURCE_PROPOSAL_MAX_BYTES = 300_000;
-const SOURCE_DIFF_MAX_FILE_BYTES = 400_000;
-const AUTO_VERIFICATION_DEBUG_MAX_ATTEMPTS = 6;
+export const AUTO_VERIFICATION_DEBUG_MAX_ATTEMPTS = 10;
 const MAX_TRANSIENT_VERIFICATION_RETRIES = 1;
 const TRANSIENT_VERIFICATION_RETRY_BACKOFF_MS = 2_000;
 
@@ -316,41 +339,29 @@ function isTransientVerificationFailure(output: string): boolean {
   const text = output.toLowerCase();
   return TRANSIENT_VERIFICATION_FAILURE_PATTERNS.some((pattern) => text.includes(pattern));
 }
-const IMPLEMENTATION_FALLBACK_BATCH_BUDGET = 6;
-const HIGH_IMPLEMENTATION_MAX_BATCHES_PER_TASK = 6;
-const HIGH_IMPLEMENTATION_TOTAL_BATCH_LIMIT = 24;
-const FAST_IMPLEMENTATION_MAX_BATCHES_PER_TASK = 2;
-const FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT = 2;
-const FAST_IMPLEMENTATION_DYNAMIC_TOTAL_BATCH_LIMIT = 4;
-// Bounded self-refinement passes for high-effort planning. Fast effort stays
-// one-shot by design; each pass re-plans in the same phase with deterministic
-// findings appended, and the run always proceeds with the best draft.
-const PLAN_REFINE_CAP = 2;
-const ACTIVE_RUN_STATUSES = new Set<Run["status"]>([
-  "preparing",
-  "queued",
-  "needs-permission",
-  "running",
-  "planning",
-  "awaiting-plan-review",
-  "coding",
-  "awaiting-code-review",
-  "debugging",
-  "needs-replan",
-  "verifying"
-]);
-export const SOURCE_DIFF_IGNORE_DIRS = new Set([
-  ".git",
-  ".archicode",
-  "node_modules",
-  "out",
-  "release",
-  "dist",
-  "build",
-  "coverage",
-  ".cache",
-  ".vite"
-]);
+const IMPLEMENTATION_FALLBACK_INITIAL_BATCH_ESTIMATE = 6;
+const HIGH_IMPLEMENTATION_MAX_BATCH_ESTIMATE_PER_TASK = 6;
+const HIGH_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT = 24;
+const FAST_IMPLEMENTATION_MAX_BATCH_ESTIMATE_PER_TASK = 2;
+const FAST_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT = 2;
+const CODING_HANDOFF_ATTEMPTS_PER_SLICE = 3;
+const AUTOMATIC_CODING_RECOVERY_ATTEMPTS = 2;
+const AUTOMATIC_SAFETY_RECOVERY_ATTEMPTS = 2;
+
+function isRecoverableCodingProviderInterruption(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /local provider call produced no output(?: or further workspace activity)? for .+cli process and its child processes were stopped/i.test(message);
+}
+const IMPLEMENTATION_RECENT_CHECKPOINT_LIMIT = 6;
+const IMPLEMENTATION_REPEATED_VERIFICATION_FAILURE_LIMIT = 4;
+const IMPLEMENTATION_REPEATED_SOURCE_STATE_LIMIT = 2;
+const AUTO_IMPLEMENTATION_REPLAN_MAX_ATTEMPTS = 2;
+const AUTO_PLANNING_RECOVERY_MAX_ATTEMPTS = 2;
+// Both effort modes receive bounded validation repair. Fast uses one repair
+// pass to preserve latency; high allows a second pass for deeper plans.
+const FAST_PLAN_REFINE_CAP = 1;
+const HIGH_PLAN_REFINE_CAP = 2;
+const RUN_SCAFFOLD_STAGING_DIRECTORY = /^gaia-staging-[0-9a-f]{12}$/i;
 export const SOURCE_PROPOSAL_REVIEW_PATHS = [
   /^package-lock\.json$/,
   /^yarn\.lock$/,
@@ -392,7 +403,7 @@ type StagedSourceToolBatch = {
 const stagedSourceToolBatches = new Map<string, StagedSourceToolBatch>();
 
 function isActiveRunLane(run: Run): boolean {
-  return ACTIVE_RUN_STATUSES.has(run.status) && !run.queueRemovedAt;
+  return isRunBlockingProjectChanges(run);
 }
 
 function activeRunLane(runs: Run[], exceptRunId?: string): Run | undefined {
@@ -1129,6 +1140,53 @@ async function finalizeTerminalRun(projectRoot: string, run: Run, fallbackInstru
   await updateRunNodeOutcome(projectRoot, outcomeBundle, finalized, verificationFailures.length > 0);
   await writeRunCompletionNote(projectRoot, bundle, finalized, instructions);
   await writeLlmHandoffNotes(projectRoot, bundle, finalized, instructions);
+  const stagingDirectory = finalized.scaffoldStagingDirectory;
+  if (
+    stagingDirectory &&
+    RUN_SCAFFOLD_STAGING_DIRECTORY.test(stagingDirectory) &&
+    stagingDirectory === scaffoldStagingDirectoryForRunId(finalized.id)
+  ) {
+    const stagingPath = path.join(projectRoot, stagingDirectory);
+    const stagingStat = await lstat(stagingPath).catch(() => null);
+    if (stagingStat?.isDirectory() && !stagingStat.isSymbolicLink()) {
+      await rm(stagingPath, { recursive: true, force: true });
+      finalized = runSchema.parse({
+        ...finalized,
+        logs: [...finalized.logs, {
+          at: iso(),
+          stream: "system",
+          text: `Harness cleanup removed the run-owned scaffold staging directory ${stagingDirectory}.`
+        }]
+      });
+    }
+  }
+  if (
+    finalized.status === "succeeded" &&
+    (finalized.purpose ?? "implement") === "implement" &&
+    Boolean(finalized.implementation)
+  ) {
+    try {
+      const sourceBaseline = await captureImplementationSourceBaseline(projectRoot, finalized);
+      finalized = runSchema.parse({
+        ...finalized,
+        sourceBaseline,
+        logs: [...finalized.logs, {
+          at: iso(),
+          stream: "system",
+          text: `Captured implementation source baseline at ${sourceBaseline.git?.headCommit?.slice(0, 12) ?? sourceBaseline.fingerprint.slice(0, 12)} for future Git and filesystem freshness checks.`
+        }]
+      });
+    } catch (error) {
+      finalized = runSchema.parse({
+        ...finalized,
+        logs: [...finalized.logs, {
+          at: iso(),
+          stream: "stderr",
+          text: `Implementation completed, but its source freshness baseline could not be captured: ${error instanceof Error ? error.message : String(error)}`
+        }]
+      });
+    }
+  }
   // Every finished implementation job leaves a statement of work behind, so the
   // queue card can offer it and chat agents can read the outcome later. The
   // model-authored narrative replaces this record when the report is opened.
@@ -1153,6 +1211,15 @@ export function commandsAutoApproved(settings: ProjectSettings, risk: Run["risk"
   // persists through the existing reusable shell-policy path.
   if (risk === "medium" && command !== undefined && !isKnownBinary(command)) return false;
   return true;
+}
+
+function scaffoldStagingDirectoryForRunId(runId: string): string {
+  const suffix = createHash("sha256").update(runId).digest("hex").slice(0, 12);
+  return `gaia-staging-${suffix}`;
+}
+
+function scaffoldStagingDirectoryForRun(run: Run): string {
+  return run.scaffoldStagingDirectory ?? scaffoldStagingDirectoryForRunId(run.id);
 }
 
 function isCodeCapableProvider(provider: ProjectSettings["providers"][number] | undefined): boolean {
@@ -1233,32 +1300,138 @@ async function writeProviderPlanOutput(projectRoot: string, run: Run, output: st
   });
 }
 
-export async function collectSourceSnapshot(projectRoot: string): Promise<SourceSnapshot> {
-  const snapshot: SourceSnapshot = new Map();
-  async function walk(dirPath: string): Promise<void> {
-    const entries = await readdir(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name.startsWith(".") && entry.name !== ".gitignore" && !SOURCE_DIFF_IGNORE_DIRS.has(entry.name)) {
-        // Keep ordinary dotfiles out of generated source diffs unless explicitly useful.
-        continue;
-      }
-      if (SOURCE_DIFF_IGNORE_DIRS.has(entry.name)) continue;
-      const absolute = path.join(dirPath, entry.name);
-      if (entry.isDirectory()) {
-        await walk(absolute);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const fileStats = await stat(absolute);
-      if (fileStats.size > SOURCE_DIFF_MAX_FILE_BYTES) continue;
-      const bytes = await readFile(absolute);
-      if (bytes.includes(0)) continue;
-      const relative = path.relative(projectRoot, absolute).replace(/\\/g, "/");
-      snapshot.set(relative, bytes.toString("utf8"));
+async function restoreSourceSnapshotAfterVerification(
+  projectRoot: string,
+  before: SourceSnapshot,
+  after: SourceSnapshot,
+  preservePath?: (filePath: string) => boolean
+): Promise<{ reverted: string[]; preserved: string[] }> {
+  const changedPaths = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((filePath) => before.get(filePath) !== after.get(filePath))
+    .sort();
+  const reverted: string[] = [];
+  const preserved: string[] = [];
+  for (const filePath of changedPaths) {
+    if (preservePath?.(filePath)) {
+      preserved.push(filePath);
+      continue;
     }
+    const targetPath = path.resolve(projectRoot, filePath);
+    const projectRelative = path.relative(path.resolve(projectRoot), targetPath);
+    if (projectRelative.startsWith("..") || path.isAbsolute(projectRelative)) continue;
+    const previousContent = before.get(filePath);
+    if (previousContent === undefined) {
+      await rm(targetPath, { force: true });
+      reverted.push(filePath);
+      continue;
+    }
+    await mkdir(path.dirname(targetPath), { recursive: true });
+    await writeFile(targetPath, previousContent, "utf8");
+    reverted.push(filePath);
   }
-  await walk(projectRoot);
-  return snapshot;
+  return { reverted, preserved };
+}
+
+function broadSourceIgnoreWarnings(before: SourceSnapshot, after: SourceSnapshot): string[] {
+  const beforeIgnore = new Set((before.get(".gitignore") ?? "").split(/\r?\n/).map((line) => line.trim()));
+  const afterIgnore = (after.get(".gitignore") ?? "").split(/\r?\n/).map((line) => line.trim());
+  const knownGeneratedExtensions = new Set([
+    "log", "map", "tmp", "temp", "cache", "pyc", "pyo", "class", "o", "obj",
+    "swp", "swo", "tsbuildinfo"
+  ]);
+  const warnings: string[] = [];
+  for (const pattern of afterIgnore) {
+    if (!pattern || beforeIgnore.has(pattern)) continue;
+    const match = /^\*\.([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(pattern);
+    if (!match || knownGeneratedExtensions.has(match[1]!.toLowerCase())) continue;
+    const suffix = `.${match[1]!.toLowerCase()}`;
+    const representative = [...after.keys()].find((filePath) =>
+      filePath.toLowerCase().endsWith(suffix) &&
+      filePath !== ".gitignore"
+    );
+    if (!representative) continue;
+    warnings.push(
+      `Broad ignore rule "${pattern}" can hide legitimate existing source such as ${representative}; remove it and ignore only concrete generated paths or artifact patterns.`
+    );
+  }
+  return warnings;
+}
+
+function changedSourceSnapshotPaths(before: SourceSnapshot, after: SourceSnapshot): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])]
+    .filter((filePath) => before.get(filePath) !== after.get(filePath))
+    .sort();
+}
+
+function normalizedImplementationPath(value: string): string {
+  return value.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function taskScopeContainsPath(task: RunImplementationTask | undefined, filePath: string): boolean {
+  if (!task?.relevantFiles?.length) return false;
+  const normalizedPath = normalizedImplementationPath(filePath);
+  return task.relevantFiles.some((hint) => {
+    const normalizedHint = normalizedImplementationPath(hint);
+    return Boolean(normalizedHint) && (
+      normalizedPath === normalizedHint
+      || normalizedPath.startsWith(`${normalizedHint}/`)
+      || normalizedHint.startsWith(`${normalizedPath}/`)
+    );
+  });
+}
+
+/**
+ * Root contracts and conventionally named entry/configuration files can
+ * affect many technologies, so a change to one widens context without relying
+ * on a framework-specific filename allowlist.
+ */
+function isCrossCuttingSourcePath(filePath: string): boolean {
+  const normalized = normalizedImplementationPath(filePath);
+  const segments = normalized.split("/").filter(Boolean);
+  const fileName = segments.at(-1) ?? "";
+  if (segments.length === 1) return true;
+  return /(?:^|[._-])(?:manifest|lock|config|settings|schema|routes?|routing|entry|main|index|app|bootstrap)(?:[._-]|$)/i.test(fileName);
+}
+
+type ImplementationFreshnessNotice = {
+  detected: true;
+  changedPaths: string[];
+  relevantToCurrentTodo: string[];
+  crossCuttingPaths: string[];
+  unrelatedPaths: string[];
+  instruction: string;
+};
+
+function implementationFreshnessNotice(
+  task: RunImplementationTask | undefined,
+  changedPaths: string[]
+): ImplementationFreshnessNotice {
+  const relevantToCurrentTodo = changedPaths.filter((filePath) => taskScopeContainsPath(task, filePath));
+  const crossCuttingPaths = changedPaths.filter((filePath) =>
+    !relevantToCurrentTodo.includes(filePath) && isCrossCuttingSourcePath(filePath)
+  );
+  const unrelatedPaths = changedPaths.filter((filePath) =>
+    !relevantToCurrentTodo.includes(filePath) && !crossCuttingPaths.includes(filePath)
+  );
+  return {
+    detected: true,
+    changedPaths,
+    relevantToCurrentTodo,
+    crossCuttingPaths,
+    unrelatedPaths,
+    instruction: [
+      "The filesystem changed after the prior checkpoint. The refreshed current files are authoritative.",
+      relevantToCurrentTodo.length
+        ? "Reread the affected current-todo files and preserve compatible external edits."
+        : "",
+      crossCuttingPaths.length
+        ? "Re-evaluate affected contracts and widen to their current dependents where necessary."
+        : "",
+      unrelatedPaths.length
+        ? "Do not overwrite unrelated external edits."
+        : ""
+    ].filter(Boolean).join(" ")
+  };
 }
 
 export function buildUnifiedSourceDiff(before: SourceSnapshot, after: SourceSnapshot): string {
@@ -1290,6 +1463,17 @@ function isGeneratedLockfilePath(fileName: string): boolean {
   return GENERATED_LOCKFILE_PATHS.some((pattern) => pattern.test(fileName));
 }
 
+function isDurableVerificationSideEffect(
+  filePath: string,
+  before: SourceSnapshot,
+  after: SourceSnapshot,
+  command: string
+): boolean {
+  if (before.has(filePath) || !after.has(filePath)) return false;
+  if (!isGeneratedLockfilePath(filePath)) return false;
+  return /\b(?:install|add|restore|resolve|lock)\b/i.test(command);
+}
+
 export async function writeSourceDiffArtifact(projectRoot: string, run: Run, diff: string, options: { suffix?: string; title?: string } = {}): Promise<Artifact | null> {
   if (!diff.trim()) return null;
   const suffix = options.suffix ? `-${options.suffix.replace(/[^a-z0-9-]/gi, "-")}` : "";
@@ -1315,12 +1499,14 @@ function implementationStateForRun(run: Run): RunImplementationState {
   const tasks = run.implementation?.tasks ?? [];
   return {
     currentBatch: run.implementation?.currentBatch ?? 0,
-    maxBatches: run.implementation?.maxBatches ?? implementationBatchBudget(tasks, concreteRunEffort(run)),
+    maxBatches: run.implementation?.maxBatches ?? initialImplementationCheckpointEstimate(tasks, concreteRunEffort(run)),
     currentTaskId: run.implementation?.currentTaskId,
     tasks,
     fallbackReason: run.implementation?.fallbackReason,
     needsMoreWork: run.implementation?.needsMoreWork,
     needsReplan: run.implementation?.needsReplan,
+    needsRetry: run.implementation?.needsRetry,
+    stepGuidance: run.implementation?.stepGuidance,
     summary: run.implementation?.summary,
     checkpoints: run.implementation?.checkpoints ?? []
   };
@@ -1387,17 +1573,19 @@ function runMemoryFromRun(run: Run, extra: {
 } = {}): RunMemoryCard {
   const implementation = run.implementation;
   const existing = run.runMemory;
-  const checkpointSummaries = implementation?.checkpoints.map((checkpoint) =>
+  const recentCheckpoints = implementation?.checkpoints.slice(-RUN_MEMORY_LIST_LIMIT) ?? [];
+  const checkpointSummaries = recentCheckpoints.map((checkpoint) =>
     checkpoint.summary ? `Batch ${checkpoint.batchNumber}: ${checkpoint.summary}` : undefined
-  ) ?? [];
-  const failedCheckpoints = implementation?.checkpoints
+  );
+  const failedCheckpoints = (implementation?.checkpoints
     .filter((checkpoint) => checkpoint.status === "failed" || checkpoint.verification?.passed === false)
-    .map((checkpoint) => checkpoint.summary ? `Batch ${checkpoint.batchNumber}: ${checkpoint.summary}` : `Batch ${checkpoint.batchNumber} failed`) ?? [];
+    .slice(-RUN_MEMORY_LIST_LIMIT) ?? [])
+    .map((checkpoint) => checkpoint.summary ? `Batch ${checkpoint.batchNumber}: ${checkpoint.summary}` : `Batch ${checkpoint.batchNumber} failed`);
   const verificationEntries = [
     ...(existing?.verification ?? []),
-    ...(implementation?.checkpoints.flatMap((checkpoint) =>
+    ...recentCheckpoints.flatMap((checkpoint) =>
       checkpoint.verification ? [`Batch ${checkpoint.batchNumber}: ${checkpoint.verification.summary}`] : []
-    ) ?? []),
+    ),
     run.lastVerification ? `${run.lastVerification.command}: exit ${run.lastVerification.exitCode ?? "unknown"}` : undefined,
     ...(extra.verification ?? [])
   ];
@@ -1459,21 +1647,17 @@ function concreteRunEffort(run: Pick<Run, "effort">): Exclude<RunEffort, "auto">
   return run.effort === "fast" ? "fast" : "high";
 }
 
-function clampImplementationTaskBudget(value: number | undefined, effort: Exclude<RunEffort, "auto">): number {
-  const maxPerTask = effort === "fast" ? FAST_IMPLEMENTATION_MAX_BATCHES_PER_TASK : HIGH_IMPLEMENTATION_MAX_BATCHES_PER_TASK;
+function clampImplementationTaskBatchEstimate(value: number | undefined, effort: Exclude<RunEffort, "auto">): number {
+  const maxPerTask = effort === "fast" ? FAST_IMPLEMENTATION_MAX_BATCH_ESTIMATE_PER_TASK : HIGH_IMPLEMENTATION_MAX_BATCH_ESTIMATE_PER_TASK;
   if (!Number.isFinite(value) || !value) return 1;
   return Math.min(maxPerTask, Math.max(1, Math.floor(value)));
 }
 
-function implementationBatchBudget(tasks: RunImplementationTask[], effort: Exclude<RunEffort, "auto"> = "high"): number {
-  if (!tasks.length) return effort === "fast" ? FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT : IMPLEMENTATION_FALLBACK_BATCH_BUDGET;
-  const total = tasks.reduce((sum, task) => sum + clampImplementationTaskBudget(task.batchBudget, effort), 0);
-  const totalLimit = effort === "fast" ? FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT : HIGH_IMPLEMENTATION_TOTAL_BATCH_LIMIT;
+function initialImplementationCheckpointEstimate(tasks: RunImplementationTask[], effort: Exclude<RunEffort, "auto"> = "high"): number {
+  if (!tasks.length) return effort === "fast" ? FAST_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT : IMPLEMENTATION_FALLBACK_INITIAL_BATCH_ESTIMATE;
+  const total = tasks.reduce((sum, task) => sum + clampImplementationTaskBatchEstimate(task.batchBudget, effort), 0);
+  const totalLimit = effort === "fast" ? FAST_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT : HIGH_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT;
   return Math.min(totalLimit, Math.max(1, total));
-}
-
-function implementationDynamicBatchLimit(run: Pick<Run, "effort">): number {
-  return concreteRunEffort(run) === "fast" ? FAST_IMPLEMENTATION_DYNAMIC_TOTAL_BATCH_LIMIT : HIGH_IMPLEMENTATION_TOTAL_BATCH_LIMIT;
 }
 
 function isNoScopeRun(run: Pick<Run, "scope">): boolean {
@@ -1483,22 +1667,26 @@ function isNoScopeRun(run: Pick<Run, "scope">): boolean {
 function noScopeImplementationState(run: Run): RunImplementationState {
   const existing = run.implementation;
   if (existing?.tasks.length) return {
-    ...implementationStateForRun(run),
-    maxBatches: Math.min(existing.maxBatches, FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT)
+    ...implementationStateForRun(run)
   };
   return {
     currentBatch: existing?.currentBatch ?? 0,
-    maxBatches: FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT,
+    maxBatches: FAST_IMPLEMENTATION_TOTAL_BATCH_ESTIMATE_LIMIT,
     currentTaskId: existing?.currentTaskId,
     tasks: [{
       id: "task-1",
       title: run.scope?.label?.trim() || "Apply quick source edit",
       summary: run.promptSummary,
+      acceptanceCriteria: [],
+      relevantFiles: [],
+      dependencies: [],
       batchBudget: 1,
       status: "todo"
     }],
     needsMoreWork: existing?.needsMoreWork,
     needsReplan: existing?.needsReplan,
+    needsRetry: existing?.needsRetry,
+    stepGuidance: existing?.stepGuidance,
     summary: existing?.summary,
     checkpoints: existing?.checkpoints ?? []
   };
@@ -1511,32 +1699,16 @@ function implementationTasksFromProposal(patchProposal: PersistedPatchProposal |
       id: task.id?.trim() || `task-${index + 1}`,
       title: task.title.trim(),
       summary: task.summary?.trim() || undefined,
+      acceptanceCriteria: (task.acceptanceCriteria ?? []).map((criterion) => criterion.trim()).filter(Boolean),
+      relevantFiles: (task.relevantFiles ?? []).map((filePath) => filePath.trim()).filter(Boolean),
+      dependencies: (task.dependencies ?? []).map((dependency) => dependency.trim()).filter(Boolean),
       verificationCommand: task.verificationCommand?.trim() || undefined,
       lightVerificationCommand: task.lightVerificationCommand?.trim() || undefined,
-      batchBudget: clampImplementationTaskBudget(task.batchBudget, effort),
+      batchBudget: clampImplementationTaskBatchEstimate(task.batchBudget, effort),
       status: "todo" as const
     }))
     .filter((task) => task.title);
-  return effort === "fast" ? compactFastImplementationTasks(parsedTasks) : parsedTasks;
-}
-
-function compactFastImplementationTasks(tasks: RunImplementationTask[]): RunImplementationTask[] {
-  if (tasks.length <= FAST_IMPLEMENTATION_TOTAL_BATCH_LIMIT) return tasks.map((task) => ({
-    ...task,
-    batchBudget: clampImplementationTaskBudget(task.batchBudget, "fast")
-  }));
-  const verificationCommand = tasks.find((task) => task.verificationCommand && !isBuildVerificationCommand(task.verificationCommand))?.verificationCommand ??
-    tasks.find((task) => task.verificationCommand)?.verificationCommand;
-  const lightVerificationCommand = tasks.find((task) => task.lightVerificationCommand)?.lightVerificationCommand;
-  return [{
-    id: "task-fast-1",
-    title: "Implement requested scope",
-    summary: tasks.map((task) => `${task.title}${task.summary ? `: ${task.summary}` : ""}`).join(" "),
-    verificationCommand,
-    lightVerificationCommand,
-    batchBudget: 1,
-    status: "todo"
-  }];
+  return parsedTasks;
 }
 
 function defaultImplementationTasks(run: Run): RunImplementationTask[] {
@@ -1544,7 +1716,10 @@ function defaultImplementationTasks(run: Run): RunImplementationTask[] {
     id: "task-1",
     title: run.nodeId ? "Implement selected node" : "Implement requested change",
     summary: run.promptSummary,
-    batchBudget: concreteRunEffort(run) === "fast" ? 1 : 2,
+    acceptanceCriteria: [],
+    relevantFiles: [],
+    dependencies: [],
+    batchBudget: concreteRunEffort(run) === "fast" ? 1 : IMPLEMENTATION_FALLBACK_INITIAL_BATCH_ESTIMATE,
     status: "todo"
   }];
 }
@@ -1555,8 +1730,13 @@ const PLAN_ASK_QUESTIONS_PATTERN = /^\s*Decision:\s*ask[_\s-]?questions/im;
 const PLAN_REQUIRED_SECTIONS = ["goal", "approach", "verification"] as const;
 
 function planTextHasSection(output: string, section: string): boolean {
-  return new RegExp(`(^|\\n)\\s*#{0,3}\\s*${section}\\b`, "i").test(output) ||
-    new RegExp(`\\b${section}\\b\\s*:`, "i").test(output);
+  const normalized = output.replace(/\*\*|__/g, "");
+  return new RegExp(`(^|\\n)\\s*#{0,3}\\s*${section}\\b`, "i").test(normalized) ||
+    new RegExp(`\\b${section}\\b\\s*:`, "i").test(normalized);
+}
+
+function planAsksQuestions(output: string): boolean {
+  return PLAN_ASK_QUESTIONS_PATTERN.test(output.replace(/\*\*|__/g, ""));
 }
 
 // Deterministic, no-LLM plan quality check. Returns concrete findings that
@@ -1570,9 +1750,19 @@ function validatePlanQuality(input: {
   hasVerifiableScripts: boolean;
   mcpToolCalls: Run["mcpToolCalls"];
   isApiProvider: boolean;
+  planningQuestionsAllowed: boolean;
 }): { clean: boolean; findings: string[] } {
-  const { run, output, proposal, scopeNodeTitles, hasVerifiableScripts, mcpToolCalls, isApiProvider } = input;
-  if (PLAN_ASK_QUESTIONS_PATTERN.test(output)) return { clean: true, findings: [] };
+  const { run, output, proposal, scopeNodeTitles, hasVerifiableScripts, mcpToolCalls, isApiProvider, planningQuestionsAllowed } = input;
+  if (planAsksQuestions(output)) {
+    return planningQuestionsAllowed
+      ? { clean: true, findings: [] }
+      : {
+          clean: false,
+          findings: [
+            "Automatic plan review cannot collect clarification answers: replace the question gate with Decision: proceed, document reasonable reversible assumptions from current project evidence, and return concrete implementationTasks."
+          ]
+        };
+  }
 
   const findings: string[] = [];
   const tasks = proposal?.implementationTasks ?? [];
@@ -1594,12 +1784,39 @@ function validatePlanQuality(input: {
     findings.push(`${shallowTasks.length} task(s) lack a concrete summary distinct from the run request; describe what each task changes.`);
   }
 
+  // A framework generator cannot target "." because `.archicode` makes even a
+  // source-empty project root protected and non-empty. Reject contradictory
+  // plans before coding instead of hoping a weaker model gives later safety
+  // instructions precedence over its own durable plan.
+  const plannedTaskText = tasks.flatMap((task) => [
+    task.title,
+    task.summary ?? "",
+    ...(task.acceptanceCriteria ?? [])
+  ]).join(" ");
+  const plansFrameworkScaffold = /\b(scaffold|framework generator|create-vite|create-next-app|ng new|flutter create|cargo generate)\b/i.test(plannedTaskText);
+  const plansSafeStagingMerge = /\b(temporary|staging|scratch)\s+(sub)?directory\b/i.test(`${output} ${plannedTaskText}`) &&
+    /\b(merge|copy)\b/i.test(`${output} ${plannedTaskText}`);
+  const plansHarnessOwnedScaffoldMerge = /\barchicode_project_merge_scaffold\b/i.test(`${output} ${plannedTaskText}`);
+  if (plansFrameworkScaffold && (!plansSafeStagingMerge || !plansHarnessOwnedScaffoldMerge)) {
+    findings.push(
+      `Unsafe scaffold plan: the project root contains protected .archicode state even when source-empty. Use only the harness-allocated staging directory "${scaffoldStagingDirectoryForRun(input.run)}", then pass its generated project root (including a nested root) to archicode_project_merge_scaffold. The provider must not choose a staging location or plan shell copy, move, or delete choreography.`
+    );
+  }
+
   // Ordering: a test-authoring task must not precede the implementation it verifies.
-  const isTestTask = (task: { title: string; summary?: string }) => /\b(test|spec)\b/i.test(`${task.title} ${task.summary ?? ""}`);
-  const firstTestIndex = tasks.findIndex(isTestTask);
-  const firstNonTestIndex = tasks.findIndex((task) => !isTestTask(task));
+  const firstTestIndex = tasks.findIndex(implementationTaskAuthorsTests);
+  const firstNonTestIndex = tasks.findIndex((task) => !implementationTaskAuthorsTests(task));
   if (firstTestIndex >= 0 && firstNonTestIndex >= 0 && firstTestIndex < firstNonTestIndex) {
     findings.push("Task ordering inversion: a test-authoring task is scheduled before the implementation it verifies; reorder so implementation precedes its tests.");
+  }
+  const testTasksWithoutTestVerification = tasks.filter((task) =>
+    implementationTaskAuthorsTests(task) &&
+    ![task.lightVerificationCommand, task.verificationCommand].some((command) => command && isTestVerificationCommand(command))
+  );
+  if (testTasksWithoutTestVerification.length) {
+    findings.push(
+      `${testTasksWithoutTestVerification.length} test-authoring task(s) do not name a finite test command. Verify tests by executing the relevant test suite, not only typecheck, lint, or build.`
+    );
   }
 
   // Coverage (soft heuristic): a multi-node scope should be reflected in task text.
@@ -1608,6 +1825,23 @@ function validatePlanQuality(input: {
     const uncovered = scopeNodeTitles.filter((title) => title.trim() && !haystack.includes(title.trim().toLowerCase()));
     if (uncovered.length && (uncovered.length > scopeNodeTitles.length / 2 || tasks.length < Math.ceil(scopeNodeTitles.length / 2))) {
       findings.push(`Plan may not cover all in-scope nodes (${uncovered.slice(0, 6).join(", ")}); ensure every in-scope node maps to at least one task.`);
+    }
+  }
+
+  // A user-facing build must plan for product quality, not merely compilation.
+  // Explicit rough/wireframe requests opt out; otherwise a concrete UI quality
+  // criterion is part of Gaia's default contract.
+  const visibleWorkText = `${prompt} ${scopeNodeTitles.join(" ")}`;
+  const explicitlyRoughUi = /\b(unstyled|wireframe|rough prototype|bare scaffold|intentionally minimal|minimal ui)\b/i.test(visibleWorkText);
+  const userFacingWork = /\b(ui|ux|user interface|frontend|front-end|website|web app|landing page|screen|dashboard|view|component|design system)\b/i.test(visibleWorkText);
+  if (userFacingWork && !explicitlyRoughUi && tasks.length) {
+    const plannedQuality = tasks.flatMap((task) => [
+      task.title,
+      task.summary ?? "",
+      ...(task.acceptanceCriteria ?? [])
+    ]).join(" ");
+    if (!/\b(polished|visual hierarchy|typograph|spacing|responsive|accessib|interaction state|design system|visual consistency|product copy)\b/i.test(plannedQuality)) {
+      findings.push("User-facing work lacks a concrete UI/UX quality outcome: add task scope or acceptance criteria for an intentional visual system, responsive behavior, accessibility/interaction states, and credible product presentation.");
     }
   }
 
@@ -1667,15 +1901,20 @@ function initializeImplementationState(run: Run, patchProposal: PersistedPatchPr
   if (existing?.tasks.length) return implementationStateForRun(run);
   const effort = concreteRunEffort(run);
   const tasks = implementationTasksFromProposal(patchProposal, effort);
-  const plannedTasks = tasks.length ? tasks : defaultImplementationTasks(run);
+  const mayUseGenericTask = (run.purpose ?? "implement") !== "implement";
+  const plannedTasks = tasks.length ? tasks : mayUseGenericTask ? defaultImplementationTasks(run) : [];
+  const currentBatch = existing?.currentBatch ?? 0;
+  const initialEstimate = initialImplementationCheckpointEstimate(plannedTasks, effort);
   return {
-    currentBatch: existing?.currentBatch ?? 0,
-    maxBatches: implementationBatchBudget(plannedTasks, effort),
+    currentBatch,
+    maxBatches: Math.max(existing?.maxBatches ?? 0, currentBatch + initialEstimate),
     currentTaskId: existing?.currentTaskId,
     tasks: plannedTasks,
-    fallbackReason: existing?.fallbackReason ?? (tasks.length ? undefined : IMPLEMENTATION_TASK_FALLBACK_REASON),
+    fallbackReason: existing?.fallbackReason ?? (tasks.length || !mayUseGenericTask ? undefined : IMPLEMENTATION_TASK_FALLBACK_REASON),
     needsMoreWork: existing?.needsMoreWork,
     needsReplan: existing?.needsReplan,
+    needsRetry: existing?.needsRetry,
+    stepGuidance: existing?.stepGuidance,
     summary: existing?.summary,
     checkpoints: existing?.checkpoints ?? []
   };
@@ -1698,55 +1937,209 @@ function currentImplementationTask(implementation: RunImplementationState): RunI
     null;
 }
 
-function implementationCheckpointCountForTask(implementation: RunImplementationState, taskId: string | undefined): number {
-  if (!taskId) return 0;
-  return implementation.checkpoints.filter((checkpoint) => checkpoint.taskId === taskId).length;
+function nextImplementationProgressHorizon(implementation: RunImplementationState): number {
+  return Math.max(implementation.maxBatches + 1, implementation.currentBatch + 1);
 }
 
-function continuationAdvancesToNextTask(
-  implementation: RunImplementationState,
-  task: RunImplementationTask | null,
-  continuationRequested: boolean
-): boolean {
-  if (!continuationRequested || !task?.id) return false;
-  const hasQueuedFollowUpTask = implementation.tasks.some((candidate) => candidate.id !== task.id && candidate.status === "todo");
-  if (!hasQueuedFollowUpTask) return false;
-  const plannedBudget = Math.max(1, task.batchBudget ?? 1);
-  const consumedBatches = implementationCheckpointCountForTask(implementation, task.id) + 1;
-  return consumedBatches >= plannedBudget;
-}
-
-function nextImplementationBatchLimit(run: Pick<Run, "effort">, implementation: RunImplementationState): number {
-  return Math.min(implementation.maxBatches + 1, implementationDynamicBatchLimit(run));
-}
-
-function implementationBatchExtensionReason(input: {
+function implementationProgressRenewalReason(input: {
   continuationRequested: boolean;
   failedVerification: boolean;
   hasRemainingTasks: boolean;
 }): string {
   if (input.failedVerification) {
-    return "Targeted verification failed; extended the dynamic batch budget";
+    return "Targeted verification failed with a new repair checkpoint; renewed the implementation progress horizon";
   }
   if (input.continuationRequested) {
-    return "Implementation requested another source batch; extended the dynamic batch budget";
+    return "Implementation produced a checkpoint and requested another semantic slice; renewed the implementation progress horizon";
   }
   if (input.hasRemainingTasks) {
-    return "Implementation still has planned tasks; extended the dynamic batch budget";
+    return "Implementation completed a checkpoint with planned tasks remaining; renewed the implementation progress horizon";
   }
-  return "Implementation needs another source batch; extended the dynamic batch budget";
+  return "Implementation made measurable progress; renewed the implementation progress horizon";
 }
 
-function implementationBatchLimitMessage(
-  implementation: RunImplementationState | undefined,
-  verification: RunImplementationCheckpoint["verification"] | undefined,
-  fallbackBudget: number
-): string {
-  const budget = implementation?.maxBatches ?? fallbackBudget;
-  if (verification && !verification.passed) {
-    return `Implementation reached its dynamic batch budget of ${budget} while targeted verification still fails: ${verification.command}. Retry or debug with the latest verification log.`;
+function repeatedVerificationFailureStreak(checkpoints: RunImplementationCheckpoint[]): number {
+  let signature: string | undefined;
+  let streak = 0;
+  for (let index = checkpoints.length - 1; index >= 0; index -= 1) {
+    const checkpoint = checkpoints[index];
+    const verification = checkpoint?.verification;
+    if (!verification || verification.passed) break;
+    const nextSignature = `${checkpoint.taskId ?? ""}\n${verification.command}\n${verification.exitCode ?? "unknown"}\n${verification.outputFingerprint ?? verification.summary}`;
+    if (signature && signature !== nextSignature) break;
+    signature = nextSignature;
+    streak += 1;
   }
-  return `Implementation reached its dynamic batch budget of ${budget} while source work remains. Retry or replan with the latest checkpoint context.`;
+  return streak;
+}
+
+function reconcileSubdividedTaskStatuses(implementation: RunImplementationState): RunImplementationState {
+  let tasks = implementation.tasks;
+  for (let pass = 0; pass < tasks.length; pass += 1) {
+    const byId = new Map(tasks.map((task) => [task.id, task]));
+    let changed = false;
+    const nextTasks = tasks.map((task) => {
+      if (!task.subdivision) return task;
+      const children = task.subdivision.childTaskIds.map((childId) => byId.get(childId)).filter(Boolean);
+      const childrenDone = children.length === task.subdivision.childTaskIds.length &&
+        children.every((child) => child?.status === "done");
+      const nextStatus: RunImplementationTask["status"] = childrenDone ? "done" : "blocked";
+      if (task.status === nextStatus) return task;
+      changed = true;
+      return { ...task, status: nextStatus };
+    });
+    tasks = nextTasks;
+    if (!changed) break;
+  }
+  return { ...implementation, tasks };
+}
+
+function recoverySubdivisionNeeded(task: RunImplementationTask, recoveryAttempt: number): boolean {
+  return recoveryAttempt > 1 ||
+    (task.batchBudget ?? 1) > 1 ||
+    (task.acceptanceCriteria?.length ?? 0) > 1 ||
+    (task.relevantFiles?.length ?? 0) > 2 ||
+    (task.summary?.length ?? 0) > 320;
+}
+
+function recoveryChildTaskIds(
+  implementation: RunImplementationState,
+  parentTask: RunImplementationTask,
+  recoveryAttempt: number,
+  count: number
+): string[] {
+  const used = new Set(implementation.tasks.map((task) => task.id));
+  return Array.from({ length: count }, (_, index) => {
+    const prefix = `${parentTask.id}-recovery-${recoveryAttempt}-${index + 1}`;
+    let candidate = prefix;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${prefix}-${suffix}`;
+      suffix += 1;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
+function recoveryCriterionGroups(criteria: string[]): string[][] {
+  if (criteria.length <= 4) return criteria.map((criterion) => [criterion]);
+  const groups: string[][] = [[], [], [], []];
+  criteria.forEach((criterion, index) => {
+    const groupIndex = Math.min(3, Math.floor(index * 4 / criteria.length));
+    groups[groupIndex]!.push(criterion);
+  });
+  return groups.filter((group) => group.length);
+}
+
+function semanticRecoveryChildTasks(
+  implementation: RunImplementationState,
+  parentTask: RunImplementationTask,
+  reason: string,
+  recoveryAttempt: number
+): RunImplementationTask[] {
+  const criteria = (parentTask.acceptanceCriteria ?? []).map((criterion) => criterion.trim()).filter(Boolean);
+  const criterionGroups = criteria.length > 1 ? recoveryCriterionGroups(criteria) : [];
+  const childCount = criterionGroups.length || 2;
+  const childIds = recoveryChildTaskIds(implementation, parentTask, recoveryAttempt, childCount);
+  const failureEvidence = boundedRunMemoryText(reason, 1200) ?? reason;
+  const inheritedDependencies = [...new Set(parentTask.dependencies ?? [])];
+  const common = {
+    relevantFiles: [...new Set(parentTask.relevantFiles ?? [])],
+    verificationCommand: parentTask.verificationCommand,
+    lightVerificationCommand: parentTask.lightVerificationCommand,
+    batchBudget: 1,
+    parentTaskId: parentTask.id,
+    recoveryDepth: (parentTask.recoveryDepth ?? 0) + 1,
+    status: "todo" as const
+  };
+
+  if (criterionGroups.length) {
+    return criterionGroups.map((group, index) => ({
+      ...common,
+      id: childIds[index]!,
+      title: `${parentTask.title}: ${boundedRunMemoryText(group[0], 100) ?? `recovery part ${index + 1}`}`,
+      summary: [
+        `Complete this bounded semantic portion of "${parentTask.title}" without reopening the overall plan.`,
+        `Required outcome: ${group.join(" ")}`,
+        index === 0 ? `Recovery evidence: ${failureEvidence}` : "Preserve every verified result from earlier recovery children."
+      ].join(" "),
+      acceptanceCriteria: group,
+      dependencies: index === 0
+        ? inheritedDependencies
+        : [...inheritedDependencies, childIds[index - 1]!]
+    }));
+  }
+
+  const parentOutcome = parentTask.summary?.trim() || parentTask.title;
+  return [
+    {
+      ...common,
+      id: childIds[0]!,
+      title: `Establish a verifiable foundation for ${parentTask.title}`,
+      summary: `Create the smallest runnable or independently verifiable foundation for this todo while preserving prior checkpoints. Parent outcome: ${parentOutcome} Recovery evidence: ${failureEvidence}`,
+      acceptanceCriteria: [
+        `A minimal working foundation for "${parentTask.title}" exists and can be checked independently.`,
+        "Previously verified project behavior remains intact."
+      ],
+      dependencies: inheritedDependencies
+    },
+    {
+      ...common,
+      id: childIds[1]!,
+      title: `Complete and verify ${parentTask.title}`,
+      summary: `Finish the remaining behavior for the parent todo from the verified recovery foundation. Parent outcome: ${parentOutcome}`,
+      acceptanceCriteria: criteria.length
+        ? criteria
+        : [`The parent outcome is fully satisfied: ${parentOutcome}`],
+      dependencies: [...inheritedDependencies, childIds[0]!]
+    }
+  ];
+}
+
+function subdivideImplementationTaskForRecovery(
+  implementation: RunImplementationState,
+  taskId: string | undefined,
+  reason: string,
+  recoveryAttempt: number
+): { implementation: RunImplementationState; childTasks: RunImplementationTask[] } {
+  const parentTask = implementation.tasks.find((task) => task.id === taskId);
+  if (!parentTask || parentTask.subdivision || !recoverySubdivisionNeeded(parentTask, recoveryAttempt)) {
+    return {
+      implementation: {
+        ...implementation,
+        currentTaskId: taskId,
+        tasks: implementation.tasks.map((task) =>
+          task.id === taskId && task.status === "blocked"
+            ? { ...task, status: "todo" as const }
+            : task
+        )
+      },
+      childTasks: []
+    };
+  }
+
+  const childTasks = semanticRecoveryChildTasks(implementation, parentTask, reason, recoveryAttempt);
+  const tasks = implementation.tasks.flatMap((task) => task.id === parentTask.id
+    ? [{
+        ...task,
+        status: "blocked" as const,
+        subdivision: {
+          reason,
+          childTaskIds: childTasks.map((child) => child.id),
+          recoveryAttempt,
+          createdAt: iso()
+        }
+      }, ...childTasks]
+    : [task]);
+  return {
+    implementation: {
+      ...implementation,
+      currentTaskId: childTasks[0]?.id,
+      tasks
+    },
+    childTasks
+  };
 }
 
 function setImplementationTaskStatus(
@@ -1755,37 +2148,94 @@ function setImplementationTaskStatus(
   status: RunImplementationTask["status"]
 ): RunImplementationState {
   if (!taskId) return implementation;
-  return {
+  return reconcileSubdividedTaskStatuses({
     ...implementation,
     currentTaskId: status === "done" ? undefined : taskId,
     tasks: implementation.tasks.map((task) => task.id === taskId ? { ...task, status } : task)
-  };
+  });
 }
 
 function completeImplementationSnapshot(implementation: RunImplementationState | undefined): RunImplementationState | undefined {
   if (!implementation) return undefined;
+  const reconciled = reconcileSubdividedTaskStatuses(implementation);
   return {
-    ...implementation,
+    ...reconciled,
     currentTaskId: undefined,
     needsMoreWork: false,
-    tasks: implementation.tasks.map((task) => task.status === "blocked" ? task : { ...task, status: "done" })
+    tasks: reconciled.tasks.map((task) => task.status === "blocked" ? task : { ...task, status: "done" })
   };
 }
 
-const emptyHandoffRetryGuidance = [
+const sourceProposalEmptyHandoffRetryGuidance = [
   "RETRY NOTICE: your previous response for this batch contained no usable propose-source-file operations and did not signal completion.",
+  "This is a protocol retry for the same semantic source slice; it does not consume another productive batch.",
   "You must now do exactly one of the following:",
   "1. Return an archicodePatch with concrete propose-source-file operations that implement the current task, or",
   "2. If the current task is already fully implemented, return an archicodePatch with runSummary.implementationStatus set to \"complete\" and an empty operations array; ArchiCode performs authoritative verification afterward.",
-  "Do not return prose or explanation without one of these two structured outputs."
+  "implementationStatus must be complete, continue, or blocked. testIntent must be a string when present.",
+  "Do not return prose, graph notes, or questions instead of one of these two structured outputs."
+].join(" ");
+
+const directWriteEmptyHandoffRetryGuidance = [
+  "DIRECT-WRITE RETRY NOTICE: your previous response produced no project filesystem diff and did not provide a valid completion sidecar.",
+  "This is a protocol retry for the same semantic source slice; it does not consume another productive batch.",
+  "Edit the current task directly in the project now. Keep every edit inside the project and preserve completed work from earlier slices.",
+  "After editing, return exactly one archicodePatch with runSummary.implementationStatus set to complete, or continue only when this same task has another concrete slice. Include runSummary.sourceAttribution listing every changed path and its nodeIds, and an empty operations array.",
+  "Do not return propose-source-file operations, graph notes, questions, or a prose-only answer."
 ].join(" ");
 
 function planRefineGuidance(findings: string[]): string {
   return [
-    "PLAN REFINEMENT: your previous draft plan has quality gaps. Address every point below, then return an improved archicodePatch that keeps the same planning JSON contract.",
+    "BOUNDED PLAN REFINEMENT: repair the existing draft using the preserved evidence below. This is not another discovery pass.",
     ...findings.map((finding, index) => `${index + 1}. ${finding}`),
-    "Inspect any target files you have not yet read (read_file) and check policy findings (list_violations) before finalizing.",
-    "Keep the user-facing plan concrete and project-specific, and return ordered, self-contained implementationTasks with real per-task summaries."
+    "Do not reopen repository exploration, rediscover project structure, or broaden scope during this refinement. If a bounded current-file or policy read is explicitly available, use it only to close the named validation gap.",
+    "Keep valid decisions from the previous draft. Return only an improved archicodePatch with a concrete Goal / Approach / Verification and ordered, self-contained implementationTasks."
+  ].join(" ");
+}
+
+function boundedPlanRefinementContext(context: string, previousOutput: string, findings: string[]): string {
+  let continuity: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(context) as Record<string, unknown>;
+    const project = parsed.project && typeof parsed.project === "object"
+      ? parsed.project as Record<string, unknown>
+      : {};
+    continuity = {
+      contextLifecycle: parsed.contextLifecycle,
+      project: {
+        id: project.id,
+        name: project.name,
+        description: project.description
+      },
+      runScope: parsed.runScope,
+      adaptivePlanning: parsed.adaptivePlanning,
+      selectedNode: parsed.selectedNode,
+      detailedNodes: Array.isArray(parsed.detailedNodes) ? parsed.detailedNodes : [],
+      sourceAttribution: parsed.sourceAttribution
+    };
+  } catch {
+    continuity = { contextContinuity: "Use the previous draft and validation findings; no new discovery is authorized." };
+  }
+  return [
+    "## Preserved Planning Evidence",
+    JSON.stringify(continuity, null, 2),
+    "",
+    "## Previous Draft",
+    previousOutput,
+    "",
+    "## Deterministic Validation Findings",
+    planRefineGuidance(findings)
+  ].join("\n");
+}
+
+function planningRecoveryGuidance(attempt: number): string {
+  return [
+    `PLANNING PROTOCOL RECOVERY ${attempt}/${AUTO_PLANNING_RECOVERY_MAX_ATTEMPTS}: previous planning turns did not yield a usable implementation task graph.`,
+    "Do not repeat the full broad plan and do not ask for context that is already supplied.",
+    "Plan only the smallest safe next implementation horizon: return exactly one concrete, executable implementationTask with a project-specific title and summary.",
+    "Use reasonable reversible assumptions when planning review is automatic.",
+    "Return one valid archicodePatch JSON handoff with schemaVersion 1, an empty operations array, and runSummary.implementationTasks. Optional fields must be omitted instead of set to null.",
+    "The harness will implement and verify this checkpoint, then plan further work from the verified state."
   ].join(" ");
 }
 
@@ -1797,56 +2247,292 @@ function sourceAttributionRetryGuidance(error: string): string {
   ].join(" ");
 }
 
-function implementationBatchPromptSummary(run: Run, phase: "coding" | "debugging", batchNumber: number, maxBatches: number): string {
+function codingHandoffRetryGuidance(directWrite: boolean, error?: string): string {
+  const validationError = error?.trim()
+    ? `Exact validation result from the previous protocol attempt: ${error.trim().slice(0, 4000)}`
+    : "";
+  if (directWrite) {
+    return [directWriteEmptyHandoffRetryGuidance, validationError].filter(Boolean).join(" ");
+  }
+  if (validationError && /attribution|nodeIds|node id/i.test(validationError)) {
+    return sourceAttributionRetryGuidance(validationError);
+  }
+  return [sourceProposalEmptyHandoffRetryGuidance, validationError].filter(Boolean).join(" ");
+}
+
+function codingSafetyRecoveryGuidance(
+  task: RunImplementationTask | null,
+  error: ProjectControlStateViolationError,
+  attempt: number,
+  stagingDirectory: string
+): string {
+  const taskText = [
+    task?.title ?? "",
+    task?.summary ?? "",
+    ...(task?.acceptanceCriteria ?? []),
+    ...(task?.relevantFiles ?? [])
+  ].join(" ");
+  const isVite = /\bvite\b/i.test(taskText);
+  const usesTypeScript = /\btypescript\b|(?:^|[/.\s])ts(?:$|[/.\s])|\.tsx?\b/i.test(taskText);
+  const viteTemplate = /\bvue\b/i.test(taskText)
+    ? usesTypeScript ? "vue-ts" : "vue"
+    : /\breact\b/i.test(taskText)
+      ? usesTypeScript ? "react-ts" : "react"
+      : /\bsvelte\b/i.test(taskText)
+        ? usesTypeScript ? "svelte-ts" : "svelte"
+        : usesTypeScript ? "vanilla-ts" : "vanilla";
+  const exactRecipe = isVite
+    ? [
+        `Use this exact safe scaffold sequence:`,
+        `1. Generate outside the root target at the harness-allocated path: npm exec --yes -- create-vite@latest ${stagingDirectory} --template ${viteTemplate} --no-interactive`,
+        `2. Call archicode_project_merge_scaffold with sourceDirectory "${stagingDirectory}". The tool merges without overwriting existing files and removes the run-owned staging directory itself.`,
+        "3. Correct the generated package name if needed, then install dependencies from the project root."
+      ].join(" ")
+    : [
+        `Use only the harness-allocated staging directory "${stagingDirectory}" inside the project.`,
+        "Run the framework generator against that exact directory, never against `.` or a provider-chosen path.",
+        `Call archicode_project_merge_scaffold with sourceDirectory "${stagingDirectory}" (or the generated project root nested inside it). Let the harness merge and clean up the staging ancestor.`
+      ].join(" ");
+  return [
+    `AUTOMATIC CODING SAFETY RECOVERY ${attempt}/${AUTOMATIC_SAFETY_RECOVERY_ATTEMPTS}.`,
+    "The previous provider turn was rolled back completely; retry the same todo from the unchanged verified checkpoint.",
+    `Exact failure evidence: ${error.message}`,
+    "The project root is intentionally non-empty because .archicode is protected harness state.",
+    "Never target `.` with a generator. Never use --overwrite, --force, rm/clean on the root, rsync --delete, or any equivalent replacement operation.",
+    "Do not shell-copy, shell-move, or shell-delete run-owned staging paths. The scaffold merge tool owns that file choreography.",
+    exactRecipe,
+    "If the generator cannot follow this recipe, create the required files directly instead of modifying or removing existing project-root entries."
+  ].join(" ");
+}
+
+function implementationBatchPromptSummary(
+  run: Run,
+  phase: "coding" | "debugging",
+  batchNumber: number,
+  maxBatches: number,
+  task: RunImplementationTask | null
+): string {
   if (phase === "debugging") return run.promptSummary;
   return [
-    run.promptSummary,
-    `Implementation batch ${batchNumber}/${maxBatches}.`,
+    task
+      ? `Execute implementation todo "${task.title}": ${task.summary ?? "Complete the todo as described by the durable plan."}`
+      : run.promptSummary,
+    `Implementation checkpoint ${batchNumber}; current progress horizon ${maxBatches}. The horizon renews when this checkpoint makes measurable progress.`,
     concreteRunEffort(run) === "fast"
-      ? "Fast effort: prefer one cohesive source pass, avoid unnecessary extra planning or verification loops, and keep changes focused."
+      ? "Fast effort: minimize overhead and keep changes focused, but use additional verified semantic checkpoints whenever the task needs them."
       : "High effort: use the planned source slices for well-orchestrated long-horizon work, but still avoid unnecessary extra batches for small or low-risk work.",
-    "If you cannot edit files directly, return archicodePatch.runSummary.implementationStatus as complete, continue, or blocked. If you can edit directly, return a concise prose summary only."
+    "Treat the current task as one coherent semantic slice rather than a fixed file quota. Keep files needed for a runnable or meaningfully checkable checkpoint together.",
+    `Harness-owned scaffold staging: "${scaffoldStagingDirectoryForRun(run)}". If a generator is needed, target only this exact project-relative directory. Do not invent, rename, copy, move, or delete a staging envelope; archicode_project_merge_scaffold owns merge and cleanup.`,
+    "This is coding, not planning. Do not reopen the plan gate, request the project JSON, ask questions, or run planning-only policy discovery.",
+    "If you cannot edit files directly, return archicodePatch.runSummary.implementationStatus as complete, continue, or blocked. If you can edit directly, edit the files and return the required archicodePatch attribution sidecar with empty operations."
   ].join(" ");
 }
 
 function planningPromptSummaryForRun(run: Run): string {
+  const stagingInstruction = `ArchiCode has allocated the exact scaffold staging directory "${scaffoldStagingDirectoryForRun(run)}". If scaffolding is needed, the plan must use that exact project-relative path and archicode_project_merge_scaffold; never choose another staging location or use .archicode.`;
+  const adaptiveInstruction = "Use adaptivePlanning as the initial evidence scope: inspect current seed files first, reuse hash-valid knowledge only as an index, and widen automatically when imports, dependents, shared contracts, configuration, architecture, or verification evidence require it. There is no fixed file ceiling.";
   if (run.effort === "auto") {
     return [
       run.promptSummary,
+      stagingInstruction,
+      adaptiveInstruction,
       "Implementation effort is auto: during planning choose archicodePatch.runSummary.implementationEffort as \"fast\" for quick, localized, low-risk work or \"high\" for broader, riskier, multi-system, ambiguous, or long-horizon work."
     ].join(" ");
   }
   const effortText = run.effort === "fast"
-    ? "Implementation effort is fast: plan the smallest useful number of source tasks, ideally one cohesive implementation pass for small work."
-    : "Implementation effort is high: plan clear source tasks with realistic per-task batch budgets for complex or long-horizon work.";
-  return [run.promptSummary, effortText].join(" ");
+    ? "Implementation effort is fast: plan the smallest useful source tasks while allowing additional checkpoints when implementation evidence requires them."
+    : "Implementation effort is high: plan clear source tasks with realistic initial checkpoint estimates for complex or long-horizon work.";
+  return [run.promptSummary, stagingInstruction, adaptiveInstruction, effortText].join(" ");
 }
 
-function implementationContextForBatch(context: string, implementation: RunImplementationState, batchNumber: number, runMemory?: RunMemoryCard): string {
-  const checkpoints = implementation.checkpoints.map((checkpoint) => ({
+function implementationCheckpointPromptEntry(checkpoint: RunImplementationCheckpoint): Record<string, unknown> {
+  return {
     batchNumber: checkpoint.batchNumber,
     taskId: checkpoint.taskId,
     phase: checkpoint.phase,
     status: checkpoint.status,
-    summary: checkpoint.summary,
+    summary: boundedRunMemoryText(checkpoint.summary, 500),
     sourceDiffArtifactId: checkpoint.sourceDiffArtifactId,
     verification: checkpoint.verification
-  }));
+  };
+}
+
+function implementationCheckpointPromptHistory(checkpoints: RunImplementationCheckpoint[]): {
+  foldedCheckpointHistory?: Record<string, unknown>;
+  recentCheckpoints: Array<Record<string, unknown>>;
+} {
+  const recentStart = Math.max(0, checkpoints.length - IMPLEMENTATION_RECENT_CHECKPOINT_LIMIT);
+  const folded = checkpoints.slice(0, recentStart);
+  const recent = checkpoints.slice(recentStart).map(implementationCheckpointPromptEntry);
+  if (!folded.length) return { recentCheckpoints: recent };
+
+  const statusCounts = { changed: 0, "no-changes": 0, failed: 0 };
+  const taskMilestones = new Map<string, string>();
+  let verificationPassed = 0;
+  let verificationFailed = 0;
+  const artifactIds: string[] = [];
+  for (const checkpoint of folded) {
+    statusCounts[checkpoint.status] += 1;
+    if (checkpoint.taskId && checkpoint.summary) {
+      taskMilestones.set(checkpoint.taskId, boundedRunMemoryText(checkpoint.summary, 280) ?? checkpoint.summary);
+    }
+    if (checkpoint.verification?.passed === true) verificationPassed += 1;
+    if (checkpoint.verification?.passed === false) verificationFailed += 1;
+    if (checkpoint.outputArtifactId) artifactIds.push(checkpoint.outputArtifactId);
+    if (checkpoint.sourceDiffArtifactId) artifactIds.push(checkpoint.sourceDiffArtifactId);
+    if (checkpoint.verification?.logArtifactId) artifactIds.push(checkpoint.verification.logArtifactId);
+  }
+  return {
+    foldedCheckpointHistory: {
+      throughBatch: folded[folded.length - 1]?.batchNumber,
+      checkpointCount: folded.length,
+      statusCounts,
+      verification: { passed: verificationPassed, failed: verificationFailed },
+      taskMilestones: [...taskMilestones].map(([taskId, summary]) => ({ taskId, summary })),
+      recentArtifactIds: uniqueIds(artifactIds).slice(-12),
+      instruction: "Older checkpoints were folded to keep the implementation context bounded. Use their artifact IDs only when exact historical detail is needed."
+    },
+    recentCheckpoints: recent
+  };
+}
+
+function focusedImplementationProjectContext(context: string, task: RunImplementationTask | null): Record<string, unknown> {
+  try {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(context) as Record<string, unknown>;
+    } catch {
+      const objectStart = context.indexOf("{");
+      const projectJson = objectStart >= 0 ? readBalancedObject(context, objectStart) : null;
+      if (!projectJson) throw new Error("Focused implementation context did not contain project JSON.");
+      parsed = JSON.parse(projectJson) as Record<string, unknown>;
+    }
+    const project = parsed.project && typeof parsed.project === "object"
+      ? parsed.project as Record<string, unknown>
+      : {};
+    const settings = project.settings && typeof project.settings === "object"
+      ? project.settings as Record<string, unknown>
+      : {};
+    const graphIndex = parsed.graphIndex && typeof parsed.graphIndex === "object"
+      ? parsed.graphIndex as Record<string, unknown>
+      : {};
+    const sourceAttribution = parsed.sourceAttribution && typeof parsed.sourceAttribution === "object"
+      ? parsed.sourceAttribution as Record<string, unknown>
+      : {};
+    const allowedNodes = Array.isArray(sourceAttribution.allowedNodes)
+      ? sourceAttribution.allowedNodes.slice(0, 64)
+      : [];
+    return {
+      contextLifecycle: parsed.contextLifecycle,
+      project: {
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        rootPath: project.rootPath,
+        git: project.git,
+        settings: {
+          localEnvironment: settings.localEnvironment,
+          environmentNotes: settings.environmentNotes,
+          stackAssumptions: settings.stackAssumptions,
+          defaultBuildCommand: settings.defaultBuildCommand,
+          defaultRunCommand: settings.defaultRunCommand,
+          buildTargetsLocked: settings.buildTargetsLocked,
+          buildTargetPolicy: settings.buildTargetPolicy,
+          runTargetProfiles: settings.runTargetProfiles,
+          filesystem: settings.filesystem
+        }
+      },
+      projectConventions: parsed.projectConventions,
+      adaptivePlanning: parsed.adaptivePlanning,
+      runScope: parsed.runScope,
+      graph: {
+        flow: graphIndex.flow,
+        flows: graphIndex.flows,
+        selectedNode: parsed.selectedNode,
+        detailedNodes: Array.isArray(parsed.detailedNodes) ? parsed.detailedNodes : [],
+        summarizedNodes: Array.isArray(parsed.summarizedNodes) ? parsed.summarizedNodes : []
+      },
+      sourceAttribution: {
+        required: sourceAttribution.required,
+        contract: sourceAttribution.contract,
+        selectionGuidance: sourceAttribution.selectionGuidance,
+        allowedNodes
+      },
+      semanticRetrieval: parsed.semanticRetrieval,
+      currentTaskFileHints: task?.relevantFiles ?? []
+    };
+  } catch {
+    return {
+      compactedProjectContext: boundedRunMemoryText(context, 24_000)
+    };
+  }
+}
+
+function implementationContextForBatch(
+  context: string,
+  implementation: RunImplementationState,
+  batchNumber: number,
+  runMemory?: RunMemoryCard,
+  freshnessNotice?: ImplementationFreshnessNotice
+): string {
+  const checkpointHistory = implementationCheckpointPromptHistory(implementation.checkpoints);
   const task = currentImplementationTask(implementation);
+  const recoveryAttempt = Math.max(0, implementation.checkpoints.filter((checkpoint) =>
+    checkpoint.taskId === task?.id && (checkpoint.status === "failed" || checkpoint.status === "no-changes")
+  ).length);
   return [
-    context,
+    "## Focused Project Context",
+    JSON.stringify(focusedImplementationProjectContext(context, task), null, 2),
     "",
-    "## Implementation Loop State",
+    "## Durable Plan and Execution State",
     JSON.stringify({
+      durablePlan: implementation.tasks.map((plannedTask) => ({
+        id: plannedTask.id,
+        title: plannedTask.title,
+        summary: plannedTask.summary,
+        acceptanceCriteria: plannedTask.acceptanceCriteria ?? [],
+        relevantFiles: plannedTask.relevantFiles ?? [],
+        dependencies: plannedTask.dependencies ?? [],
+        parentTaskId: plannedTask.parentTaskId,
+        recoveryDepth: plannedTask.recoveryDepth,
+        subdivision: plannedTask.subdivision,
+        status: plannedTask.status,
+        lightVerificationCommand: plannedTask.lightVerificationCommand,
+        verificationCommand: plannedTask.verificationCommand
+      })),
       currentBatch: batchNumber,
       maxBatches: implementation.maxBatches,
       currentTask: task,
+      currentStepPacket: task ? {
+        id: task.id,
+        parentTaskId: task.parentTaskId,
+        objective: task.summary ?? task.title,
+        relevantFiles: task.relevantFiles ?? [],
+        constraints: [
+          implementation.stepGuidance,
+          "Preserve verified checkpoints and remain within this semantic todo.",
+          gaiaImplementationQualityInstructions
+        ].filter(Boolean),
+        dependencies: task.dependencies ?? [],
+        acceptanceCriteria: task.acceptanceCriteria ?? [],
+        verificationCommand: task.lightVerificationCommand ?? task.verificationCommand
+      } : null,
       tasks: implementation.tasks,
       runMemory,
-      priorCheckpoints: checkpoints,
+      filesystemFreshness: freshnessNotice ?? {
+        detected: false,
+        instruction: "No source changes were detected since the prior verified checkpoint."
+      },
+      ...checkpointHistory,
       priorSummary: implementation.summary,
-      instruction: "Implement only the current task. If targeted verification failed in the previous checkpoint, repair that task before moving on. If direct file edits are not available, set implementationStatus to complete when the final requested source slice is submitted, continue only when this same task has another concrete source-file slice, or blocked with needsReplan when the plan is insufficient. Do not request another batch merely to wait for application, dependency installation, or verification; ArchiCode owns those steps."
-    }, null, 2)
+      stepGuidance: implementation.stepGuidance,
+      qualityBar: gaiaImplementationQualityInstructions,
+      recoveryAttempt,
+      instruction: "Execute only currentTask as one coherent semantic checkpoint. The durable plan is already valid: do not replan or ask for context. Keep dependent files needed for a runnable or meaningfully checkable checkpoint together. When prior verification or review requested a fix, repair the current project state rather than discarding valid work. If the step is still too broad after a failed attempt, complete the smallest runnable or independently verifiable portion and return continue with the next concrete portion. Set implementationStatus to complete when this todo is good enough for checkpoint review, continue only when this same todo has another concrete source slice, or blocked only for an unavoidable source-level obstruction. ArchiCode applies changes, verifies, reviews against the full plan, and renews the horizon while progress continues."
+    }, null, 2),
+    "",
+    "## Coding Directive",
+    "Edit the project for the current todo now. Do not return planning prose, request the project JSON, ask questions, call planning-only policy tools, or wait for approval. Finish with the required coding handoff."
   ].join("\n");
 }
 
@@ -1903,71 +2589,373 @@ async function writeImplementationCheckpointArtifact(
   return artifact;
 }
 
-async function targetedVerificationCommand(projectRoot: string, bundle: ProjectBundle, task: RunImplementationTask | null): Promise<string | null> {
+type ImplementationStepReviewResult = {
+  decision: "accept" | "fix" | "redo";
+  summary: string;
+  repairInstructions?: string;
+  artifactId?: string;
+  reviewedAt: string;
+};
+
+function parseImplementationStepReview(output: string): Omit<ImplementationStepReviewResult, "artifactId" | "reviewedAt"> | null {
+  for (const candidate of collectJsonCandidates(output, "archicodeStepReview")) {
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      const raw = parsed.archicodeStepReview && typeof parsed.archicodeStepReview === "object"
+        ? parsed.archicodeStepReview as Record<string, unknown>
+        : parsed;
+      const decision = raw.decision;
+      const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
+      const repairInstructions = typeof raw.repairInstructions === "string" ? raw.repairInstructions.trim() : "";
+      if (decision !== "accept" && decision !== "fix" && decision !== "redo") continue;
+      if (!summary) continue;
+      if ((decision === "fix" || decision === "redo") && !repairInstructions) continue;
+      return {
+        decision,
+        summary,
+        repairInstructions: repairInstructions || undefined
+      };
+    } catch {
+      // Try the next balanced/fenced JSON candidate.
+    }
+  }
+  return null;
+}
+
+async function writeImplementationStepReviewArtifact(
+  projectRoot: string,
+  run: Run,
+  checkpoint: RunImplementationCheckpoint,
+  providerOutput: string,
+  result: Omit<ImplementationStepReviewResult, "artifactId" | "reviewedAt">
+): Promise<Artifact> {
+  const artifact: Artifact = artifactSchema.parse({
+    id: id("artifact"),
+    type: "generated-file",
+    title: `Implementation checkpoint ${checkpoint.batchNumber} plan review for ${run.id}`,
+    path: `.archicode/artifacts/${run.id}-implementation-batch-${checkpoint.batchNumber}-plan-review.json`,
+    nodeId: run.nodeId,
+    runId: run.id,
+    summary: `${result.decision}: ${result.summary}`,
+    sizeBytes: Buffer.byteLength(providerOutput, "utf8"),
+    createdAt: iso()
+  });
+  await writeJson(path.join(projectRoot, artifact.path), {
+    ...artifact,
+    taskId: checkpoint.taskId,
+    checkpointId: checkpoint.id,
+    completePlanArtifactIds: run.planArtifactIds,
+    decision: result.decision,
+    summary: result.summary,
+    repairInstructions: result.repairInstructions,
+    providerOutput
+  });
+  return artifact;
+}
+
+function changedPathsFromSourceDiff(sourceDiff: string): string[] {
+  return [...sourceDiff.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)]
+    .map((match) => match[2]?.trim())
+    .filter((filePath): filePath is string => Boolean(filePath));
+}
+
+async function authoritativeCheckpointProjectState(
+  projectRoot: string,
+  task: RunImplementationTask,
+  sourceDiff: string,
+  focusedContext: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const snapshot = await collectSourceSnapshot(projectRoot);
+  const requestedPaths = [...new Set([
+    ...changedPathsFromSourceDiff(sourceDiff),
+    ...(task.relevantFiles ?? []).map((filePath) => filePath.replace(/^\.\//, ""))
+  ])].slice(0, 24);
+  let remainingChars = 80_000;
+  const currentFiles = requestedPaths.map((filePath) => {
+    const content = snapshot.get(filePath);
+    if (content === undefined) return { path: filePath, state: "missing" };
+    const selected = content.slice(0, Math.min(16_000, remainingChars));
+    remainingChars = Math.max(0, remainingChars - selected.length);
+    return {
+      path: filePath,
+      state: "present",
+      content: selected,
+      truncated: selected.length < content.length
+    };
+  });
+  return {
+    evidencePolicy: "These current file reads and the actual filesystem diff are authoritative. Semantic retrieval and earlier plan previews are discovery hints only and may be stale.",
+    currentFiles,
+    focusedContext
+  };
+}
+
+function reviewOnlyRequestsBuildEvidence(
+  review: NonNullable<ReturnType<typeof parseImplementationStepReview>>,
+  task: RunImplementationTask,
+  checkpoint: RunImplementationCheckpoint
+): boolean {
+  if (review.decision === "accept") return false;
+  if (!task.verificationCommand || !isBuildVerificationCommand(task.verificationCommand)) return false;
+  const text = `${review.summary} ${review.repairInstructions ?? ""}`.toLowerCase();
+  if (!/\b(build|compile|bundle|verification command|deterministic evidence)\b/.test(text)) return false;
+  if (/\b(broken|incorrect|incomplete|unwired|unused|placeholder|accessib|responsive|route|component|source|file|dependency|configuration|test|behavior|feature|architecture|design)\b/.test(text)) {
+    return false;
+  }
+  const onlyRequestsEvidence = /\b(run|execute|show|provide|lack|without|missing|evidence|verify|verification)\b/.test(text);
+  if (!onlyRequestsEvidence) return false;
+  if (!checkpoint.verification) return true;
+  return checkpoint.verification.passed === true &&
+    isBuildVerificationCommand(checkpoint.verification.command);
+}
+
+async function reviewImplementationCheckpoint(input: {
+  projectRoot: string;
+  run: Run;
+  provider: ProjectSettings["providers"][number];
+  runnableProvider: ProjectSettings["providers"][number];
+  task: RunImplementationTask;
+  checkpoint: RunImplementationCheckpoint;
+  sourceDiff: string;
+  focusedProjectContext: Record<string, unknown>;
+  signal: AbortSignal;
+}): Promise<ImplementationStepReviewResult> {
+  const planTexts = (await Promise.all(input.run.planArtifactIds.map((artifactId) =>
+    artifactTextById(input.projectRoot, artifactId)
+  ))).filter(Boolean);
+  const verificationOutput = input.checkpoint.verification?.logArtifactId
+    ? await artifactTextById(input.projectRoot, input.checkpoint.verification.logArtifactId)
+    : "";
+  const authoritativeProjectState = await authoritativeCheckpointProjectState(
+    input.projectRoot,
+    input.task,
+    input.sourceDiff,
+    input.focusedProjectContext
+  );
+  const buildDeferred = Boolean(
+    !input.checkpoint.verification &&
+    input.task.verificationCommand &&
+    isBuildVerificationCommand(input.task.verificationCommand)
+  );
+  const reviewContext = [
+    "## Complete Durable Plan",
+    planTexts.length ? planTexts.join("\n\n") : JSON.stringify(input.run.implementation?.tasks ?? [], null, 2),
+    "",
+    "## Todo Ledger",
+    JSON.stringify(input.run.implementation?.tasks ?? [], null, 2),
+    "",
+    "## Current Todo",
+    JSON.stringify(input.task, null, 2),
+    "",
+    "## Completed Checkpoint",
+    JSON.stringify(input.checkpoint, null, 2),
+    "",
+    "## Actual Source Diff",
+    input.sourceDiff || "(No source diff was produced.)",
+    "",
+    "## Deterministic Verification Output",
+    verificationOutput || input.checkpoint.verification?.summary || "(No deterministic verification command was available for this checkpoint.)",
+    "",
+    "## Verification Policy",
+    buildDeferred
+      ? `The full build command \`${input.task.verificationCommand}\` is intentionally deferred to final whole-plan verification. Do not request a fix or redo solely because that build has not run at this checkpoint; judge the todo from the authoritative diff/current files and any available lighter checks.`
+      : "Use the deterministic result when present. Absence of a checkpoint command is not itself a source defect.",
+    "",
+    "## Review Standard",
+    gaiaImplementationQualityInstructions,
+    "Treat objectively incorrect user-facing states as fix-worthy, not harmless nits. Examples include contradictory active/navigation states, broken or misleading accessibility semantics, product copy that exposes implementation/scaffold/template internals, visibly unfinished placeholder content, or ad hoc presentation shortcuts that violate the established design system. Do not demand subjective rewrites when the result is already coherent and correct.",
+    "",
+    "## Authoritative Current Project State",
+    JSON.stringify(authoritativeProjectState, null, 2)
+  ].join("\n");
+  let output = "";
+  let parsed: ReturnType<typeof parseImplementationStepReview> = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const context = attempt === 1
+      ? reviewContext
+      : `${reviewContext}\n\nREVIEW PROTOCOL RETRY: Return only the archicodeStepReview JSON object. The previous response was not a valid checkpoint decision.`;
+    let usage: LlmUsage | undefined;
+    output = await callProviderForRun(
+      input.projectRoot,
+      input.run.id,
+      input.runnableProvider,
+      context,
+      `Review implementation todo "${input.task.title}" against the complete durable plan.`,
+      {
+        projectRoot: input.projectRoot,
+        webSearchEnabled: false,
+        phase: "review",
+        signal: input.signal,
+        onProgress: createProviderProgressLogger(input.projectRoot, input.run.id),
+        onUsage: (value) => { usage = value; },
+        planningQuestionsAllowed: false,
+        selectedSkillsPrompt: "",
+        imageAttachments: [],
+        mcpTools: [],
+        mcpServers: []
+      }
+    );
+    if (usage) await persistRunUsage(input.projectRoot, input.run.id, "review", [usage]);
+    parsed = parseImplementationStepReview(output);
+    if (parsed) break;
+  }
+  const deterministicFailure = input.checkpoint.verification?.passed === false;
+  const deterministicConcern = input.checkpoint.warnings.find((warning) =>
+    warning.startsWith("Broad ignore rule ")
+  );
+  const normalizedParsed = parsed && reviewOnlyRequestsBuildEvidence(parsed, input.task, input.checkpoint)
+    ? {
+        decision: "accept" as const,
+        summary: input.checkpoint.verification?.passed
+          ? `Checkpoint already includes passing deterministic verification: ${input.checkpoint.verification.command}.`
+          : `Checkpoint source evidence is sufficient to advance; ${input.task.verificationCommand} remains deferred to final whole-plan verification.`
+      }
+    : parsed;
+  const result = normalizedParsed
+    ? (deterministicFailure || deterministicConcern) && normalizedParsed.decision === "accept"
+      ? {
+          decision: "fix" as const,
+          summary: deterministicFailure
+            ? `Deterministic verification failed, so the checkpoint cannot be accepted. ${normalizedParsed.summary}`
+            : "The checkpoint added a broad ignore rule that can hide legitimate project source.",
+          repairInstructions: deterministicFailure
+            ? `Repair the failing checkpoint using this verification evidence: ${input.checkpoint.verification?.summary ?? "verification failed"}`
+            : deterministicConcern
+        }
+      : normalizedParsed
+    : deterministicFailure || deterministicConcern
+      ? {
+          decision: "fix" as const,
+          summary: deterministicFailure
+            ? "The checkpoint review response was invalid and deterministic verification failed."
+            : "The checkpoint review response was invalid and a broad source-hiding ignore rule remains.",
+          repairInstructions: deterministicFailure
+            ? `Repair the current todo using this verification evidence: ${input.checkpoint.verification?.summary ?? "verification failed"}`
+            : deterministicConcern
+        }
+      : {
+          decision: "accept" as const,
+          summary: "The model review protocol did not return a valid decision after retry; deterministic diff and verification evidence found no blocker."
+        };
+  const artifact = await writeImplementationStepReviewArtifact(input.projectRoot, input.run, input.checkpoint, output, result);
+  return {
+    ...result,
+    artifactId: artifact.id,
+    reviewedAt: iso()
+  };
+}
+
+function implementationTaskAuthorsTests(task: {
+  title: string;
+  summary?: string;
+  acceptanceCriteria?: string[];
+  relevantFiles?: string[];
+}): boolean {
+  const relevantFiles = task.relevantFiles ?? [];
+  const titleAndSummary = `${task.title} ${task.summary ?? ""}`;
+  return relevantFiles.some((filePath) =>
+    /(?:^|\/)(?:__tests__|tests?|specs?)(?:\/|$)|\.(?:test|spec)\.[^/]+$/i.test(filePath)
+  ) ||
+    /\b(?:add|author|create|implement|write|update|expand|fix)\w*\s+(?:(?:the|a|an)\s+)?(?:[\w-]+\s+){0,3}(?:tests?|specs?|test suite)\b/i.test(titleAndSummary) ||
+    /\b(?:unit|integration|e2e|end-to-end|regression|component|acceptance)\s+(?:tests?|specs?)\b/i.test(titleAndSummary) ||
+    /^\s*(?:tests?|specs?|test suite|testing infrastructure)\b/i.test(task.title);
+}
+
+function isTestVerificationCommand(command: string): boolean {
+  return /\b(?:test|tests|spec|vitest|jest|pytest|tox|nox|rspec|phpunit|flutter\s+test|cargo\s+test|go\s+test|dotnet\s+test|mvnw?\s+test|gradlew?.*\btest)\b/i.test(command);
+}
+
+function taskExplicitlyRequiresFullVerification(task: RunImplementationTask): boolean {
+  const command = task.verificationCommand?.trim();
+  if (!command) return false;
+  const criteria = (task.acceptanceCriteria ?? []).join(" ").toLowerCase();
+  if (!criteria) return false;
+  if (criteria.includes(command.toLowerCase())) return true;
+  return isBuildVerificationCommand(command) &&
+    /\b(build|compile|compilation|bundle|package)\b/.test(criteria);
+}
+
+export async function targetedVerificationCommand(
+  projectRoot: string,
+  bundle: ProjectBundle,
+  run: Run,
+  task: RunImplementationTask | null,
+  options: { taskCompletionClaimed?: boolean } = {}
+): Promise<string | null> {
   const packageJson = await readJson<{ scripts?: Record<string, string> } | null>(path.join(projectRoot, "package.json"), null);
   const scripts = packageJson?.scripts ?? {};
   const hasPnpmLock = await exists(path.join(projectRoot, "pnpm-lock.yaml"));
   const hasYarnLock = await exists(path.join(projectRoot, "yarn.lock"));
   const hasBunLock = await exists(path.join(projectRoot, "bun.lockb"));
   const packageManager = hasPnpmLock ? "pnpm" : hasYarnLock ? "yarn" : hasBunLock ? "bun" : "npm";
-  // Whole-project typecheck derived from the build script (e.g. `vue-tsc -b`).
-  // The final build type-checks config files (vite.config.ts, project
-  // references) that a narrower model-chosen light command can miss, so we run
-  // it alongside per batch to catch those errors at their source instead of
-  // only at the terminal build. Empty for stacks without a derivable typecheck.
-  const buildTypecheckCommand = lightVerificationCommandFromBuildScript(packageManager, scripts.build);
-
-  const withBuildTypecheck = async (command: string): Promise<string> => {
+  const normalizeSelected = async (command: string): Promise<string> => {
     const normalized = await normalizeVerificationCommandForProject(projectRoot, command);
-    if (!buildTypecheckCommand || commandsCoverSameTypecheck(normalized, buildTypecheckCommand)) {
-      return prependInstallCommandIfNeeded(projectRoot, normalized);
-    }
-    const normalizedBuildTypecheck = await normalizeVerificationCommandForProject(projectRoot, buildTypecheckCommand);
-    return prependInstallCommandIfNeeded(projectRoot, `${normalizedBuildTypecheck} && ${normalized}`);
+    return prependInstallCommandIfNeeded(projectRoot, normalized);
   };
 
+  // A recovery checkpoint must reproduce the exact finite command that
+  // triggered recovery. Otherwise a weaker model can pass an unrelated light
+  // check while the original failure remains unresolved.
+  const failedVerificationCommand = run.lastVerification?.exitCode !== undefined &&
+    run.lastVerification.exitCode !== 0
+    ? run.lastVerification.command.trim()
+    : "";
+  if (
+    isAutomaticVerificationDebugRun(run) &&
+    failedVerificationCommand &&
+    isFiniteVerificationCommand(failedVerificationCommand)
+  ) {
+    return normalizeSelected(failedVerificationCommand);
+  }
+
   const taskLightCommand = task?.lightVerificationCommand?.trim();
-  if (taskLightCommand && isFiniteVerificationCommand(taskLightCommand) && !isBuildVerificationCommand(taskLightCommand)) {
-    return withBuildTypecheck(taskLightCommand);
-  }
   const taskCommand = task?.verificationCommand?.trim();
+  if (task && implementationTaskAuthorsTests(task)) {
+    for (const command of [taskLightCommand, taskCommand]) {
+      if (command && isFiniteVerificationCommand(command) && isTestVerificationCommand(command)) {
+        return normalizeSelected(command);
+      }
+    }
+    const packageTestCommand = finitePackageVerificationCommand(packageManager, "test", scripts.test);
+    if (packageTestCommand) return normalizeSelected(packageTestCommand);
+    const inferredTestCommand = (await inferProjectCommands(projectRoot, bundle)).verify.find((command) =>
+      isFiniteVerificationCommand(command) &&
+      isTestVerificationCommand(command)
+    );
+    if (inferredTestCommand) return normalizeSelected(inferredTestCommand);
+  }
+
+  // Continuation and intermediate semantic slices get a cheap signal so work
+  // can keep moving. On the final open todo, the caller marks completion and
+  // an explicit build/compile acceptance criterion upgrades this checkpoint
+  // to the declared full command. That supplies required evidence without
+  // running a full project build after every todo.
+  if (
+    options.taskCompletionClaimed &&
+    taskCommand &&
+    isFiniteVerificationCommand(taskCommand) &&
+    task &&
+    taskExplicitlyRequiresFullVerification(task)
+  ) {
+    return normalizeSelected(taskCommand);
+  }
+
+  if (taskLightCommand && isFiniteVerificationCommand(taskLightCommand) && !isBuildVerificationCommand(taskLightCommand)) {
+    return normalizeSelected(taskLightCommand);
+  }
   if (taskCommand && isFiniteVerificationCommand(taskCommand) && !isBuildVerificationCommand(taskCommand)) {
-    return withBuildTypecheck(taskCommand);
+    return normalizeSelected(taskCommand);
   }
-  for (const scriptName of ["test", "typecheck", "check", "lint"] as const) {
+  // Prefer explicitly non-build checks between semantic todos. Full build-mode
+  // compilation belongs to final verification because some compilers emit
+  // source-adjacent artifacts even when used only as a checker.
+  for (const scriptName of ["typecheck", "check", "lint", "test"] as const) {
     const command = finitePackageVerificationCommand(packageManager, scriptName, scripts[scriptName]);
-    if (command) return withBuildTypecheck(command);
-  }
-  if (buildTypecheckCommand) {
-    return prependInstallCommandIfNeeded(projectRoot, await normalizeVerificationCommandForProject(projectRoot, buildTypecheckCommand));
+    if (command) return normalizeSelected(command);
   }
   const commands = await inferProjectCommands(projectRoot, bundle);
   const command = commands.verify.find((item) => isFiniteVerificationCommand(item) && !isBuildVerificationCommand(item));
   return command ? prependInstallCommandIfNeeded(projectRoot, await normalizeVerificationCommandForProject(projectRoot, command)) : null;
-}
-
-// True when a command already performs the same whole-project typecheck the
-// build-derived command would, so we don't run the type checker twice.
-function commandsCoverSameTypecheck(command: string, buildTypecheckCommand: string): boolean {
-  const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
-  const target = normalize(command);
-  if (target.includes(normalize(buildTypecheckCommand))) return true;
-  // A build-mode typecheck (tsc/vue-tsc -b|--build) already covers project
-  // references (app + node configs), so another build-mode check is redundant.
-  const buildTool = /\b(vue-tsc|tsc|svelte-check|astro)\b/.exec(buildTypecheckCommand)?.[1];
-  return Boolean(buildTool) && new RegExp(`\\b${buildTool}\\b[^&|]*(?:\\s-b\\b|--build\\b)`).test(target);
-}
-
-function lightVerificationCommandFromBuildScript(packageManager: string, buildScript: string | undefined): string {
-  if (!buildScript) return "";
-  const segment = buildScript.split(/\s*(?:&&|\|\||;)\s*/).find((part) => /\b(?:vue-tsc|tsc|svelte-check|astro\s+check)\b/.test(part));
-  if (!segment || isRuntimeOrWatchCommand(segment)) return "";
-  const [tool, ...args] = segment.trim().split(/\s+/);
-  if (!tool) return "";
-  if (packageManager === "npm") return `npm exec ${tool}${args.length ? ` -- ${args.join(" ")}` : ""}`;
-  if (packageManager === "yarn") return `yarn ${segment}`;
-  if (packageManager === "bun") return `bun x ${segment}`;
-  return `${packageManager} exec ${segment}`;
 }
 
 async function writeImplementationVerificationLogArtifact(
@@ -2002,10 +2990,11 @@ async function runTargetedImplementationVerification(
   projectRoot: string,
   run: Run,
   batchNumber: number,
-  task: RunImplementationTask | null
+  task: RunImplementationTask | null,
+  options: { taskCompletionClaimed?: boolean } = {}
 ): Promise<RunImplementationCheckpoint["verification"] | undefined> {
   const bundle = await loadProject(projectRoot);
-  const command = await targetedVerificationCommand(projectRoot, bundle, task);
+  const command = await targetedVerificationCommand(projectRoot, bundle, run, task, options);
   if (!command) return undefined;
   if (!isFiniteVerificationCommand(command)) return undefined;
   const scope = await evaluateFilesystemScope(projectRoot, bundle.project.settings, command, projectRoot, classifyCommandRisk(command));
@@ -2040,17 +3029,36 @@ async function runTargetedImplementationVerification(
   activeProcesses.delete(run.id);
   const afterVerification = await collectSourceSnapshot(projectRoot);
   await recordVerificationGeneratedArtifacts(projectRoot, run.id, command, beforeVerification, afterVerification).catch(() => undefined);
+  const verificationSideEffects = await restoreSourceSnapshotAfterVerification(
+    projectRoot,
+    beforeVerification,
+    afterVerification,
+    (filePath) => isDurableVerificationSideEffect(filePath, beforeVerification, afterVerification, command)
+  );
+  const revertedSideEffects = verificationSideEffects.reverted;
+  if (revertedSideEffects.length) {
+    const restoredSnapshot = await collectSourceSnapshot(projectRoot);
+    await recordVerificationGeneratedArtifacts(projectRoot, run.id, command, beforeVerification, restoredSnapshot).catch(() => undefined);
+    output += `${output.endsWith("\n") || !output ? "" : "\n"}[system] ArchiCode reverted ${revertedSideEffects.length} project-file side effect(s) produced by verification: ${revertedSideEffects.join(", ")}`;
+  }
+  if (verificationSideEffects.preserved.length) {
+    output += `${output.endsWith("\n") || !output ? "" : "\n"}[system] ArchiCode preserved durable dependency artifact(s) created by verification: ${verificationSideEffects.preserved.join(", ")}`;
+  }
   if (await runWasCancelled(projectRoot, run.id)) return undefined;
   const text = output.trim() || "(no output)";
   const artifact = await writeImplementationVerificationLogArtifact(projectRoot, run, batchNumber, command, text, exitCode);
+  const sideEffectSummary = revertedSideEffects.length
+    ? `; reverted ${revertedSideEffects.length} project-file side effect(s)`
+    : "";
   return {
     command,
     exitCode,
     passed: exitCode === 0,
     summary: exitCode === 0
-      ? `Targeted verification passed: ${command}`
-      : `Targeted verification failed: ${command}`,
-    logArtifactId: artifact.id
+      ? `Targeted verification passed: ${command}${sideEffectSummary}`
+      : `Targeted verification failed: ${command}${sideEffectSummary}`,
+    logArtifactId: artifact.id,
+    outputFingerprint: createHash("sha256").update(text).digest("hex")
   };
 }
 
@@ -2621,7 +3629,14 @@ async function prepareStartedAgentRun(input: StartAgentRunInput, runId: string):
     const guidance = normalizeGuidance(input.guidance);
     const runScope = input.scope ? runScopeSchema.parse(input.scope) : undefined;
     const noScope = runScope?.kind === "no-scope" && !command;
-    const context = await buildContext(input.projectRoot, input.flowId, input.nodeId, noScope ? undefined : input.providerId, input.scope);
+    const context = await buildContext(
+      input.projectRoot,
+      input.flowId,
+      input.nodeId,
+      noScope ? undefined : input.providerId,
+      input.scope,
+      { intentText: input.promptSummary }
+    );
     const plannedCommands = [
       ...new Set([
         ...(command ? [command] : []),
@@ -2792,6 +3807,8 @@ async function startAgentRunUnlocked(input: StartAgentRunInput): Promise<{ bundl
   ];
   const plannedAllowedRoots = [input.projectRoot, ...bundle.project.settings.filesystem.allowedRoots];
   const reusablePolicyId = reusablePolicy?.id ?? (input.reusableApproval && command ? id("policy") : undefined);
+  const scaffoldBaselineDirectories = await projectTopLevelDirectories(input.projectRoot);
+  const scaffoldStagingDirectory = scaffoldStagingDirectoryForRunId(runId);
 
   const run: Run = runSchema.parse({
     id: runId,
@@ -2838,6 +3855,8 @@ async function startAgentRunUnlocked(input: StartAgentRunInput): Promise<{ bundl
     contextArtifacts: [],
     planArtifactIds: [],
     policyBaselineViolationIds: architecturePolicyBaselineViolationIds(bundle),
+    scaffoldBaselineDirectories,
+    scaffoldStagingDirectory,
     affectedNodeIds: runScope?.kind === "no-scope" ? [] : runScope?.kind === "nodes" && runScope.nodeIds.length ? runScope.nodeIds : input.nodeId ? [input.nodeId] : [],
     plannedCommands,
     plannedAllowedRoots,
@@ -3458,6 +4477,7 @@ function runStoppedAtPhase(run: Run, phase: RunPhase): boolean {
 }
 
 function inferRetryResumePhase(run: Run): RetryResumePhase {
+  if (runStoppedAtPhase(run, "needs-retry")) return "coding";
   if (runStoppedAtPhase(run, "needs-replan")) return "replan";
   if (runStoppedAtPhase(run, "awaiting-plan-review")) return "plan-review";
   if (runStoppedAtPhase(run, "awaiting-code-review")) return "code-review";
@@ -3571,7 +4591,7 @@ async function startVerificationRetry(projectRoot: string, run: Run, guidance?: 
   const reusablePolicy = commandAllowedBySettings(bundle.project.settings, command, cwd);
   const approved = Boolean(reusablePolicy) || runHasVerificationApproval(run) || commandsAutoApproved(bundle.project.settings, risk, command);
   const needsPermission = !scope.allowed ? false : !approved;
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const retryRunId = run.id;
   const planArtifact = await writeRunPlanArtifact(projectRoot, {
     runId: retryRunId,
@@ -3644,7 +4664,7 @@ async function startVerificationRetry(projectRoot: string, run: Run, guidance?: 
 async function startPlanReviewRetry(projectRoot: string, run: Run, guidance?: RunGuidance): Promise<{ bundle: ProjectBundle; runId: string } | null> {
   if (!run.planArtifactIds.length || !(await runArtifactsExist(projectRoot, run.planArtifactIds))) return null;
   const bundle = await loadProject(projectRoot);
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const retryRunId = run.id;
   const planArtifact = await writeRunPlanArtifact(projectRoot, {
     runId: retryRunId,
@@ -3693,7 +4713,7 @@ async function startCodeReviewRetry(projectRoot: string, run: Run, guidance?: Ru
   if (!run.sourceDiffArtifactIds.length || !(await runArtifactsExist(projectRoot, run.sourceDiffArtifactIds))) return null;
   const bundle = await loadProject(projectRoot);
   const command = await inferredVerificationCommand(projectRoot, bundle);
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const retryRunId = run.id;
   const planArtifact = await writeRunPlanArtifact(projectRoot, {
     runId: retryRunId,
@@ -3736,13 +4756,36 @@ async function startCodeReviewRetry(projectRoot: string, run: Run, guidance?: Ru
   return { bundle: await loadProject(projectRoot), runId: run.id };
 }
 
-async function startReplanRetry(projectRoot: string, run: Run, guidance?: RunGuidance): Promise<{ bundle: ProjectBundle; runId: string }> {
+async function startReplanRetry(
+  projectRoot: string,
+  run: Run,
+  guidance?: RunGuidance,
+  options: { automatic?: boolean; origin?: "coding" | "planning" } = {}
+): Promise<{ bundle: ProjectBundle; runId: string }> {
   const bundle = await loadProject(projectRoot);
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const provider = bundle.project.settings.providers.find((item) => item.id === run.providerId);
   const command = providerCommand(provider);
   const retryRunId = run.id;
-  const replanReason = run.implementation?.needsReplan?.reason ?? run.runInstructions ?? "Coding reported that the plan is not sufficient to continue safely.";
+  const planningRecovery = options.origin === "planning";
+  const replanReason = run.implementation?.needsReplan?.reason ?? run.runInstructions ?? (
+    planningRecovery
+      ? "Planning did not produce a usable implementation task graph."
+      : "Coding reported that the plan is not sufficient to continue safely."
+  );
+  const automaticAttempt = options.automatic
+    ? planningRecovery
+      ? (run.automaticPlanningRecoveryAttempts ?? 0) + 1
+      : (run.automaticImplementationReplanAttempts ?? 0) + 1
+    : 0;
+  const preservedImplementation = run.implementation ? {
+    ...run.implementation,
+    maxBatches: Math.max(run.implementation.maxBatches, run.implementation.currentBatch + 1),
+    currentTaskId: undefined,
+    tasks: [],
+    needsMoreWork: undefined,
+    needsReplan: undefined
+  } : undefined;
   const planArtifact = await writeRunPlanArtifact(projectRoot, {
     runId: retryRunId,
     flowId: run.flowId,
@@ -3758,7 +4801,13 @@ async function startReplanRetry(projectRoot: string, run: Run, guidance?: RunGui
     phase: "planning",
     risk: undefined,
     guidance,
-    implementation: undefined,
+    implementation: preservedImplementation,
+    automaticImplementationReplanAttempts: planningRecovery
+      ? run.automaticImplementationReplanAttempts
+      : automaticAttempt,
+    automaticPlanningRecoveryAttempts: planningRecovery
+      ? automaticAttempt
+      : run.automaticPlanningRecoveryAttempts,
     permission: { decision: "allowed", reason: "Replanning from coding blocker in this run." },
     contextSummary: context.summary,
     contextArtifacts: uniqueIds([...context.artifacts.map((artifact) => artifact.id), planArtifact.id, ...run.contextArtifacts, ...run.planArtifactIds, ...run.sourceDiffArtifactIds]),
@@ -3773,7 +4822,15 @@ async function startReplanRetry(projectRoot: string, run: Run, guidance?: RunGui
     ],
     logs: [
       ...run.logs,
-      { at: createdAt, stream: "system", text: `Retrying this run from planning after coding blocker: ${replanReason}` },
+      {
+        at: createdAt,
+        stream: "system",
+        text: options.automatic
+          ? planningRecovery
+            ? `Automatic planning recovery ${automaticAttempt}/${AUTO_PLANNING_RECOVERY_MAX_ATTEMPTS} started with a smaller implementation horizon: ${replanReason}`
+            : `Automatic implementation replan ${automaticAttempt}/${AUTO_IMPLEMENTATION_REPLAN_MAX_ATTEMPTS} started after recovery was required: ${replanReason}`
+          : `Retrying this run from planning after coding blocker: ${replanReason}`
+      },
       ...(run.implementation?.needsReplan?.suggestedQuestions.length
         ? [{ at: createdAt, stream: "system" as const, text: `Suggested replan questions: ${run.implementation.needsReplan.suggestedQuestions.join(" | ")}` }]
         : []),
@@ -3788,13 +4845,14 @@ async function startReplanRetry(projectRoot: string, run: Run, guidance?: RunGui
   const replanContext = [
     retryContextText(context.text, run, "planning", guidanceText, guidance),
     "",
-    "## Coding Blocker Replan Request",
+    planningRecovery ? "## Planning Protocol Recovery Request" : "## Coding Blocker Replan Request",
     replanReason,
+    planningRecovery ? planningRecoveryGuidance(automaticAttempt) : "",
     run.implementation?.needsReplan?.suggestedQuestions.length
       ? `Suggested questions: ${run.implementation.needsReplan.suggestedQuestions.join(" | ")}`
       : "",
     run.implementation?.checkpoints.length
-      ? `Implementation checkpoints: ${JSON.stringify(run.implementation.checkpoints, null, 2)}`
+      ? `Implementation checkpoint history: ${JSON.stringify(implementationCheckpointPromptHistory(run.implementation.checkpoints), null, 2)}`
       : ""
   ].filter(Boolean).join("\n");
   queuedContextTextByRun.set(retryRunId, replanContext);
@@ -3805,30 +4863,36 @@ async function startReplanRetry(projectRoot: string, run: Run, guidance?: RunGui
 async function startCodingRetry(projectRoot: string, run: Run, guidance?: RunGuidance): Promise<{ bundle: ProjectBundle; runId: string } | null> {
   if (!run.planArtifactIds.length || !(await runArtifactsExist(projectRoot, run.planArtifactIds))) return null;
   const bundle = await loadProject(projectRoot);
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const provider = bundle.project.settings.providers.find((item) => item.id === run.providerId);
   const command = providerCommand(provider);
   const retryRunId = run.id;
-  const planArtifact = await writeRunPlanArtifact(projectRoot, {
-    runId: retryRunId,
-    flowId: run.flowId,
-    nodeId: run.nodeId,
-    promptSummary: `Resume coding for ${run.promptSummary}`,
-    providerId: run.providerId,
-    plannedCommands: uniqueIds([...(command ? [command] : []), ...run.plannedCommands]),
-    plannedAllowedRoots: [projectRoot, ...bundle.project.settings.filesystem.allowedRoots]
-  });
   const createdAt = iso();
-  const resumedImplementation = run.implementation ? {
-    ...run.implementation,
+  const retryTaskId = run.implementation?.needsRetry?.taskId ?? run.implementation?.currentTaskId;
+  const recoveryAttempt = (run.automaticCodingRecoveryAttempts ?? 0) + 1;
+  const recoveryReason = run.implementation?.needsRetry?.reason ?? "Coding could not complete the current todo safely.";
+  const subdivision = run.implementation
+    ? subdivideImplementationTaskForRecovery(run.implementation, retryTaskId, recoveryReason, recoveryAttempt)
+    : null;
+  const resumedImplementation = subdivision ? {
+    ...subdivision.implementation,
     maxBatches: Math.max(
-      run.implementation.maxBatches,
-      run.implementation.currentBatch + Math.max(1, run.implementation.tasks
+      subdivision.implementation.maxBatches,
+      subdivision.implementation.currentBatch + Math.max(1, subdivision.implementation.tasks
         .filter((task) => task.status === "todo" || task.status === "doing")
-        .reduce((sum, task) => sum + clampImplementationTaskBudget(task.batchBudget, concreteRunEffort(run)), 0))
+        .reduce((sum, task) => sum + clampImplementationTaskBatchEstimate(task.batchBudget, concreteRunEffort(run)), 0))
     ),
     needsMoreWork: undefined,
-    needsReplan: undefined
+    needsReplan: undefined,
+    needsRetry: undefined,
+    stepGuidance: [
+      run.implementation?.stepGuidance,
+      recoveryReason,
+      guidance?.text,
+      subdivision.childTasks.length
+        ? `Coding recovery attempt ${recoveryAttempt}: the failed todo was persisted as ${subdivision.childTasks.length} ordered semantic child todos. Execute only the current child and preserve verified checkpoints.`
+        : `Coding recovery attempt ${recoveryAttempt}: preserve the durable plan and verified checkpoints. Retry only this todo with the exact failure evidence.`
+    ].filter(Boolean).join(" ")
   } : undefined;
   const retry = buildRetryRun(run, {
     status: "coding",
@@ -3837,13 +4901,13 @@ async function startCodingRetry(projectRoot: string, run: Run, guidance?: RunGui
     // risk, and diffs must not carry into the new attempt.
     command: undefined,
     risk: undefined,
-    sourceDiffArtifactIds: [],
     guidance,
     implementation: resumedImplementation,
+    automaticCodingRecoveryAttempts: recoveryAttempt,
     permission: { decision: "allowed", reason: "Resuming coding from completed plan in this run." },
     contextSummary: context.summary,
-    contextArtifacts: uniqueIds([...context.artifacts.map((artifact) => artifact.id), planArtifact.id, ...run.contextArtifacts, ...run.planArtifactIds]),
-    planArtifactIds: uniqueIds([planArtifact.id, ...run.planArtifactIds]),
+    contextArtifacts: uniqueIds([...context.artifacts.map((artifact) => artifact.id), ...run.contextArtifacts, ...run.planArtifactIds, ...run.sourceDiffArtifactIds]),
+    planArtifactIds: run.planArtifactIds,
     plannedCommands: uniqueIds([...(command ? [command] : []), ...run.plannedCommands]),
     plannedAllowedRoots: uniqueIds([projectRoot, ...bundle.project.settings.filesystem.allowedRoots, ...run.plannedAllowedRoots]),
     todos: [
@@ -3853,17 +4917,22 @@ async function startCodingRetry(projectRoot: string, run: Run, guidance?: RunGui
     ],
     logs: [
       ...run.logs,
-      { at: createdAt, stream: "system", text: "Retrying this run from coding using the previous plan and recent run logs." },
+      { at: createdAt, stream: "system", text: `Retrying the same implementation todo from the last valid checkpoint (coding recovery ${recoveryAttempt}).` },
+      ...(subdivision?.childTasks.length
+        ? [{
+            at: createdAt,
+            stream: "system" as const,
+            text: `Subdivided the failed todo into ${subdivision.childTasks.length} persisted semantic child todos: ${subdivision.childTasks.map((task) => task.title).join(" | ")}.`
+          }]
+        : []),
       ...(guidance?.text || guidance?.evidence.length ? [{ at: createdAt, stream: "system" as const, text: guidanceAttachedLog(guidance, "retry") }] : []),
       { at: createdAt, stream: "system", text: `Prepared context (${context.text.length} characters) and inherited prior plan/context artifacts.` }
     ],
-    runInstructions: "Coding retry is resuming from the previous plan and run context.",
+    runInstructions: "Coding retry is resuming the current todo from the durable plan and last valid checkpoint.",
     startedAt: createdAt
   });
   await writeRun(projectRoot, retry);
-  const guidanceText = await guidanceEvidenceText(projectRoot, run, guidance);
-  const webContext = await harnessWebContext(bundle.project.settings.webSearch.enabled, run.promptSummary, guidance?.text);
-  queuedContextTextByRun.set(retryRunId, [retryContextText(context.text, run, "coding", guidanceText, guidance), webContext].filter(Boolean).join("\n\n"));
+  queuedContextTextByRun.set(retryRunId, context.text);
   void scheduleNextQueuedJob(projectRoot);
   return { bundle: await loadProject(projectRoot), runId: run.id };
 }
@@ -3881,7 +4950,7 @@ async function startFreshRetry(projectRoot: string, run: Run, guidance?: RunGuid
   const reusablePolicy = command ? commandAllowedBySettings(bundle.project.settings, command, cwd) : null;
   const scopeDenied = Boolean(scope && !scope.allowed);
   const needsPermission = Boolean(command && !scopeDenied && !reusablePolicy && run.permission.decision !== "allowed" && !commandsAutoApproved(bundle.project.settings, risk, command));
-  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+  const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
   const plannedCommands = uniqueIds([
     ...(command ? [command] : []),
     ...(providerCommand(provider) ? [providerCommand(provider) as string] : []),
@@ -4036,7 +5105,14 @@ async function startDebuggingRunUnlocked(
     throw new Error("Debugging requires an LLM provider that can produce source changes or repair proposals.");
   }
 
-  const context = await buildContext(projectRoot, failedRun.flowId, failedRun.nodeId, failedRun.providerId, failedRun.scope);
+  const context = await buildContext(
+    projectRoot,
+    failedRun.flowId,
+    failedRun.nodeId,
+    failedRun.providerId,
+    failedRun.scope,
+    { intentText: failedRun.promptSummary }
+  );
   const debugRunId = id("run");
   const planArtifact = await writeRunPlanArtifact(projectRoot, {
     runId: debugRunId,
@@ -4087,7 +5163,7 @@ async function startDebuggingRunUnlocked(
       ...(guidance?.text || guidance?.evidence.length ? [{ at: iso(), stream: "system" as const, text: guidanceAttachedLog(guidance, "debug") }] : []),
       { at: iso(), stream: "system", text: failedRun.logs.slice(-12).map((line) => `[${line.stream}] ${line.text}`).join("\n") }
     ],
-    runInstructions: `${pandoraAgent.name} uses low-temperature/high-reasoning defaults and should make the smallest repair before verification.`,
+    runInstructions: `${pandoraAgent.name} uses provider-default sampling with high reasoning and should make the smallest repair before verification.`,
     createdAt: iso(),
     startedAt: iso()
   });
@@ -4512,7 +5588,14 @@ async function runQueuedJob(projectRoot: string, runId: string, contextText?: st
     return;
   }
 
-  const context = contextText ?? (await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope)).text;
+  const context = contextText ?? (await buildContext(
+    projectRoot,
+    run.flowId,
+    run.nodeId,
+    run.providerId,
+    run.scope,
+    { intentText: run.promptSummary }
+  )).text;
   await completeProviderRun(projectRoot, run, (await loadProject(projectRoot)).project.settings.providers.find((provider) => provider.id === run.providerId), context);
   const completed = await readRun(projectRoot, run.id);
   publishRunUpdateEvent(projectRoot, completed);
@@ -5132,10 +6215,20 @@ async function executeRunMcpTool(
   input: { providerToolName: string; argumentsJson: string },
   execOptions?: { approvedByUser?: boolean }
 ): Promise<string> {
-  const normalized = normalizeProjectToolArguments(projectRoot, input.providerToolName, input.argumentsJson);
+  const started = await readRun(projectRoot, runId);
+  const normalized = normalizeProjectToolArguments(
+    projectRoot,
+    input.providerToolName,
+    input.argumentsJson,
+    {
+      defaultEmptyRulesAction: started.phase === "planning" &&
+        input.providerToolName === "archicode_project_manage_rules"
+        ? "list_violations"
+        : undefined
+    }
+  );
   let effectiveInput = normalized.changed ? { ...input, argumentsJson: normalized.argumentsJson } : input;
   const startedAt = iso();
-  const started = await readRun(projectRoot, runId);
   const tool = mcpTools.find((item) => item.providerToolName === input.providerToolName);
   const callId = id("mcp-call");
   await writeRun(projectRoot, runSchema.parse({
@@ -5154,8 +6247,11 @@ async function executeRunMcpTool(
     ],
     logs: [
       ...started.logs,
-      ...(normalized.changed
+      ...(normalized.repairs?.includes("project-paths")
         ? [{ at: startedAt, stream: "system" as const, text: `Normalized absolute project path arguments for ${tool?.toolName ?? input.providerToolName} before execution.` }]
+        : []),
+      ...(normalized.repairs?.includes("default-rules-action")
+        ? [{ at: startedAt, stream: "system" as const, text: "Defaulted an empty planning rules call to the read-only list_violations action before execution." }]
         : []),
       { at: startedAt, stream: "system", text: `${isArchicodeInternalTool(input.providerToolName) ? "ArchiCode tool" : "MCP tool"} started: ${tool?.serverLabel ?? "unknown"} / ${tool?.toolName ?? input.providerToolName}` }
     ]
@@ -5179,10 +6275,17 @@ async function executeRunMcpTool(
       : isArchicodeInternalTool(input.providerToolName)
       ? await callArchicodeInternalTool({
           projectRoot,
+          runId,
           settings,
           loadProject: () => loadProject(projectRoot),
           readArtifactText: (artifactPath) => readArtifactText(projectRoot, artifactPath),
-          runConsoleCommand: (args) => runInternalConsoleCommand(projectRoot, settings, args, { approvalGranted: execOptions?.approvedByUser })
+          scaffoldBaselineDirectories: started.scaffoldBaselineDirectories,
+          scaffoldStagingDirectory: scaffoldStagingDirectoryForRun(started),
+          runConsoleCommand: (args) => runInternalConsoleCommand(projectRoot, settings, args, {
+            approvalGranted: execOptions?.approvedByUser,
+            scaffoldBaselineDirectories: started.scaffoldBaselineDirectories,
+            scaffoldStagingDirectory: scaffoldStagingDirectoryForRun(started)
+          })
         }, effectiveInput)
       : await callMcpTool(settings, effectiveInput);
     const resultText = output.resultText;
@@ -5701,7 +6804,144 @@ export async function executeRunSubagentTool(
   };
 }
 
-export async function runInternalConsoleCommand(projectRoot: string, settings: ProjectSettings, args: Record<string, unknown>, options?: { approvalGranted?: boolean; authorization?: AgentCommandAuthorization; maxTimeoutMs?: number; signal?: AbortSignal }): Promise<InternalConsoleCommandResult> {
+const STAGING_SHELL_MUTATION = /^\s*(?:rm|rmdir|del|erase|remove-item|cp|copy|copy-item|mv|move|move-item|xcopy|robocopy)\b/i;
+const SCAFFOLD_GENERATOR_COMMAND = /\b(?:create-vite|create-next-app|create-remix|create-astro|create-svelte|ng\s+new|vue\s+create|flutter\s+create|cargo\s+generate|dotnet\s+new|npm\s+create|yarn\s+create|pnpm\s+create|bun\s+create)\b/i;
+const SCAFFOLD_PROJECT_MARKERS = new Set([
+  "package.json",
+  "pyproject.toml",
+  "requirements.txt",
+  "pubspec.yaml",
+  "cargo.toml",
+  "go.mod",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "composer.json",
+  "gemfile"
+]);
+const SCAFFOLD_DISCOVERY_EXCLUSIONS = new Set([
+  ".archicode",
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".cache",
+  ".vite",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  "target"
+]);
+
+function regexEscape(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function commandMutatesNamedStagingDirectory(command: string, directoryName: string): boolean {
+  const reference = new RegExp(`(?:^|[\\s"'=:/\\\\])${regexEscape(directoryName)}(?:$|[\\s"'/:\\\\])`, "i");
+  return command
+    .split(/&&|\|\||;|\r?\n/)
+    .some((segment) => STAGING_SHELL_MUTATION.test(segment) && reference.test(segment));
+}
+
+function commandReferencesProjectPath(command: string, relativePath: string): boolean {
+  const normalizedCommand = command.replace(/\\/g, "/");
+  const normalizedPath = relativePath.replace(/\\/g, "/").replace(/^\.\/+/, "");
+  const reference = new RegExp(`(?:^|[\\s"'=:/])${regexEscape(normalizedPath)}(?:$|[\\s"'/:/])`, "i");
+  return reference.test(normalizedCommand);
+}
+
+function commandReferencesProtectedControlState(command: string): boolean {
+  return /(?:^|[\s"'=:/\\])\.archicode(?:$|[\s"'/:\\])/i.test(command);
+}
+
+async function discoverScaffoldProjectRoots(projectRoot: string, stagingDirectory: string): Promise<string[]> {
+  const candidates: string[] = [];
+  let visitedDirectories = 0;
+  const visit = async (relativeDirectory: string, depth: number): Promise<void> => {
+    if (depth > 4 || visitedDirectories >= 120 || candidates.length >= 4) return;
+    visitedDirectories += 1;
+    const absoluteDirectory = path.join(projectRoot, ...relativeDirectory.split("/"));
+    const entries = await readdir(absoluteDirectory, { withFileTypes: true }).catch(() => [] as Dirent[]);
+    const entryNames = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name.toLowerCase()));
+    const hasMarker = [...entryNames].some((name) =>
+      SCAFFOLD_PROJECT_MARKERS.has(name) || name.endsWith(".csproj") || name.endsWith(".fsproj")
+    );
+    if (hasMarker) {
+      candidates.push(relativeDirectory);
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || SCAFFOLD_DISCOVERY_EXCLUSIONS.has(entry.name.toLowerCase())) continue;
+      await visit(`${relativeDirectory}/${entry.name}`, depth + 1);
+    }
+  };
+  await visit(stagingDirectory, 0);
+  return candidates;
+}
+
+async function stagingShellMutationRedirect(
+  projectRoot: string,
+  command: string,
+  relativeCwd: string,
+  scaffoldBaselineDirectories?: readonly string[],
+  scaffoldStagingDirectory?: string
+): Promise<{ stagingDirectory: string; message: string } | null> {
+  if (scaffoldStagingDirectory && commandReferencesProtectedControlState(command)) {
+    return {
+      stagingDirectory: scaffoldStagingDirectory,
+      message: `The command references protected .archicode control state. Do not inspect or modify .archicode. Retry the same todo using only the harness-allocated staging directory "${scaffoldStagingDirectory}", then call archicode_project_merge_scaffold; no user approval is needed.`
+    };
+  }
+  if (
+    scaffoldStagingDirectory &&
+    SCAFFOLD_GENERATOR_COMMAND.test(command) &&
+    !commandReferencesProjectPath(command, scaffoldStagingDirectory)
+  ) {
+    return {
+      stagingDirectory: scaffoldStagingDirectory,
+      message: `The provider cannot choose a scaffold location. Retry the generator against the exact harness-allocated project-relative staging directory "${scaffoldStagingDirectory}", then call archicode_project_merge_scaffold.`
+    };
+  }
+  if (!Array.isArray(scaffoldBaselineDirectories)) return null;
+  const baseline = new Set(scaffoldBaselineDirectories.map((entry) => entry.toLowerCase()));
+  const currentDirectories = await projectTopLevelDirectories(projectRoot);
+  const freshDirectories = currentDirectories.filter((entry) =>
+    !baseline.has(entry.toLowerCase()) && !SCAFFOLD_DISCOVERY_EXCLUSIONS.has(entry.toLowerCase())
+  );
+  const cwdAncestor = relativeCwd && relativeCwd !== "." ? relativeCwd.split("/")[0] : undefined;
+  const commandSegments = command.split(/&&|\|\||;|\r?\n/);
+  const commandChangesIntoRegisteredStaging = typeof scaffoldStagingDirectory === "string"
+    && commandSegments.some((segment) => /^\s*(?:cd|set-location)\b/i.test(segment) && commandReferencesProjectPath(segment, scaffoldStagingDirectory));
+  const hasStagingMutation = commandSegments.some((segment) => STAGING_SHELL_MUTATION.test(segment));
+  const stagingDirectory = freshDirectories.find((entry) =>
+    (cwdAncestor?.toLowerCase() === entry.toLowerCase() && command.split(/&&|\|\||;|\r?\n/).some((segment) => STAGING_SHELL_MUTATION.test(segment)))
+    || commandMutatesNamedStagingDirectory(command, entry)
+  ) ?? (commandChangesIntoRegisteredStaging && hasStagingMutation ? scaffoldStagingDirectory : undefined);
+  if (!stagingDirectory) return null;
+  const candidates = await discoverScaffoldProjectRoots(projectRoot, stagingDirectory);
+  const sourceGuidance = candidates.length === 1
+    ? `Call archicode_project_merge_scaffold with sourceDirectory "${candidates[0]}".`
+    : candidates.length > 1
+      ? `Call archicode_project_merge_scaffold with the intended generated project root; detected candidates: ${candidates.map((entry) => `"${entry}"`).join(", ")}.`
+      : `Once generation is complete, call archicode_project_merge_scaffold with the generated project root at or below "${stagingDirectory}".`;
+  return {
+    stagingDirectory,
+    message: `Do not copy, move, or delete files through shell choreography in the run-owned staging directory "${stagingDirectory}". ${sourceGuidance} Nested generated roots are supported, and the harness performs the safe merge and staging cleanup itself. After the merge, remove unwanted generated source through archicode_submit_source_file delete actions.`
+  };
+}
+
+export async function runInternalConsoleCommand(projectRoot: string, settings: ProjectSettings, args: Record<string, unknown>, options?: {
+  approvalGranted?: boolean;
+  authorization?: AgentCommandAuthorization;
+  maxTimeoutMs?: number;
+  signal?: AbortSignal;
+  scaffoldBaselineDirectories?: readonly string[];
+  scaffoldStagingDirectory?: string;
+}): Promise<InternalConsoleCommandResult> {
   const command = typeof args.command === "string" ? args.command.trim() : "";
   if (!command) throw new Error("command is required.");
   const rawCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
@@ -5711,15 +6951,91 @@ export async function runInternalConsoleCommand(projectRoot: string, settings: P
     : path.resolve(resolvedProjectRoot, rawCwd || ".");
   const relativeCwd = path.relative(resolvedProjectRoot, cwd).split(path.sep).join("/");
   if (relativeCwd.startsWith("..") || path.isAbsolute(relativeCwd)) throw new Error("Console tool cwd escapes the project root.");
+  const stagingRedirect = await stagingShellMutationRedirect(
+    projectRoot,
+    command,
+    relativeCwd || ".",
+    options?.scaffoldBaselineDirectories,
+    options?.scaffoldStagingDirectory
+  );
+  if (stagingRedirect) {
+    return {
+      command,
+      cwd: relativeCwd || ".",
+      risk: classifyCommandRisk(command),
+      status: "redirected",
+      message: stagingRedirect.message
+    };
+  }
+  const scaffoldStagingDirectory = options?.scaffoldStagingDirectory;
+  const stagingWrite = scaffoldStagingDirectory
+    ? runOwnedStagingWrite(command, relativeCwd || ".", scaffoldStagingDirectory)
+    : null;
+  const stagingWriteAllowed = stagingWrite && scaffoldStagingDirectory
+    ? await validateRunOwnedStagingWrite(
+        projectRoot,
+        stagingWrite.targetPath,
+        scaffoldStagingDirectory,
+        options?.scaffoldBaselineDirectories
+      )
+    : false;
+  // A quoted staging write has already been parsed as data and checked against
+  // the exact fresh run envelope. Apply it directly before generic command
+  // inspection so route strings such as "/" and "/about" cannot be mistaken
+  // for shell filesystem operands. The model-authored shell is never executed.
+  if (stagingWriteAllowed && stagingWrite && scaffoldStagingDirectory) {
+    const risk = classifyCommandRisk(command);
+    try {
+      const written = await writeRunOwnedStagingFile(
+        projectRoot,
+        stagingWrite,
+        scaffoldStagingDirectory,
+        options?.scaffoldBaselineDirectories
+      );
+      if (!written) {
+        return {
+          command,
+          cwd: relativeCwd || ".",
+          risk,
+          status: "approval-required",
+          message: "The run-owned staging write became unsafe before it could be applied."
+        };
+      }
+      return {
+        command,
+        cwd: relativeCwd || ".",
+        risk,
+        status: "succeeded",
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        authorization: "run-owned-staging-write",
+        writtenPath: stagingWrite.targetPath
+      };
+    } catch (error) {
+      return {
+        command,
+        cwd: relativeCwd || ".",
+        risk,
+        status: "failed",
+        exitCode: null,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        authorization: "run-owned-staging-write",
+        writtenPath: stagingWrite.targetPath
+      };
+    }
+  }
+  const authorization = options?.authorization ?? {
+    actor: "other-subagent" as const,
+    exactCommandApproved: options?.approvalGranted
+  };
   const safety = await assessAgentCommandSafety({
     projectRoot,
     settings,
     command,
     cwd,
-    authorization: options?.authorization ?? {
-      actor: "other-subagent",
-      exactCommandApproved: options?.approvalGranted
-    }
+    authorization
   });
   const risk = safety.risk;
   if (safety.decision === "denied") {
@@ -5789,11 +7105,29 @@ export async function runInternalConsoleCommand(projectRoot: string, settings: P
     child.stderr.on("data", (chunk: Buffer) => capture("stderr", chunk));
     child.on("error", (error) => {
       cleanup();
-      resolve({ command, cwd: relativeCwd || ".", risk, status: "failed", exitCode: null, stdout, stderr: stderr || error.message });
+      resolve({
+        command,
+        cwd: relativeCwd || ".",
+        risk,
+        status: "failed",
+        exitCode: null,
+        stdout,
+        stderr: stderr || error.message,
+        authorization: stagingWriteAllowed ? "run-owned-staging-write" : undefined
+      });
     });
     child.on("close", (exitCode) => {
       cleanup();
-      resolve({ command, cwd: relativeCwd || ".", risk, status: exitCode === 0 ? "succeeded" : "failed", exitCode, stdout, stderr });
+      resolve({
+        command,
+        cwd: relativeCwd || ".",
+        risk,
+        status: exitCode === 0 ? "succeeded" : "failed",
+        exitCode,
+        stdout,
+        stderr,
+        authorization: stagingWriteAllowed ? "run-owned-staging-write" : undefined
+      });
     });
   });
 }
@@ -5860,6 +7194,36 @@ function beginSourceToolBatch(runId: string, batchNumber: number, sourceSnapshot
     repairs: new Map(),
     toolCalls: []
   });
+}
+
+async function synchronizeSourceToolBatchAfterFilesystemMutation(
+  projectRoot: string,
+  runId: string,
+  providerToolName: string,
+  resultText: string
+): Promise<void> {
+  const batch = stagedSourceToolBatches.get(runId);
+  if (!batch || batch.sourceSubmissionStarted) return;
+  let result: { status?: unknown; copied?: unknown };
+  try {
+    result = JSON.parse(resultText) as { status?: unknown; copied?: unknown };
+  } catch {
+    return;
+  }
+  const mutationCompleted = providerToolName === "archicode_project_merge_scaffold"
+    ? result.status === "succeeded" || result.status === "merged-with-conflicts"
+    : providerToolName === "archicode_console_run_command"
+      ? result.status === "succeeded" || result.status === "failed"
+      : false;
+  if (!mutationCompleted) return;
+  const beforeMutation = new Map(batch.sourceSnapshot);
+  const afterMutation = await collectSourceSnapshot(projectRoot);
+  await recordRunCreatedFiles(projectRoot, runId, beforeMutation, afterMutation).catch(() => undefined);
+  if (providerToolName === "archicode_project_merge_scaffold" && Array.isArray(result.copied)) {
+    const copiedPaths = result.copied.filter((item): item is string => typeof item === "string");
+    await recordRunCreatedFilePaths(projectRoot, runId, copiedPaths).catch(() => undefined);
+  }
+  batch.sourceSnapshot = new Map(afterMutation);
 }
 
 function clearSourceToolBatch(runId: string): void {
@@ -6155,6 +7519,7 @@ async function persistSourceHandoffToolCalls(projectRoot: string, runId: string,
 async function providerOptionsForRun(projectRoot: string, run: Run, settings: ProjectSettings, provider?: ProjectSettings["providers"][number]): Promise<{
   selectedSkillsPrompt: string;
   imageAttachments: ProviderImageAttachment[];
+  planningQuestionsAllowed: boolean;
   mcpTools: ProviderMcpTool[];
   mcpServers: ProjectSettings["mcp"]["servers"];
   callMcpTool: (input: { providerToolName: string; argumentsJson: string }) => Promise<string>;
@@ -6163,8 +7528,17 @@ async function providerOptionsForRun(projectRoot: string, run: Run, settings: Pr
   shouldCompleteToolBatch?: ProviderCallOptions["shouldCompleteToolBatch"];
 }> {
   const selectedSkills = await selectedSkillsPrompt(projectRoot, settings);
-  const internalTools = archicodeInternalTools(settings);
   const localProvider = provider?.kind === "codex-local" || provider?.kind === "claude-local" || provider?.kind === "opencode-local" || provider?.kind === "antigravity-local" || provider?.kind === "grok-local" || provider?.kind === "kimi-local";
+  const directWriteLocalPhase = localProvider &&
+    isWriteCapableProvider(provider) &&
+    (run.phase === "coding" || run.phase === "debugging");
+  // A write-capable local CLI already owns commands through its configured
+  // sandbox. Exposing the separately approval-gated console tool creates two
+  // contradictory command policies and lets the model "retry" a denied MCP
+  // command through its native shell. Keep one authority per provider turn.
+  const internalTools = archicodeInternalTools(settings).filter((tool) =>
+    !(directWriteLocalPhase && tool.providerToolName === "archicode_console_run_command")
+  );
   const structuredSourceHandoff = !localProvider && (run.phase === "coding" || run.phase === "debugging");
   const sourceTools = structuredSourceHandoff ? sourceHandoffTools() : [];
   const subagentTools = localProvider ? [] : runSubagentTools(settings);
@@ -6179,13 +7553,23 @@ async function providerOptionsForRun(projectRoot: string, run: Run, settings: Pr
       ? { ...server, trusted: true, defaultToolsApprovalMode: server.defaultToolsApprovalMode ?? "approve" }
       : server);
   const internalServer = provider?.kind === "codex-local" || provider?.kind === "claude-local"
-    ? await createArchicodeInternalMcpServer(projectRoot, settings)
+    ? await createArchicodeInternalMcpServer(
+        projectRoot,
+        settings,
+        undefined,
+        internalTools,
+        run.scaffoldBaselineDirectories,
+        run.id,
+        scaffoldStagingDirectoryForRun(run)
+      )
     : null;
   const internalToolPrompt = internalTools.length
       ? [
         "Built-in ArchiCode tools are available during this run. Use them before guessing about files, runs, artifacts, safe finite commands, or current web pages.",
+        `Scaffold staging is harness-owned and fixed for this run at "${scaffoldStagingDirectoryForRun(run)}". A generator may target only that exact project-relative path. Never choose a staging path, use .archicode, or shell-copy/move/delete the staging envelope; archicode_project_merge_scaffold owns merge and cleanup.`,
         ...(run.phase === "planning" ? ["Before finalizing the plan, call archicode_project_manage_rules with action list_violations for the target flow/nodes. Account for current policy findings that the work could affect; if the cached evaluation is stale or unavailable, state that verification will refresh it. The rules tool is read-only during runs."] : []),
         "Node/note attachments are exposed as metadata in context. Read attachment artifacts only when their contents or visual details are relevant to the current implementation/debugging task.",
+        ...(directWriteLocalPhase ? ["Command policy: this write-capable local provider uses only its configured native sandbox for project commands; the separate approval-gated console tool is intentionally not exposed in this phase."] : []),
         "Do not use the console tool to start dev servers, watch processes, previews, simulators, emulators, or long-running runtimes; use Run App for runtime launch.",
         ...(structuredSourceHandoff ? ["Source handoff boundary: finish all discovery before archicode_submit_source_file. Once source staging starts, other tools are deferred until ArchiCode applies the batch; host verification runs afterward."] : []),
         `Available built-in tools: ${[...sourceTools, ...internalTools, ...subagentTools].map((tool) => tool.providerToolName).join(", ")}.`
@@ -6197,14 +7581,27 @@ async function providerOptionsForRun(projectRoot: string, run: Run, settings: Pr
   return {
     selectedSkillsPrompt: [selectedSkills, internalToolPrompt, localMcpPrompt, mcpResumePrompt, localSubagentPrompt].filter((part) => part.trim()).join("\n\n"),
     imageAttachments: runImageAttachments(projectRoot, bundle, run),
+    planningQuestionsAllowed: settings.planningReviewMode === "manual",
     mcpTools,
     mcpServers: internalServer ? [internalServer, ...allowedExternalServers] : allowedExternalServers,
-    callMcpTool: (input) => {
+    callMcpTool: async (input) => {
       if (isSourceHandoffTool(input.providerToolName)) return Promise.resolve(executeSourceHandoffTool(run.id, input));
       const deferred = deferredToolReceipt(run.id, mcpTools, input);
-      return deferred === null
-        ? executeRunMcpTool(projectRoot, run.id, settings, mcpTools, input)
-        : Promise.resolve(deferred);
+      if (deferred !== null) return deferred;
+      const result = await executeRunMcpTool(projectRoot, run.id, settings, mcpTools, input);
+      if (
+        structuredSourceHandoff &&
+        (input.providerToolName === "archicode_project_merge_scaffold" ||
+          input.providerToolName === "archicode_console_run_command")
+      ) {
+        await synchronizeSourceToolBatchAfterFilesystemMutation(
+          projectRoot,
+          run.id,
+          input.providerToolName,
+          result
+        );
+      }
+      return result;
     },
     structuredSourceHandoff,
     prepareToolBatch: structuredSourceHandoff ? (calls) => prepareSourceToolBatch(run.id, calls) : undefined,
@@ -6382,8 +7779,15 @@ async function consumeRunMcpContinuation(projectRoot: string, runId: string): Pr
 }
 
 async function completePlanningRun(projectRoot: string, run: Run, contextText?: string): Promise<void> {
+  // A run can be cancelled after the queue worker reads it but before this
+  // phase starts. Re-read at the phase boundary so stale queued work cannot
+  // resurrect a terminal run and keep the project lane locked.
+  if (await runWasCancelled(projectRoot, run.id)) return;
+  run = await readRun(projectRoot, run.id).catch(() => run);
+  if (isTerminalRunStatus(run.status) || await runWasCancelled(projectRoot, run.id)) return;
   let planningRun = runSchema.parse({
     ...run,
+    scaffoldStagingDirectory: scaffoldStagingDirectoryForRun(run),
     status: "planning",
     phase: "planning",
     todos: run.todos.map((todo) => todo.kind === "planning-phase" || todo.text.includes("Planning phase") ? { ...todo, status: "doing" } : todo),
@@ -6397,7 +7801,14 @@ async function completePlanningRun(projectRoot: string, run: Run, contextText?: 
   if (!provider) {
     throw new Error(`Provider ${run.providerId} was not found. Choose a configured provider before running.`);
   }
-  const context = contextText ?? (await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope)).text;
+  const context = contextText ?? (await buildContext(
+    projectRoot,
+    run.flowId,
+    run.nodeId,
+    run.providerId,
+    run.scope,
+    { intentText: run.promptSummary }
+  )).text;
   planningRun = await readRun(projectRoot, planningRun.id).catch(() => planningRun);
   const providerCapabilities = await providerOptionsForRun(projectRoot, planningRun, bundle.project.settings, provider);
   await consumeRunMcpContinuation(projectRoot, run.id);
@@ -6428,56 +7839,147 @@ async function completePlanningRun(projectRoot: string, run: Run, contextText?: 
     });
     if (await runWasCancelled(projectRoot, run.id)) return;
 
-    // In-phase self-refinement (high effort only; fast stays one-shot). Gaia
-    // re-plans in the same phase against deterministic findings. The run always
-    // proceeds with the best draft — a plan never fails here.
+    // In-phase self-refinement gives every effort mode at least one deterministic
+    // repair opportunity. The run always proceeds with the last valid draft.
     const refineEffort = resolveAutoImplementationEffort(await readRun(projectRoot, run.id).catch(() => run), patchProposal);
-    if (refineEffort === "high") {
-      const isApiProvider = !isLocalProviderKind(provider.kind);
-      const hasVerifiableScripts = await projectHasVerifiableScripts(projectRoot);
-      for (let pass = 1; pass <= PLAN_REFINE_CAP; pass += 1) {
-        if (await runWasCancelled(projectRoot, run.id)) return;
-        const refineBundle = await loadProject(projectRoot);
-        const currentRun = await readRun(projectRoot, run.id).catch(() => run);
-        const report = validatePlanQuality({
-          run: currentRun,
-          output,
-          proposal: patchProposal,
-          scopeNodeTitles: inScopeNodeTitles(refineBundle, currentRun),
-          hasVerifiableScripts,
-          mcpToolCalls: currentRun.mcpToolCalls,
-          isApiProvider
-        });
-        if (report.clean) break;
-        queueRunLogAppend(projectRoot, run.id, "system", `Planning refine pass ${pass}/${PLAN_REFINE_CAP}: ${report.findings.length} plan gap(s) found; ${gaiaAgent.name} is improving the plan. ${report.findings.join(" ")}`);
-        const refineContext = [context, "", planRefineGuidance(report.findings)].join("\n");
-        let refineUsage: LlmUsage | undefined;
-        output = await callProviderForRun(projectRoot, run.id, runnableProvider, refineContext, planningPromptSummaryForRun(run), {
+    const refineCap = refineEffort === "high" ? HIGH_PLAN_REFINE_CAP : FAST_PLAN_REFINE_CAP;
+    const isApiProvider = !isLocalProviderKind(provider.kind);
+    const hasVerifiableScripts = await projectHasVerifiableScripts(projectRoot);
+    for (let pass = 1; pass <= refineCap; pass += 1) {
+      if (await runWasCancelled(projectRoot, run.id)) return;
+      const refineBundle = await loadProject(projectRoot);
+      const currentRun = await readRun(projectRoot, run.id).catch(() => run);
+      const report = validatePlanQuality({
+        run: currentRun,
+        output,
+        proposal: patchProposal,
+        scopeNodeTitles: inScopeNodeTitles(refineBundle, currentRun),
+        hasVerifiableScripts,
+        mcpToolCalls: currentRun.mcpToolCalls,
+        isApiProvider,
+        planningQuestionsAllowed: refineBundle.project.settings.planningReviewMode === "manual"
+      });
+      if (report.clean) break;
+      queueRunLogAppend(projectRoot, run.id, "system", `Planning refine pass ${pass}/${refineCap}: ${report.findings.length} plan gap(s) found; ${gaiaAgent.name} is improving the plan. ${report.findings.join(" ")}`);
+      const refineContext = boundedPlanRefinementContext(context, output, report.findings);
+      const refinementNeedsBoundedEvidence = report.findings.some((finding) =>
+        /without inspecting project source|list_violations|policy/i.test(finding)
+      );
+      const boundedRefinementTools = refinementNeedsBoundedEvidence
+        ? providerCapabilities.mcpTools.filter((tool) =>
+            tool.providerToolName === "archicode_project_read_file" ||
+            tool.providerToolName === "archicode_project_manage_rules"
+          )
+        : [];
+      let refineUsage: LlmUsage | undefined;
+      const refinedOutput = await callProviderForRun(projectRoot, run.id, runnableProvider, refineContext, planningPromptSummaryForRun(run), {
+        projectRoot,
+        webSearchEnabled: false,
+        phase: "planning",
+        signal: abortController.signal,
+        onProgress: createProviderProgressLogger(projectRoot, run.id),
+        onUsage: (usage) => { refineUsage = usage; },
+        ...providerCapabilities,
+        planningQuestionsAllowed: false,
+        selectedSkillsPrompt: refinementNeedsBoundedEvidence
+          ? "This is a bounded normalization pass. Use only the available current-file or policy read needed to close the named validation gap; do not search, rediscover project structure, or broaden scope."
+          : "This is an output-only normalization pass over the preserved planning draft. Do not inspect the repository or invoke tools.",
+        imageAttachments: [],
+        mcpTools: boundedRefinementTools,
+        mcpServers: [],
+        structuredSourceHandoff: false,
+        prepareToolBatch: undefined,
+        shouldCompleteToolBatch: undefined
+      });
+      await flushRunLogAppends(run.id);
+      if (refineUsage) await persistRunUsage(projectRoot, run.id, "planning", [refineUsage]);
+      if (await runWasCancelled(projectRoot, run.id)) return;
+      if (await maybePauseForLocalProviderMcpApproval(projectRoot, run.id, provider, bundle.project.settings, refinedOutput)) return;
+      const refinedPatchProposal = await persistAndMaybeApplyPatchProposal(projectRoot, run.id, refinedOutput, {
+        allowSourceFileAutoApply: false,
+        phase: "planning"
+      });
+      if (await runWasCancelled(projectRoot, run.id)) return;
+      if (!refinedPatchProposal?.valid) {
+        queueRunLogAppend(
           projectRoot,
-          webSearchEnabled: nativeWebSearchEnabled(bundle.project.settings),
-          phase: "planning",
-          signal: abortController.signal,
-          onProgress: createProviderProgressLogger(projectRoot, run.id),
-          onUsage: (usage) => { refineUsage = usage; },
-          ...providerCapabilities
-        });
+          run.id,
+          "system",
+          patchProposal?.valid
+            ? `Planning refinement pass ${pass} did not produce a valid planning handoff; retained the last valid plan${patchProposal.implementationTasks?.length ? ` with ${patchProposal.implementationTasks.length} implementation task(s)` : ""}.`
+            : `Planning refinement pass ${pass} did not produce a valid planning handoff; retained the prior draft and kept the bounded fallback path available.`
+        );
         await flushRunLogAppends(run.id);
-        if (refineUsage) await persistRunUsage(projectRoot, run.id, "planning", [refineUsage]);
-        if (await runWasCancelled(projectRoot, run.id)) return;
-        if (await maybePauseForLocalProviderMcpApproval(projectRoot, run.id, provider, bundle.project.settings, output)) return;
-        await writeProviderPlanOutput(projectRoot, run, output);
-        if (await runWasCancelled(projectRoot, run.id)) return;
-        patchProposal = await persistAndMaybeApplyPatchProposal(projectRoot, run.id, output, {
-          allowSourceFileAutoApply: false,
-          phase: "planning"
-        });
+        if (patchProposal?.valid) break;
+        continue;
       }
+      output = refinedOutput;
+      patchProposal = refinedPatchProposal;
+      await writeProviderPlanOutput(projectRoot, run, output);
     }
     if (await runWasCancelled(projectRoot, run.id)) return;
     const nextBundle = await loadProject(projectRoot);
     const openQuestions = scopeOpenQuestions(nextBundle, run.flowId, run.nodeId);
     const mustReviewPlan = nextBundle.project.settings.planningReviewMode === "manual";
     const canCode = isCodeCapableProvider(provider);
+    const latestPlanningDraft = await readRun(projectRoot, run.id);
+    const plannedTasks = implementationTasksFromProposal(
+      patchProposal,
+      resolveAutoImplementationEffort(latestPlanningDraft, patchProposal)
+    );
+    const requiresStructuredImplementationPlan = canCode
+      && !mustReviewPlan
+      && !isNoScopeRun(latestPlanningDraft)
+      && (latestPlanningDraft.purpose ?? "implement") === "implement";
+    if (requiresStructuredImplementationPlan && !plannedTasks.length) {
+      const reason = patchProposal?.validationError
+        ? `Planning exhausted its refinement passes without a usable implementation task graph: ${patchProposal.validationError.slice(0, 1200)}`
+        : "Planning exhausted its refinement passes without a usable implementation task graph.";
+      const existingImplementation = latestPlanningDraft.implementation;
+      const implementation: RunImplementationState = {
+        currentBatch: existingImplementation?.currentBatch ?? 0,
+        maxBatches: Math.max(1, existingImplementation?.maxBatches ?? 1),
+        tasks: [],
+        needsReplan: {
+          reason,
+          suggestedQuestions: []
+        },
+        summary: existingImplementation?.summary,
+        checkpoints: existingImplementation?.checkpoints ?? []
+      };
+      const recoveryPending = (latestPlanningDraft.automaticPlanningRecoveryAttempts ?? 0) < AUTO_PLANNING_RECOVERY_MAX_ATTEMPTS;
+      const stalledPlanningRun = runSchema.parse({
+        ...latestPlanningDraft,
+        status: "needs-replan",
+        phase: "needs-replan",
+        implementation,
+        todos: latestPlanningDraft.todos.map((todo) => {
+          if (todo.kind === "planning-phase" || todo.text.includes("Planning phase")) return { ...todo, status: "blocked" };
+          if (todo.kind === "coding-phase" || todo.text.includes("Coding phase")) return { ...todo, status: "todo" };
+          return todo;
+        }),
+        logs: [
+          ...latestPlanningDraft.logs,
+          { at: iso(), stream: "system", text: output },
+          {
+            at: iso(),
+            stream: "stderr",
+            text: recoveryPending
+              ? `${reason} Retrying automatically with one smaller, executable planning checkpoint.`
+              : `${reason} Automatic planning recovery was exhausted without progress.`
+          }
+        ],
+        runInstructions: recoveryPending
+          ? "Planning recovery is continuing automatically with a smaller horizon."
+          : "Planning repeatedly failed to produce an executable task graph. Retry with guidance or use a stronger planning model.",
+        completedAt: undefined
+      });
+      await writeRun(projectRoot, stalledPlanningRun);
+      if (recoveryPending) {
+        await startReplanRetry(projectRoot, stalledPlanningRun, undefined, { automatic: true, origin: "planning" });
+      }
+      return;
+    }
     const nextStatus: Run["status"] = mustReviewPlan
       ? "awaiting-plan-review"
       : canCode
@@ -6512,6 +8014,7 @@ async function completePlanningRun(projectRoot: string, run: Run, contextText?: 
     planningRun = runSchema.parse({
       ...latestPlanningRun,
       effort: resolvedEffort,
+      automaticPlanningRecoveryAttempts: undefined,
       status: nextStatus,
       phase: nextPhase,
       implementation,
@@ -6596,6 +8099,7 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
   const provider = bundle.project.settings.providers.find((item) => item.id === run.providerId);
   const command = providerCommand(provider);
   const providerPhase = run.phase === "debugging" || run.status === "debugging" ? "debugging" : "coding";
+  const automaticVerificationRepair = providerPhase === "debugging" && isAutomaticVerificationDebugRun(run);
   const directWrite = isWriteCapableProvider(provider);
   const providerLaunchNeedsApproval = requiresProviderLaunchApproval(provider);
   if (!isCodeCapableProvider(provider)) {
@@ -6638,6 +8142,7 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
   const abortController = beginRunAbortScope(run.id);
   let codingRun = runSchema.parse({
     ...run,
+    scaffoldStagingDirectory: scaffoldStagingDirectoryForRun(run),
     status: providerPhase,
     phase: providerPhase,
     permission: {
@@ -6650,16 +8155,38 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
         : "API provider coding is applied through source-file handoffs."
     },
     logs: [...run.logs, { at: iso(), stream: "system", text: providerPhase === "debugging"
-      ? `Debugging phase started. ${pandoraAgent.title} owns this repair run.`
+      ? automaticVerificationRepair
+        ? "Verification repair phase started. ArchiCode is applying the smallest repair before verifying again."
+        : `Debugging phase started. ${pandoraAgent.title} owns this repair run.`
       : directWrite
         ? `Coding phase started. ${gaiaAgent.title} owns this implementation run.`
         : `API coding phase started; ${gaiaAgent.name} must return source-file proposals for ArchiCode to apply.` }]
   });
   await writeRun(projectRoot, codingRun);
+  let interruptedAttemptBefore = before;
+  let interruptedAttemptBatchNumber = (run.implementation?.currentBatch ?? 0) + 1;
+  let interruptedAttemptTaskId = run.implementation?.currentTaskId;
+  let interruptedAttemptStartedAt = iso();
 
   try {
     if (await runWasCancelled(projectRoot, run.id)) return;
-    const context = contextText ?? (await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope)).text;
+    let context = isNoScopeRun(run)
+      ? (await buildContext(
+          projectRoot,
+          run.flowId,
+          run.nodeId,
+          run.providerId,
+          run.scope,
+          { persistArtifacts: false, intentText: run.promptSummary }
+        )).text
+      : contextText ?? (await buildContext(
+          projectRoot,
+          run.flowId,
+          run.nodeId,
+          run.providerId,
+          run.scope,
+          { persistArtifacts: false, intentText: run.promptSummary }
+        )).text;
     codingRun = await readRun(projectRoot, codingRun.id).catch(() => codingRun);
     if (codingRun.status === "cancelled") return;
     const providerCapabilities = await providerOptionsForRun(projectRoot, codingRun, bundle.project.settings, provider);
@@ -6667,12 +8194,13 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
     const runnableProvider = await hydrateProviderForUse(provider!);
     let implementation = implementationStateForRun(codingRun);
     let beforeBatch = before;
+    const seenSourceStateFingerprints = new Set([sourceSnapshotFingerprint(before)]);
+    let repeatedSourceStateCount = 0;
     let lastProviderHadValidSourceProposal = false;
     let lastProviderHadInvalidPatchProposal = false;
     let lastProviderBlockedSourceProposal = false;
-    let reachedBatchLimitWithMoreWork = false;
-    let batchLimitVerification: RunImplementationCheckpoint["verification"] | undefined;
     let needsReplan = false;
+    let needsRetry = false;
     // Set when the provider returns a valid no-op handoff explicitly signalling
     // completion, so the loop finishes successfully instead of treating the
     // empty batch as a failed/invalid handoff.
@@ -6686,13 +8214,16 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
       const selectedTask = currentImplementationTask(implementation);
       if (selectedTask) implementation = setImplementationTaskStatus(implementation, selectedTask.id, "doing");
       const activeTask = currentImplementationTask(implementation);
+      interruptedAttemptBefore = beforeBatch;
+      interruptedAttemptBatchNumber = batchNumber;
+      interruptedAttemptTaskId = activeTask?.id;
+      interruptedAttemptStartedAt = startedAt;
       const latestBeforeBatch = await readRun(projectRoot, run.id).catch(() => codingRun);
       if (latestBeforeBatch.status === "cancelled") return;
       codingRun = runSchema.parse({
         ...latestBeforeBatch,
         implementation: {
           ...implementation,
-          currentBatch: batchNumber,
           needsMoreWork: undefined
         },
         logs: [
@@ -6701,8 +8232,10 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
             at: startedAt,
             stream: "system",
             text: providerPhase === "debugging"
-              ? "Debugging repair batch started."
-              : `Implementation batch ${batchNumber}/${implementation.maxBatches} started${activeTask ? ` for ${activeTask.title}` : ""}.`
+              ? automaticVerificationRepair
+                ? "Verification repair checkpoint started."
+                : "Debugging repair batch started."
+              : `Implementation checkpoint ${batchNumber} started (current horizon ${implementation.maxBatches})${activeTask ? ` for ${activeTask.title}` : ""}.`
           }
         ]
       });
@@ -6717,27 +8250,103 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
       let patchProposal!: Awaited<ReturnType<typeof persistAndMaybeApplyPatchProposal>>;
       let afterProvider!: Awaited<ReturnType<typeof collectSourceSnapshot>>;
       let providerDiff!: string;
-      const maxHandoffAttempts = 2;
-      let handoffRetryGuidance = emptyHandoffRetryGuidance;
-      for (let handoffAttempt = 1; handoffAttempt <= maxHandoffAttempts; handoffAttempt += 1) {
-        const latestMemoryRun = await readRun(projectRoot, run.id).catch(() => codingRun);
-        const baseBatchContext = implementationContextForBatch(context, implementation, batchNumber, latestMemoryRun.runMemory);
-        const batchContext = handoffAttempt === 1 ? baseBatchContext : `${baseBatchContext}\n\n${handoffRetryGuidance}`;
-        let batchUsage: LlmUsage | undefined;
-        if (providerCapabilities.structuredSourceHandoff) beginSourceToolBatch(run.id, batchNumber, beforeBatch);
-        try {
-          output = await callProviderForRun(projectRoot, run.id, runnableProvider, batchContext, implementationBatchPromptSummary(run, providerPhase, batchNumber, implementation.maxBatches), {
+      let completionDiffMismatchPaths: string[] = [];
+      let handoffRetryGuidance = codingHandoffRetryGuidance(directWrite);
+      let automaticSafetyRecoveryAttempts = 0;
+      let freshnessNotice: ImplementationFreshnessNotice | undefined;
+      for (let handoffAttempt = 1; handoffAttempt <= CODING_HANDOFF_ATTEMPTS_PER_SLICE; handoffAttempt += 1) {
+        const liveBeforeAttempt = await collectSourceSnapshot(projectRoot);
+        const externalChanges = changedSourceSnapshotPaths(beforeBatch, liveBeforeAttempt);
+        if (externalChanges.length) {
+          beforeBatch = liveBeforeAttempt;
+          interruptedAttemptBefore = beforeBatch;
+          freshnessNotice = implementationFreshnessNotice(activeTask ?? undefined, externalChanges);
+          const refreshedContext = await buildContext(
             projectRoot,
-            webSearchEnabled: nativeWebSearchEnabled(bundle.project.settings),
-            phase: providerPhase,
-            signal: abortController.signal,
-            onProgress: createProviderProgressLogger(projectRoot, run.id),
-            onUsage: (usage) => { batchUsage = usage; },
-            ...providerCapabilities
-          });
-        } catch (error) {
-          clearSourceToolBatch(run.id);
-          throw error;
+            run.flowId,
+            run.nodeId,
+            run.providerId,
+            run.scope,
+            { persistArtifacts: false, intentText: run.promptSummary }
+          );
+          context = refreshedContext.text;
+          seenSourceStateFingerprints.add(sourceSnapshotFingerprint(beforeBatch));
+          queueRunLogAppend(
+            projectRoot,
+            run.id,
+            "system",
+            `Detected ${externalChanges.length} source change(s) since the prior checkpoint. Refreshed current-file evidence before retrying this todo; cached code knowledge is now locator-only for affected paths: ${externalChanges.slice(0, 12).join(", ")}${externalChanges.length > 12 ? ", …" : ""}`
+          );
+          await flushRunLogAppends(run.id);
+        }
+        const latestMemoryRun = await readRun(projectRoot, run.id).catch(() => codingRun);
+        const baseBatchContext = implementationContextForBatch(
+          context,
+          implementation,
+          batchNumber,
+          latestMemoryRun.runMemory,
+          freshnessNotice
+        );
+        const protocolBatchContext = handoffAttempt === 1 ? baseBatchContext : `${baseBatchContext}\n\n${handoffRetryGuidance}`;
+        let safetyRecoveryGuidance = "";
+        let batchUsage: LlmUsage | undefined;
+        while (true) {
+          const batchContext = [protocolBatchContext, safetyRecoveryGuidance].filter(Boolean).join("\n\n");
+          if (providerCapabilities.structuredSourceHandoff) beginSourceToolBatch(run.id, batchNumber, beforeBatch);
+          try {
+            const callCodingProvider = () => callProviderForRun(
+              projectRoot,
+              run.id,
+              runnableProvider,
+              batchContext,
+              implementationBatchPromptSummary(run, providerPhase, batchNumber, implementation.maxBatches, activeTask),
+              {
+                projectRoot,
+                webSearchEnabled: nativeWebSearchEnabled(bundle.project.settings),
+                phase: providerPhase,
+                signal: abortController.signal,
+                onProgress: createProviderProgressLogger(projectRoot, run.id),
+                onUsage: (usage) => { batchUsage = usage; },
+                ...providerCapabilities
+              }
+            );
+            output = directWrite
+              ? await withProtectedProjectControlState(projectRoot, callCodingProvider)
+              : await callCodingProvider();
+            break;
+          } catch (error) {
+            clearSourceToolBatch(run.id);
+            await flushRunLogAppends(run.id);
+            if (batchUsage) {
+              await persistRunUsage(projectRoot, run.id, providerPhase, [batchUsage]);
+              batchUsage = undefined;
+            }
+            if (directWrite && error instanceof ProjectControlStateViolationError) {
+              if (automaticSafetyRecoveryAttempts < AUTOMATIC_SAFETY_RECOVERY_ATTEMPTS) {
+                automaticSafetyRecoveryAttempts += 1;
+                safetyRecoveryGuidance = codingSafetyRecoveryGuidance(
+                  activeTask,
+                  error,
+                  automaticSafetyRecoveryAttempts,
+                  scaffoldStagingDirectoryForRun(codingRun)
+                );
+                queueRunLogAppend(
+                  projectRoot,
+                  run.id,
+                  "system",
+                  `Unsafe provider writes were rolled back. Automatically retrying the same todo with an exact safe scaffold packet (${automaticSafetyRecoveryAttempts}/${AUTOMATIC_SAFETY_RECOVERY_ATTEMPTS}); the productive progress horizon is unchanged.`
+                );
+                await flushRunLogAppends(run.id);
+                if (await runWasCancelled(projectRoot, run.id)) return;
+                continue;
+              }
+              throw new ProjectControlStateViolationError(
+                projectRoot,
+                `The provider repeated an unsafe root/control-state rewrite after ${AUTOMATIC_SAFETY_RECOVERY_ATTEMPTS} protected automatic retries. Latest evidence: ${error.message}`
+              );
+            }
+            throw error;
+          }
         }
         if (providerCapabilities.structuredSourceHandoff) {
           const stagedHandoff = consumeSourceToolBatch(run.id, batchNumber);
@@ -6762,8 +8371,8 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
           phase: providerPhase,
           artifactSuffix: batchNumber === 1 ? undefined : `batch-${batchNumber}`
         });
-        if (patchProposal?.validationError && /attribution|nodeIds|node id/i.test(patchProposal.validationError)) {
-          handoffRetryGuidance = sourceAttributionRetryGuidance(patchProposal.validationError);
+        if (patchProposal?.validationError) {
+          handoffRetryGuidance = codingHandoffRetryGuidance(directWrite, patchProposal.validationError);
         }
         if (await runWasCancelled(projectRoot, run.id)) return;
         afterProvider = await collectSourceSnapshot(projectRoot);
@@ -6790,15 +8399,46 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
         providerDiff = buildUnifiedSourceDiff(beforeBatch, afterProvider);
         const declaredComplete = Boolean(patchProposal?.valid) && patchProposal?.implementationStatus === "complete";
         const producedWork = providerDiff.trim().length > 0 || Boolean(patchProposal?.pendingSourceOperationIndexes?.length);
-        const emptyHandoff = providerPhase === "coding" && !declaredComplete && !producedWork;
-        if (!emptyHandoff || handoffAttempt >= maxHandoffAttempts) break;
+        completionDiffMismatchPaths = directWrite && declaredComplete && !producedWork
+          ? [...new Set((patchProposal?.sourceAttribution ?? []).map((item) => item.path))]
+          : [];
+        if (completionDiffMismatchPaths.length) {
+          handoffRetryGuidance = codingHandoffRetryGuidance(
+            directWrite,
+            `The completion sidecar claimed changes to ${completionDiffMismatchPaths.join(", ")}, but the authoritative project snapshot contains no filesystem diff. Do not claim unchanged files. Perform the edits, or report a genuine no-op with empty sourceAttribution and explain why no edit is required.`
+          );
+        }
+        const unresolvedDebugNoOp = providerPhase === "debugging" &&
+          run.lastVerification?.exitCode !== undefined &&
+          run.lastVerification.exitCode !== 0 &&
+          !producedWork;
+        if (unresolvedDebugNoOp) {
+          handoffRetryGuidance = codingHandoffRetryGuidance(
+            directWrite,
+            `The selected verification is still failing: ${run.lastVerification?.command ?? "the last verification command"}. A debugging completion with no authoritative source diff cannot be accepted. Inspect the exact failure evidence, make the smallest source repair, and rerun the failing command before claiming completion.`
+          );
+        }
+        const emptyHandoff = (
+          providerPhase === "coding" &&
+          (!declaredComplete || completionDiffMismatchPaths.length > 0) &&
+          !producedWork
+        ) || unresolvedDebugNoOp;
+        if (!emptyHandoff || handoffAttempt >= CODING_HANDOFF_ATTEMPTS_PER_SLICE) break;
         const retryLatest = await readRun(projectRoot, run.id).catch(() => codingRun);
         if (retryLatest.status === "cancelled") return;
         codingRun = runSchema.parse({
           ...retryLatest,
           logs: [
             ...retryLatest.logs,
-            { at: iso(), stream: "stderr", text: `Implementation batch ${batchNumber} returned no usable source changes and no completion signal; retrying with tighter guidance (attempt ${handoffAttempt + 1}/${maxHandoffAttempts}).` }
+            {
+              at: iso(),
+              stream: "stderr",
+              text: unresolvedDebugNoOp
+                ? `${automaticVerificationRepair ? "Verification repair checkpoint" : `Debugging batch ${batchNumber}`} returned no source repair while ${run.lastVerification?.command ?? "the selected verification"} remains failing; retrying the same repair with exact failure guidance (protocol attempt ${handoffAttempt + 1}/${CODING_HANDOFF_ATTEMPTS_PER_SLICE}, productive progress horizon unchanged).`
+                : completionDiffMismatchPaths.length
+                ? `Implementation batch ${batchNumber} claimed ${completionDiffMismatchPaths.length} changed file(s), but the filesystem diff was empty; retrying the inconsistent completion with tighter guidance (protocol attempt ${handoffAttempt + 1}/${CODING_HANDOFF_ATTEMPTS_PER_SLICE}, productive progress horizon unchanged).`
+                : `Implementation batch ${batchNumber} returned no usable source changes and no completion signal; retrying with tighter guidance (protocol attempt ${handoffAttempt + 1}/${CODING_HANDOFF_ATTEMPTS_PER_SLICE}, productive progress horizon unchanged).`
+            }
           ]
         });
         await writeRun(projectRoot, codingRun);
@@ -6827,64 +8467,166 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
           inferImplementationScopeFromDiff: !patchProposal?.hasSourceFileOperations && !directAttribution.length
         });
       }
+      const sourceStateFingerprint = sourceSnapshotFingerprint(after);
+      const sourceStateRepeated = Boolean(diffArtifact) && seenSourceStateFingerprints.has(sourceStateFingerprint);
+      if (sourceStateRepeated) {
+        repeatedSourceStateCount += 1;
+      } else {
+        repeatedSourceStateCount = 0;
+        seenSourceStateFingerprints.add(sourceStateFingerprint);
+      }
       const continuationRequested = implementationContinuationRequested(providerPhase, patchProposal, diffArtifact);
-      const continuationMovesToNextTask = continuationAdvancesToNextTask(implementation, activeTask, continuationRequested);
       const sourceReviewPending = Boolean(patchProposal?.pendingSourceOperationIndexes?.length);
-      const verification = diffArtifact && !sourceReviewPending && (!continuationRequested || continuationMovesToNextTask)
-        ? await runTargetedImplementationVerification(projectRoot, run, batchNumber, activeTask)
+      const completingFinalOpenTask = Boolean(
+        activeTask &&
+        implementation.tasks.every((task) => task.id === activeTask.id || task.status === "done")
+      );
+      const verification = diffArtifact && !sourceReviewPending
+        ? await runTargetedImplementationVerification(projectRoot, run, batchNumber, activeTask, {
+            taskCompletionClaimed: Boolean(
+              patchProposal?.valid &&
+              patchProposal.implementationStatus === "complete" &&
+              !continuationRequested &&
+              completingFinalOpenTask
+            )
+          })
         : undefined;
       if (await runWasCancelled(projectRoot, run.id)) return;
       const outputArtifact = await writeImplementationCheckpointArtifact(projectRoot, run, batchNumber, output, patchProposal, diffArtifact);
       if (await runWasCancelled(projectRoot, run.id)) return;
-      const replanRequested = Boolean(patchProposal?.needsReplan || (patchProposal?.implementationStatus === "blocked" && patchProposal.replanReason));
-      const checkpoint: RunImplementationCheckpoint = {
-        id: id("checkpoint"),
-        phase: providerPhase,
-        batchNumber,
-        taskId: activeTask?.id,
-        status: verification && !verification.passed ? "failed" : diffArtifact ? "changed" : patchProposal && !patchProposal.valid ? "failed" : "no-changes",
-        summary: implementationCheckpointSummary(patchProposal, output, diffArtifact),
-        outputArtifactId: outputArtifact.id,
-        sourceDiffArtifactId: diffArtifact?.id,
-        verification,
-        warnings: patchProposal?.warnings ?? [],
-        quarantinedOperationsCount: patchProposal?.quarantinedOperations?.length ?? 0,
-        startedAt,
-        completedAt: iso()
-      };
-      const sameTaskNeedsMoreWork = (continuationRequested && !continuationMovesToNextTask) || Boolean(verification && !verification.passed);
+      const explicitReplanRequested = Boolean(patchProposal?.needsReplan || (patchProposal?.implementationStatus === "blocked" && patchProposal.replanReason));
+      const completionClaimsUnchangedFiles = directWrite
+        && !diffArtifact
+        && patchProposal?.implementationStatus === "complete"
+        && completionDiffMismatchPaths.length > 0;
       // A valid handoff with no source operations that explicitly signals
-      // completion means the assigned work is already done (e.g. the model
-      // implemented it in an earlier batch). Trust it — the final build
-      // verification backstops a premature claim — rather than failing.
+      // completion means the assigned work is already done (for example, it
+      // was completed in an earlier semantic slice). The checkpoint reviewer
+      // still compares that claim with the complete durable plan.
       const activeTaskCompleteNoOps = (providerPhase === "coding" || providerPhase === "debugging")
         && Boolean(patchProposal?.valid)
         && !diffArtifact
         && !patchProposal?.sourceOperationsBlocked
         && !sourceReviewPending
+        && !completionClaimsUnchangedFiles
         && patchProposal?.implementationStatus === "complete";
-      if (replanRequested) {
-        needsReplan = true;
+      const refreshedCheckpointContext = diffArtifact || activeTaskCompleteNoOps
+        ? await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, {
+            persistArtifacts: false,
+            intentText: run.promptSummary
+          })
+        : undefined;
+      if (refreshedCheckpointContext) context = refreshedCheckpointContext.text;
+      const checkpointWarnings = [...new Set([
+        ...(patchProposal?.warnings ?? []),
+        ...broadSourceIgnoreWarnings(beforeBatch, after),
+        ...(patchProposal && !patchProposal.valid && diffArtifact
+          ? [`Direct source changes were captured, but the provider metadata sidecar was invalid; exact source attribution may be incomplete${patchProposal.validationError ? `: ${patchProposal.validationError.slice(0, 800)}` : "."}`]
+          : [])
+      ])];
+      let checkpoint: RunImplementationCheckpoint = {
+        id: id("checkpoint"),
+        phase: providerPhase,
+        batchNumber,
+        taskId: activeTask?.id,
+        status: verification && !verification.passed
+          ? "failed"
+          : diffArtifact
+            ? "changed"
+            : patchProposal && (!patchProposal.valid || completionClaimsUnchangedFiles)
+              ? "failed"
+              : "no-changes",
+        summary: implementationCheckpointSummary(patchProposal, output, diffArtifact),
+        outputArtifactId: outputArtifact.id,
+        sourceDiffArtifactId: diffArtifact?.id,
+        verification,
+        warnings: checkpointWarnings,
+        quarantinedOperationsCount: patchProposal?.quarantinedOperations?.length ?? 0,
+        startedAt,
+        completedAt: iso()
+      };
+      if (providerPhase === "coding" && activeTask && (Boolean(diffArtifact) || activeTaskCompleteNoOps)) {
+        const reviewRun = await readRun(projectRoot, run.id).catch(() => codingRun);
+        const review = await reviewImplementationCheckpoint({
+          projectRoot,
+          run: {
+            ...reviewRun,
+            contextSummary: refreshedCheckpointContext?.summary ?? reviewRun.contextSummary,
+            implementation: {
+              ...implementation,
+              checkpoints: [...implementation.checkpoints, checkpoint]
+            }
+          },
+          provider: provider!,
+          runnableProvider,
+          task: activeTask,
+          checkpoint,
+          sourceDiff: diff,
+          focusedProjectContext: focusedImplementationProjectContext(context, activeTask),
+          signal: abortController.signal
+        });
+        checkpoint = {
+          ...checkpoint,
+          review
+        };
+        if (await runWasCancelled(projectRoot, run.id)) return;
+      }
+      const verificationFailureStreak = repeatedVerificationFailureStreak([...implementation.checkpoints, checkpoint]);
+      const verificationProgressStalled = verificationFailureStreak >= IMPLEMENTATION_REPEATED_VERIFICATION_FAILURE_LIMIT;
+      const sourceProgressStalled = repeatedSourceStateCount >= IMPLEMENTATION_REPEATED_SOURCE_STATE_LIMIT;
+      const progressStalled = verificationProgressStalled || sourceProgressStalled;
+      const checkpointReviewRequestsRepair = checkpoint.review?.decision === "fix" || checkpoint.review?.decision === "redo";
+      const sameTaskNeedsMoreWork = continuationRequested || Boolean(verification && !verification.passed) || checkpointReviewRequestsRepair;
+      const codingProtocolExhausted = providerPhase === "coding"
+        && (run.purpose ?? "implement") !== "build-discovery"
+        && !diffArtifact
+        && !sourceReviewPending
+        && !activeTaskCompleteNoOps
+        && !explicitReplanRequested;
+      const retryRequested = explicitReplanRequested || progressStalled || codingProtocolExhausted;
+      if (retryRequested) {
+        needsRetry = true;
         implementation = {
           ...implementation,
-          needsReplan: {
-            reason: patchProposal?.replanReason || patchProposal?.implementationNotes || "Coding found that the plan is not sufficient to continue safely.",
-            suggestedQuestions: patchProposal?.suggestedQuestions ?? []
-          }
+          needsReplan: undefined,
+          needsRetry: {
+            reason: verificationProgressStalled
+              ? `Targeted verification failed ${verificationFailureStreak} consecutive times for ${verification?.command ?? "the current task"}; retry the same todo from the last valid checkpoint with the failure evidence.`
+              : sourceProgressStalled
+                ? "Implementation returned to previously seen project states across consecutive checkpoints; retry the same todo with a smaller semantic slice to avoid cycling."
+              : completionClaimsUnchangedFiles
+                ? `Coding exhausted ${CODING_HANDOFF_ATTEMPTS_PER_SLICE} protocol attempts while claiming changes to ${completionDiffMismatchPaths.join(", ")}, but the authoritative filesystem diff remained empty. Retry the same todo with the exact mismatch evidence.`
+              : codingProtocolExhausted
+                ? `Coding exhausted ${CODING_HANDOFF_ATTEMPTS_PER_SLICE} protocol attempts without a usable source handoff or completion signal. Retry the same todo with a smaller coding-only execution packet.`
+              : patchProposal?.replanReason || patchProposal?.implementationNotes || "Coding could not complete the current todo safely; retry it from the last valid checkpoint.",
+            taskId: activeTask?.id,
+            recoveryPhase: "coding"
+          },
+          stepGuidance: patchProposal?.replanReason || patchProposal?.implementationNotes || implementation.stepGuidance
         };
         if (activeTask) implementation = setImplementationTaskStatus(implementation, activeTask.id, "blocked");
-      } else if (activeTask && diffArtifact && !sameTaskNeedsMoreWork && !sourceReviewPending) {
+      } else if (activeTask && diffArtifact && !sameTaskNeedsMoreWork && !sourceReviewPending && checkpoint.review?.decision === "accept") {
         implementation = setImplementationTaskStatus(implementation, activeTask.id, "done");
-      } else if (activeTaskCompleteNoOps) {
-        // Mark the active plus any remaining planned tasks done so already-built
-        // tasks are not re-assigned in later batches, and record the completion
-        // signal for finalization.
+        implementation = { ...implementation, needsRetry: undefined, stepGuidance: undefined };
+      } else if (activeTaskCompleteNoOps && checkpoint.review?.decision === "accept") {
+        // A no-op completion applies to the current semantic task only. Remaining
+        // planned tasks still receive their own turn, while a fully no-op run can
+        // finish successfully and rely on final verification as its backstop.
         if (activeTask) implementation = setImplementationTaskStatus(implementation, activeTask.id, "done");
-        implementation = completeImplementationSnapshot(implementation) ?? implementation;
-        implementationReportedComplete = true;
+        implementation = { ...implementation, needsRetry: undefined, stepGuidance: undefined };
+      } else if (checkpointReviewRequestsRepair) {
+        implementation = {
+          ...implementation,
+          needsRetry: undefined,
+          stepGuidance: checkpoint.review?.repairInstructions ?? checkpoint.review?.summary
+        };
       }
       const hasRemainingTasks = implementation.tasks.some((task) => task.status === "todo" || task.status === "doing");
-      const shouldContinue = providerPhase === "coding" && !needsReplan && Boolean(diffArtifact) && (sameTaskNeedsMoreWork || hasRemainingTasks);
+      if (activeTaskCompleteNoOps && !hasRemainingTasks) implementationReportedComplete = true;
+      const shouldContinue = providerPhase === "coding" && !needsReplan && !needsRetry && (
+        (Boolean(diffArtifact) && (sameTaskNeedsMoreWork || hasRemainingTasks)) ||
+        (activeTaskCompleteNoOps && hasRemainingTasks)
+      );
       implementation = {
         ...implementation,
         currentBatch: batchNumber,
@@ -6902,7 +8644,8 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
       const nextContextArtifacts = [
         ...latestAfterBatch.contextArtifacts,
         outputArtifact.id,
-        ...(diffArtifact ? [diffArtifact.id] : [])
+        ...(diffArtifact ? [diffArtifact.id] : []),
+        ...(checkpoint.review?.artifactId ? [checkpoint.review.artifactId] : [])
       ];
       const nextLastVerification = verification
         ? { command: verification.command, exitCode: verification.exitCode ?? undefined, at: iso() }
@@ -6914,13 +8657,17 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
         sourceDiffArtifactIds: nextSourceDiffArtifactIds,
         contextArtifacts: nextContextArtifacts
       }), {
-        phaseNote: `${providerPhase === "debugging" ? "Debugging" : "Implementation"} batch ${batchNumber} ${checkpoint.status}.`,
+        phaseNote: `${providerPhase === "debugging"
+          ? automaticVerificationRepair ? "Verification repair" : "Debugging"
+          : "Implementation"} batch ${batchNumber} ${checkpoint.status}.`,
         completedWork: checkpoint.summary ? [checkpoint.summary] : [],
         touchedFiles: diffArtifact ? [`source diff artifact ${diffArtifact.id}`] : [],
         failedAttempts: checkpoint.status === "failed" ? [checkpoint.summary ?? `Batch ${batchNumber} failed`] : [],
         verification: verification ? [verification.summary] : [],
-        artifactIds: [outputArtifact.id, ...(diffArtifact ? [diffArtifact.id] : [])],
-        nextStep: needsReplan
+        artifactIds: [outputArtifact.id, ...(diffArtifact ? [diffArtifact.id] : []), ...(checkpoint.review?.artifactId ? [checkpoint.review.artifactId] : [])],
+        nextStep: needsRetry
+          ? "Retry the same implementation todo from the last valid checkpoint."
+          : needsReplan
           ? "Return to planning because coding reported a planning gap."
           : shouldContinue
             ? "Continue with the next implementation batch."
@@ -6929,6 +8676,7 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
       codingRun = runSchema.parse({
         ...latestAfterBatch,
         implementation,
+        contextSummary: refreshedCheckpointContext?.summary ?? latestAfterBatch.contextSummary,
         runMemory: nextRunMemory,
         lastVerification: nextLastVerification,
         sourceDiffArtifactIds: nextSourceDiffArtifactIds,
@@ -6938,8 +8686,14 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
           { at: iso(), stream: "system", text: output },
           ...(patchProposal
             ? patchProposal.valid
-              ? [{ at: iso(), stream: "system" as const, text: `Implementation batch ${batchNumber} produced source-file proposal output.` }]
-              : [{ at: iso(), stream: "stderr" as const, text: `Implementation batch ${batchNumber} returned an invalid or unsupported coding handoff.` }]
+              ? [{ at: iso(), stream: "system" as const, text: `Implementation batch ${batchNumber} produced a valid coding handoff.` }]
+              : diffArtifact
+                ? [{
+                    at: iso(),
+                    stream: "system" as const,
+                    text: `Implementation batch ${batchNumber} changed source successfully, but its metadata sidecar was invalid; the verified diff was preserved and the checkpoint records the attribution warning.`
+                  }]
+                : [{ at: iso(), stream: "stderr" as const, text: `Implementation batch ${batchNumber} returned an invalid or unsupported coding handoff.` }]
             : []),
           ...(patchProposal?.warnings?.map((text) => ({ at: iso(), stream: "system" as const, text })) ?? []),
           ...(verification
@@ -6952,13 +8706,18 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
               ? [{
                   at: iso(),
                   stream: "system" as const,
-                  text: continuationRequested
-                    ? "Light verification deferred until the current implementation task finishes."
-                    : activeTask?.verificationCommand && isBuildVerificationCommand(activeTask.verificationCommand)
-                      ? `Full build verification deferred to final verification: ${activeTask.verificationCommand}`
-                      : "No light verification command was available for this implementation batch."
+                  text: activeTask?.verificationCommand && isBuildVerificationCommand(activeTask.verificationCommand)
+                    ? `Full build verification deferred to final verification: ${activeTask.verificationCommand}`
+                    : "No light verification command was available for this implementation batch."
                 }]
               : []),
+          ...(checkpoint.review
+            ? [{
+                at: iso(),
+                stream: checkpoint.review.decision === "accept" ? "system" as const : "stderr" as const,
+                text: `Full-plan checkpoint review ${checkpoint.review.decision}: ${checkpoint.review.summary}${checkpoint.review.artifactId ? ` (artifact: ${checkpoint.review.artifactId})` : ""}`
+              }]
+            : []),
           diffArtifact
             ? { at: iso(), stream: "system" as const, text: `Source diff artifact: ${diffArtifact.path}` }
             : {
@@ -7008,42 +8767,37 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
         return;
       }
 
-      if (!diffArtifact || needsReplan) break;
+      if ((!diffArtifact && !activeTaskCompleteNoOps) || needsReplan || needsRetry) break;
       if (!shouldContinue) break;
       if (batchNumber >= implementation.maxBatches) {
         const failedVerification = Boolean(verification && !verification.passed);
-        const extendedMaxBatches = nextImplementationBatchLimit(run, implementation);
-        if (extendedMaxBatches > implementation.maxBatches) {
-          const extensionReason = implementationBatchExtensionReason({
-            continuationRequested: continuationRequested && !continuationMovesToNextTask,
-            failedVerification,
-            hasRemainingTasks
-          });
-          implementation = {
-            ...implementation,
-            maxBatches: extendedMaxBatches
-          };
-          const latestExtendedRun = await readRun(projectRoot, run.id).catch(() => codingRun);
-          if (latestExtendedRun.status === "cancelled") return;
-          codingRun = runSchema.parse({
-            ...latestExtendedRun,
-            implementation,
-            logs: [
-              ...latestExtendedRun.logs,
-              {
-                at: iso(),
-                stream: "system",
-                text: `${extensionReason} to ${extendedMaxBatches} batch(es).`
-              }
-            ]
-          });
-          await writeRun(projectRoot, codingRun);
-          beforeBatch = await collectSourceSnapshot(projectRoot);
-          continue;
-        }
-        batchLimitVerification = failedVerification ? verification : undefined;
-        reachedBatchLimitWithMoreWork = true;
-        break;
+        const extendedMaxBatches = nextImplementationProgressHorizon(implementation);
+        const extensionReason = implementationProgressRenewalReason({
+          continuationRequested,
+          failedVerification,
+          hasRemainingTasks
+        });
+        implementation = {
+          ...implementation,
+          maxBatches: extendedMaxBatches
+        };
+        const latestExtendedRun = await readRun(projectRoot, run.id).catch(() => codingRun);
+        if (latestExtendedRun.status === "cancelled") return;
+        codingRun = runSchema.parse({
+          ...latestExtendedRun,
+          implementation,
+          logs: [
+            ...latestExtendedRun.logs,
+            {
+              at: iso(),
+              stream: "system",
+              text: `${extensionReason} through checkpoint ${extendedMaxBatches}.`
+            }
+          ]
+        });
+        await writeRun(projectRoot, codingRun);
+        beforeBatch = await collectSourceSnapshot(projectRoot);
+        continue;
       }
       beforeBatch = await collectSourceSnapshot(projectRoot);
     }
@@ -7096,43 +8850,36 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
       !invalidPatchProposal &&
       !validSourceProposal;
     const implementationHasOpenTasks = latestCodingRun.implementation?.tasks.some((task) => task.status === "todo" || task.status === "doing") ?? false;
-    const codingStoppedWithOpenTasks = !noSourceChanges && implementationHasOpenTasks && !needsReplan && !reachedBatchLimitWithMoreWork;
+    const codingStoppedWithOpenTasks = !noSourceChanges && implementationHasOpenTasks && !needsReplan && !needsRetry;
     // A provider-signalled completion is a success, not an empty-output failure,
     // even when this run produced no diff of its own (e.g. the work already
     // existed). The full build verification below is the backstop.
-    const completedByReportedSignal = implementationReportedComplete && !needsReplan && !reachedBatchLimitWithMoreWork;
+    const completedByReportedSignal = implementationReportedComplete && !needsReplan && !needsRetry;
     const noSourceChangesFailure = noSourceChanges && !completedByReportedSignal;
-    const codingCompletesSuccessfully = !shouldReviewCode && !buildCommand && !needsReplan && !noSourceChangesFailure && !reachedBatchLimitWithMoreWork && !codingStoppedWithOpenTasks;
-    const batchLimitMessage = implementationBatchLimitMessage(
-      latestCodingRun.implementation,
-      batchLimitVerification,
-      implementationBatchBudget(latestCodingRun.implementation?.tasks ?? [])
-    );
+    const codingCompletesSuccessfully = !shouldReviewCode && !buildCommand && !needsReplan && !needsRetry && !noSourceChangesFailure && !codingStoppedWithOpenTasks;
     codingRun = runSchema.parse({
       ...latestCodingRun,
-      status: needsReplan ? "needs-replan" : verificationOnlyNoSourceChanges ? "verifying" : noSourceChangesFailure || reachedBatchLimitWithMoreWork || codingStoppedWithOpenTasks ? "failed" : shouldReviewCode ? "awaiting-code-review" : buildCommand ? "verifying" : "succeeded",
-      phase: needsReplan ? "needs-replan" : verificationOnlyNoSourceChanges ? "verifying" : noSourceChangesFailure || reachedBatchLimitWithMoreWork || codingStoppedWithOpenTasks ? "complete" : shouldReviewCode ? "awaiting-code-review" : buildCommand ? "verifying" : "complete",
+      status: needsRetry ? "needs-retry" : needsReplan ? "needs-replan" : verificationOnlyNoSourceChanges ? "verifying" : noSourceChangesFailure || codingStoppedWithOpenTasks ? "failed" : shouldReviewCode ? "awaiting-code-review" : buildCommand ? "verifying" : "succeeded",
+      phase: needsRetry ? "needs-retry" : needsReplan ? "needs-replan" : verificationOnlyNoSourceChanges ? "verifying" : noSourceChangesFailure || codingStoppedWithOpenTasks ? "complete" : shouldReviewCode ? "awaiting-code-review" : buildCommand ? "verifying" : "complete",
       implementation: codingCompletesSuccessfully ? completeImplementationSnapshot(latestCodingRun.implementation) : latestCodingRun.implementation,
       contextArtifacts: [
         ...latestCodingRun.contextArtifacts,
         ...(mcpArtifact ? [mcpArtifact.id] : [])
       ],
-      todos: needsReplan || (noSourceChangesFailure && !verificationOnlyNoSourceChanges) || reachedBatchLimitWithMoreWork || codingStoppedWithOpenTasks
+      todos: needsRetry || needsReplan || (noSourceChangesFailure && !verificationOnlyNoSourceChanges) || codingStoppedWithOpenTasks
         ? latestCodingRun.todos.map((todo) => ({ ...todo, status: todo.status === "done" ? "done" : "blocked" }))
         : latestCodingRun.todos,
       logs: [
         ...latestCodingRun.logs,
         ...(mcpArtifact ? [{ at: iso(), stream: "system" as const, text: `MCP transcript artifact: ${mcpArtifact.path}` }] : []),
-        needsReplan
+        needsRetry
+          ? { at: iso(), stream: "stderr", text: `Implementation needs retry: ${latestCodingRun.implementation?.needsRetry?.reason ?? "Coding could not complete the current todo."}` }
+          : needsReplan
           ? { at: iso(), stream: "stderr", text: `Implementation needs replanning: ${latestCodingRun.implementation?.needsReplan?.reason ?? "Coding reported a planning gap."}` }
-          : reachedBatchLimitWithMoreWork
-          ? { at: iso(), stream: "stderr", text: batchLimitVerification && !batchLimitVerification.passed
-            ? `Implementation stopped after the dynamic batch budget; targeted verification still fails: ${batchLimitVerification.command}.`
-            : `Implementation stopped after the dynamic batch budget of ${latestCodingRun.implementation?.maxBatches ?? implementationBatchBudget(latestCodingRun.implementation?.tasks ?? [])} batch(es); source work remains.` }
           : codingStoppedWithOpenTasks
             ? { at: iso(), stream: "stderr", text: "Implementation stopped before all implementation tasks completed." }
           : diffArtifact
-            ? { at: iso(), stream: "system", text: `Implementation completed after ${latestCodingRun.implementation?.currentBatch ?? batchDiffArtifacts.length} batch(es).` }
+            ? { at: iso(), stream: "system", text: `Implementation completed after ${latestCodingRun.implementation?.currentBatch ?? batchDiffArtifacts.length} checkpoint(s).` }
           : verificationOnlyNoSourceChanges
             ? { at: iso(), stream: "system", text: `No source or configuration changes were needed. Verification will run: ${buildCommand}` }
           : completedByReportedSignal
@@ -7155,10 +8902,10 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
           : []),
         ...reconciliationLogs
       ],
-      runInstructions: needsReplan
+      runInstructions: needsRetry
+        ? `Implementation needs retry: ${latestCodingRun.implementation?.needsRetry?.reason ?? "Coding could not complete the current todo."}`
+        : needsReplan
         ? `Implementation needs replanning: ${latestCodingRun.implementation?.needsReplan?.reason ?? "Coding reported a planning gap."}`
-        : reachedBatchLimitWithMoreWork
-        ? batchLimitMessage
         : codingStoppedWithOpenTasks
         ? "Implementation stopped before all planned source tasks completed. Retry with the latest checkpoint context."
         : verificationOnlyNoSourceChanges
@@ -7174,15 +8921,31 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
         : shouldReviewCode
         ? "Review the generated source changes, then approve the run to continue verification."
         : buildCommand
-          ? `${providerPhase === "debugging" ? "Debugging" : "Coding"} completed. Verification will run: ${buildCommand}`
-          : `${providerPhase === "debugging" ? "Debugging" : "Coding"} completed. Configure a project build command to verify changes automatically.`,
-      completedAt: (noSourceChangesFailure && !verificationOnlyNoSourceChanges) || reachedBatchLimitWithMoreWork || codingStoppedWithOpenTasks || codingCompletesSuccessfully ? iso() : undefined
+          ? `${providerPhase === "debugging"
+            ? automaticVerificationRepair ? "Repair" : "Debugging"
+            : "Coding"} completed. Verification will run: ${buildCommand}`
+          : `${providerPhase === "debugging"
+            ? automaticVerificationRepair ? "Repair" : "Debugging"
+            : "Coding"} completed. Configure a project build command to verify changes automatically.`,
+      completedAt: !needsRetry && ((noSourceChangesFailure && !verificationOnlyNoSourceChanges) || codingStoppedWithOpenTasks || codingCompletesSuccessfully) ? iso() : undefined
     });
     if (await runWasCancelled(projectRoot, run.id)) return;
-    await writeRun(projectRoot, (noSourceChangesFailure && !verificationOnlyNoSourceChanges) || reachedBatchLimitWithMoreWork || codingStoppedWithOpenTasks || codingCompletesSuccessfully
+    const shouldFinalizeCodingRun = !needsReplan && !needsRetry && (
+      (noSourceChangesFailure && !verificationOnlyNoSourceChanges) ||
+      codingStoppedWithOpenTasks ||
+      codingCompletesSuccessfully
+    );
+    if (
+      needsRetry &&
+      (codingRun.automaticCodingRecoveryAttempts ?? 0) < AUTOMATIC_CODING_RECOVERY_ATTEMPTS
+    ) {
+      await startCodingRetry(projectRoot, codingRun);
+      return;
+    }
+    await writeRun(projectRoot, shouldFinalizeCodingRun
       ? await finalizeTerminalRun(projectRoot, codingRun, codingRun.runInstructions ?? "Coding completed.")
       : codingRun);
-    if (!needsReplan && (!noSourceChangesFailure || verificationOnlyNoSourceChanges) && !reachedBatchLimitWithMoreWork && !codingStoppedWithOpenTasks && !shouldReviewCode && buildCommand) void scheduleNextQueuedJob(projectRoot);
+    if (!needsRetry && !needsReplan && (!noSourceChangesFailure || verificationOnlyNoSourceChanges) && !codingStoppedWithOpenTasks && !shouldReviewCode && buildCommand) void scheduleNextQueuedJob(projectRoot);
   } catch (error) {
     await flushRunLogAppends(run.id);
     // The run is already persisted as needs-permission; the approval decision resumes it.
@@ -7191,10 +8954,163 @@ async function completeCodingRun(projectRoot: string, run: Run, contextText?: st
     const latestCodingRun = await readRun(projectRoot, run.id).catch(() => codingRun);
     if (latestCodingRun.status === "cancelled") return;
     const errorMessage = error instanceof Error ? error.message : String(error);
+    if (isRecoverableCodingProviderInterruption(error)) {
+      const afterInterruption = await collectSourceSnapshot(projectRoot);
+      await recordRunCreatedFiles(projectRoot, run.id, interruptedAttemptBefore, afterInterruption).catch(() => undefined);
+      const interruptedDiff = buildUnifiedSourceDiff(interruptedAttemptBefore, afterInterruption);
+      const diffArtifact = await writeSourceDiffArtifact(projectRoot, latestCodingRun, interruptedDiff, {
+        suffix: `interrupted-batch-${interruptedAttemptBatchNumber}`,
+        title: `Recovered source diff ${run.id} interrupted batch ${interruptedAttemptBatchNumber}`
+      });
+      const activeTask = latestCodingRun.implementation?.tasks.find((task) => task.id === interruptedAttemptTaskId) ?? null;
+      const verification = diffArtifact
+        ? await runTargetedImplementationVerification(
+            projectRoot,
+            latestCodingRun,
+            interruptedAttemptBatchNumber,
+            activeTask
+          )
+        : undefined;
+      const outputArtifact = await writeImplementationCheckpointArtifact(
+        projectRoot,
+        latestCodingRun,
+        interruptedAttemptBatchNumber,
+        errorMessage,
+        null,
+        diffArtifact
+      );
+      const recoveryReason = diffArtifact
+        ? `The provider became silent before returning a valid handoff. ArchiCode preserved and ${verification?.passed ? "verified" : "captured"} its partial filesystem diff, then prepared the same todo for recovery.`
+        : "The provider became silent before returning a valid handoff or filesystem diff; retry the same todo from the last verified checkpoint.";
+      const checkpoint: RunImplementationCheckpoint = {
+        id: id("checkpoint"),
+        phase: providerPhase,
+        batchNumber: interruptedAttemptBatchNumber,
+        taskId: interruptedAttemptTaskId,
+        status: verification?.passed === false ? "failed" : diffArtifact ? "changed" : "failed",
+        summary: recoveryReason,
+        outputArtifactId: outputArtifact.id,
+        sourceDiffArtifactId: diffArtifact?.id,
+        verification,
+        warnings: [
+          "The provider call ended before its completion metadata could be validated; preserved changes remain unaccepted until coding recovery and checkpoint review complete."
+        ],
+        quarantinedOperationsCount: 0,
+        startedAt: interruptedAttemptStartedAt,
+        completedAt: iso()
+      };
+      let recoveredImplementation = latestCodingRun.implementation;
+      if (recoveredImplementation) {
+        recoveredImplementation = setImplementationTaskStatus(
+          {
+            ...recoveredImplementation,
+            currentBatch: Math.max(recoveredImplementation.currentBatch, interruptedAttemptBatchNumber),
+            maxBatches: Math.max(recoveredImplementation.maxBatches, interruptedAttemptBatchNumber),
+            checkpoints: [...recoveredImplementation.checkpoints, checkpoint]
+          },
+          interruptedAttemptTaskId,
+          "blocked"
+        );
+        recoveredImplementation = {
+          ...recoveredImplementation,
+          needsMoreWork: undefined,
+          needsReplan: undefined,
+          needsRetry: {
+            reason: `${recoveryReason} Exact provider evidence: ${errorMessage}`,
+            taskId: interruptedAttemptTaskId,
+            recoveryPhase: "coding"
+          },
+          stepGuidance: [
+            recoveredImplementation.stepGuidance,
+            recoveryReason,
+            diffArtifact
+              ? "Inspect the preserved diff, keep valid work, repair anything incomplete, and return a normal coding handoff for this same todo."
+              : "Retry this same todo with a smaller self-contained execution packet."
+          ].filter(Boolean).join(" ")
+        };
+      }
+      const recovered = runSchema.parse({
+        ...latestCodingRun,
+        status: "needs-retry",
+        phase: "needs-retry",
+        implementation: recoveredImplementation,
+        sourceDiffArtifactIds: diffArtifact
+          ? uniqueIds([...latestCodingRun.sourceDiffArtifactIds, diffArtifact.id])
+          : latestCodingRun.sourceDiffArtifactIds,
+        contextArtifacts: uniqueIds([
+          ...latestCodingRun.contextArtifacts,
+          outputArtifact.id,
+          ...(diffArtifact ? [diffArtifact.id] : []),
+          ...(verification?.logArtifactId ? [verification.logArtifactId] : [])
+        ]),
+        lastVerification: verification
+          ? { command: verification.command, exitCode: verification.exitCode ?? undefined, at: iso() }
+          : latestCodingRun.lastVerification,
+        todos: latestCodingRun.todos.map((todo) => ({
+          ...todo,
+          status: todo.status === "done" ? "done" : "blocked"
+        })),
+        logs: [
+          ...latestCodingRun.logs,
+          { at: iso(), stream: "stderr", text: errorMessage },
+          {
+            at: iso(),
+            stream: "system",
+            text: diffArtifact
+              ? `Captured provider-interruption diff before recovery: ${diffArtifact.path}`
+              : "Provider interruption produced no source diff; recovery will resume from the last verified checkpoint."
+          }
+        ],
+        runInstructions: "Coding recovery will resume the same todo from the preserved plan and checkpoints.",
+        completedAt: undefined
+      });
+      if ((recovered.automaticCodingRecoveryAttempts ?? 0) < AUTOMATIC_CODING_RECOVERY_ATTEMPTS) {
+        await startCodingRetry(projectRoot, recovered);
+      } else {
+        await writeRun(projectRoot, recovered);
+      }
+      return;
+    }
+    if (error instanceof ProjectControlStateViolationError) {
+      const activeTaskId = latestCodingRun.implementation?.currentTaskId ??
+        latestCodingRun.implementation?.tasks.find((task) => task.status === "doing")?.id;
+      const recovery = runSchema.parse({
+        ...latestCodingRun,
+        status: "needs-retry",
+        phase: "needs-retry",
+        implementation: latestCodingRun.implementation ? {
+          ...latestCodingRun.implementation,
+          needsMoreWork: undefined,
+          needsReplan: undefined,
+          needsRetry: {
+            reason: errorMessage,
+            taskId: activeTaskId,
+            recoveryPhase: "coding"
+          },
+          stepGuidance: [
+            latestCodingRun.implementation.stepGuidance,
+            "Do not overwrite or reinitialize the project root. Scaffold in a temporary subdirectory and merge only the required source/config files."
+          ].filter(Boolean).join(" ")
+        } : latestCodingRun.implementation,
+        todos: latestCodingRun.todos.map((todo) => ({
+          ...todo,
+          status: todo.status === "done" ? "done" : "blocked"
+        })),
+        logs: [
+          ...latestCodingRun.logs,
+          { at: iso(), stream: "stderr", text: errorMessage },
+          { at: iso(), stream: "system", text: "Unsafe provider writes were rolled back. Retry will resume the same todo from the last valid plan and checkpoint." }
+        ],
+        runInstructions: "Coding needs retry. The unsafe root rewrite was rolled back; retry resumes the same todo from the preserved plan/checkpoint.",
+        completedAt: undefined
+      });
+      await writeRun(projectRoot, recovery);
+      return;
+    }
     const quotaOrRateLimit = /insufficient_quota|exceeded your current quota|quota exceeded|billing details|rate limit|429/i.test(errorMessage);
     const instructions = quotaOrRateLimit
-      ? `Provider quota or rate limit blocked ${providerPhase === "debugging" ? "debugging" : "coding"}: ${compactSummary(errorMessage)}`
-      : `${providerPhase === "debugging" ? "Debugging" : "Coding"} failed. Review provider output, source diff state, and command permissions before retrying.`;
+      ? `Provider quota or rate limit blocked ${providerPhase === "debugging" ? automaticVerificationRepair ? "verification repair" : "debugging" : "coding"}: ${compactSummary(errorMessage)}`
+      : `${providerPhase === "debugging" ? automaticVerificationRepair ? "Verification repair" : "Debugging" : "Coding"} failed. Review provider output, source diff state, and command permissions before retrying.`;
     const failed = runSchema.parse({
       ...latestCodingRun,
       status: "failed",
@@ -7305,11 +9221,21 @@ type AutoVerificationDebugDecision = {
 function isAutomaticVerificationDebugRun(run: Run): boolean {
   // Legacy fallback: runs persisted before the origin field carried the marker
   // only in their guidance text.
-  return run.origin === "auto-verification-debug" || Boolean(run.guidance?.text.includes("Automatic verification debug"));
+  return run.origin === "auto-verification-debug" ||
+    Boolean(run.guidance?.text.match(/Automatic verification (?:debug|repair)/i));
 }
 
-async function countAutomaticVerificationDebugAttempts(projectRoot: string, run: Run): Promise<number> {
-  let count = run.automaticVerificationDebugAttempts ?? 0;
+export async function countAutomaticVerificationDebugAttempts(projectRoot: string, run: Run): Promise<number> {
+  // Current runs persist the cumulative count on the same durable run. Do not
+  // count the current run's origin/guidance marker again: that turned stored
+  // values 1, 2, 3 into displayed passes 1, 3, 5 and exhausted six after only
+  // three real provider attempts.
+  if (run.automaticVerificationDebugAttempts !== undefined) {
+    return run.automaticVerificationDebugAttempts;
+  }
+
+  // Legacy fallback for runs created before the persisted counter existed.
+  let count = 0;
   let current: Run | null = run;
   const seen = new Set<string>();
   while (current && !seen.has(current.id)) {
@@ -7374,19 +9300,20 @@ async function continueAutomaticVerificationDebugRun(
     const bundle = await loadProject(projectRoot);
     const guidance = normalizeGuidance({
       text: [
-        `Automatic verification debug pass ${decision.attempt}/${decision.maxAttempts}.`,
+        `Automatic verification repair pass ${decision.attempt}/${decision.maxAttempts}.`,
         "Fix the failing verification with the smallest source-file repair.",
         "Use the selected last error, trace tail, and latest source diff as primary evidence."
       ].join(" "),
       evidence: ["last-error", "trace-tail", "latest-diff"]
     });
-    const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope);
+    const context = await buildContext(projectRoot, run.flowId, run.nodeId, run.providerId, run.scope, { intentText: run.promptSummary });
     const guidanceText = await guidanceEvidenceText(projectRoot, run, guidance);
     const webContext = await harnessWebContext(bundle.project.settings.webSearch.enabled, run.promptSummary, guidance?.text);
     const continuing = runSchema.parse({
       ...run,
       status: "debugging",
       phase: "debugging",
+      origin: "auto-verification-debug",
       automaticVerificationDebugAttempts: decision.attempt,
       guidance,
       implementation: undefined,
@@ -7402,10 +9329,10 @@ async function continueAutomaticVerificationDebugRun(
       ],
       logs: [
         ...run.logs,
-        { at: iso(), stream: "system", text: `Automatic debug pass ${decision.attempt}/${decision.maxAttempts} continuing in this run after verification failure.` },
-        ...(guidance ? [{ at: iso(), stream: "system" as const, text: guidanceAttachedLog(guidance, "automatic debug") }] : [])
+        { at: iso(), stream: "system", text: `Automatic repair pass ${decision.attempt}/${decision.maxAttempts} is addressing the verification issue within this run.` },
+        ...(guidance ? [{ at: iso(), stream: "system" as const, text: guidanceAttachedLog(guidance, "automatic repair") }] : [])
       ],
-      runInstructions: "Automatic recovery is continuing in this run. Make the smallest repair, then verify it."
+      runInstructions: "Verification found an issue. ArchiCode is applying a repair and will verify again."
     });
     await writeRun(projectRoot, continuing);
     queuedContextTextByRun.set(run.id, [
@@ -7416,17 +9343,24 @@ async function continueAutomaticVerificationDebugRun(
     void scheduleNextQueuedJob(projectRoot);
   } catch (error) {
     const latest = await readRun(projectRoot, run.id).catch(() => run);
-    await writeRun(projectRoot, runSchema.parse({
+    const instructions = `Automatic verification repair could not start: ${error instanceof Error ? error.message : String(error)}`;
+    const failed = runSchema.parse({
       ...latest,
+      status: "failed",
+      phase: "complete",
+      todos: latest.todos.map((todo) => ({ ...todo, status: todo.status === "done" ? "done" : "blocked" })),
       logs: [
         ...latest.logs,
         {
           at: iso(),
           stream: "stderr",
-          text: `Automatic verification debug could not continue: ${error instanceof Error ? error.message : String(error)}`
+          text: instructions
         }
-      ]
-    }));
+      ],
+      runInstructions: instructions,
+      completedAt: iso()
+    });
+    await writeRun(projectRoot, await finalizeTerminalRun(projectRoot, failed, instructions));
   }
 }
 
@@ -7619,6 +9553,33 @@ async function executeCommandStreaming(projectRoot: string, run: Run): Promise<v
       beforeVerification,
       afterVerification
     ).catch(() => undefined);
+    const verificationSideEffects = await restoreSourceSnapshotAfterVerification(
+      projectRoot,
+      beforeVerification,
+      afterVerification,
+      (filePath) => isDurableVerificationSideEffect(filePath, beforeVerification, afterVerification, commandRun.command!)
+    );
+    const revertedSideEffects = verificationSideEffects.reverted;
+    if (revertedSideEffects.length) {
+      const restoredSnapshot = await collectSourceSnapshot(projectRoot);
+      await recordVerificationGeneratedArtifacts(
+        projectRoot,
+        commandRun.id,
+        commandRun.command,
+        beforeVerification,
+        restoredSnapshot
+      ).catch(() => undefined);
+      await append(
+        "system",
+        `ArchiCode reverted ${revertedSideEffects.length} project-file side effect(s) produced by verification: ${revertedSideEffects.join(", ")}`
+      );
+    }
+    if (verificationSideEffects.preserved.length) {
+      await append(
+        "system",
+        `ArchiCode preserved durable dependency artifact(s) created by verification: ${verificationSideEffects.preserved.join(", ")}`
+      );
+    }
   }
 
   await flushRunLogAppends(commandRun.id);
@@ -7629,15 +9590,42 @@ async function executeCommandStreaming(projectRoot: string, run: Run): Promise<v
     ...latest.logs,
     { at: iso(), stream: "system", text: `Command exited with code ${exitCode ?? "unknown"}.` }
   ];
-  const completedStatus: Run["status"] = exitCode === 0 ? "succeeded" : "failed";
   const autoDebug = await autoVerificationDebugDecision(projectRoot, latest, bundle, exitCode);
+  const completedStatus: Run["status"] = exitCode === 0 ? "succeeded" : "failed";
   const completedInstructions = exitCode === 0
     ? `Verification completed with \`${commandRun.command}\`.`
     : autoDebug.shouldStart
-      ? `Verification command failed: \`${commandRun.command}\`. Automatic debug pass ${autoDebug.attempt}/${autoDebug.maxAttempts} will continue in this run to inspect the failure and propose a repair.`
-      : `Verification command failed: \`${commandRun.command}\`. Open the run log, address stderr output, then retry the run.`;
+      ? `Verification found an issue with \`${commandRun.command}\`. ArchiCode is applying repair pass ${autoDebug.attempt}/${autoDebug.maxAttempts} and will verify again.`
+      : autoDebug.reason === "automatic verification debug limit reached"
+        ? `Verification could not be repaired after ${autoDebug.attempt}/${autoDebug.maxAttempts} automatic repair passes. Open Trace for the final failure evidence.`
+        : `Verification failed with \`${commandRun.command}\`. Open Trace, address the final error, then retry the run.`;
 
   const logArtifact = await persistRunLogArtifact(projectRoot, runSchema.parse({ ...latest, logs: completedLogs }));
+  if (autoDebug.shouldStart) {
+    const repairing = runSchema.parse({
+      ...latest,
+      status: "debugging",
+      phase: "debugging",
+      origin: "auto-verification-debug",
+      automaticVerificationDebugAttempts: autoDebug.attempt,
+      lastVerification: { command: commandRun.command ?? "", exitCode: exitCode ?? undefined, at: iso() },
+      logs: [
+        ...completedLogs,
+        { at: iso(), stream: "system", text: `Log artifact: ${logArtifact.path}` },
+        {
+          at: iso(),
+          stream: "system",
+          text: `Automatic repair pass ${autoDebug.attempt}/${autoDebug.maxAttempts} is starting after verification found an issue.`
+        }
+      ],
+      runInstructions: completedInstructions,
+      completedAt: undefined
+    });
+    await writeRun(projectRoot, repairing);
+    await continueAutomaticVerificationDebugRun(projectRoot, repairing, autoDebug);
+    return;
+  }
+
   const completed = runSchema.parse({
     ...latest,
     status: completedStatus,
@@ -7647,28 +9635,23 @@ async function executeCommandStreaming(projectRoot: string, run: Run): Promise<v
     logs: [
       ...completedLogs,
       { at: iso(), stream: "system", text: `Log artifact: ${logArtifact.path}` },
-      ...(autoDebug.shouldStart
-        ? [{
-            at: iso(),
-            stream: "system" as const,
-            text: `Automatic debug pass ${autoDebug.attempt}/${autoDebug.maxAttempts} continuing in this run after verification failure.`
-          }]
-        : exitCode === 0 || autoDebug.reason === "verification succeeded"
+      ...(exitCode === 0 || autoDebug.reason === "verification succeeded"
           ? []
-          : [{
+          : [
+            {
               at: iso(),
               stream: "system" as const,
-              text: `Automatic debug not queued: ${autoDebug.reason}.`
-            }])
+              text: autoDebug.reason === "automatic verification debug limit reached"
+                ? `Automatic repair budget exhausted after ${autoDebug.attempt}/${autoDebug.maxAttempts} passes.`
+                : `Automatic repair did not start: ${autoDebug.reason}.`
+            }
+          ])
     ],
     runInstructions: completedInstructions,
     completedAt: iso()
   });
   const finalized = await finalizeTerminalRun(projectRoot, completed, completed.runInstructions ?? "Command completed.");
   await writeRun(projectRoot, finalized);
-  if (autoDebug.shouldStart) {
-    await continueAutomaticVerificationDebugRun(projectRoot, finalized, autoDebug);
-  }
 }
 
 async function persistRunLogArtifact(projectRoot: string, run: Run): Promise<Artifact> {
@@ -7707,7 +9690,14 @@ export async function runAgent(input: {
   const reusablePolicy = command ? commandAllowedBySettings(bundle.project.settings, command, input.projectRoot) : null;
   const commandIsAllowed = Boolean(reusablePolicy);
   const needsPermission = Boolean(command && !commandIsAllowed && !input.allowShell && !commandsAutoApproved(bundle.project.settings, risk, command));
-  const context = await buildContext(input.projectRoot, input.flowId, input.nodeId, input.providerId, input.scope);
+  const context = await buildContext(
+    input.projectRoot,
+    input.flowId,
+    input.nodeId,
+    input.providerId,
+    input.scope,
+    { intentText: input.promptSummary }
+  );
 
   const run: Run = runSchema.parse({
     id: id("run"),

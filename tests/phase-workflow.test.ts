@@ -12,6 +12,27 @@ import { runSchema, type ProjectBundle, type ProjectSettings, type Run } from ".
 // parallel suite starves the event loop enough that 7s produced regular
 // "Last status: succeeded" flakes (the run finished after the final poll).
 const RUN_WAIT_DEADLINE_MS = 25000;
+const TEST_IMPLEMENTATION_PLAN = [
+  "Decision: proceed",
+  "Goal: Apply the requested source change.",
+  "Approach: Implement one concrete project-file checkpoint.",
+  "Verification: Run the configured finite verification command.",
+  JSON.stringify({
+    archicodePatch: {
+      schemaVersion: 1,
+      summary: "Plan one concrete source checkpoint.",
+      runSummary: {
+        implementationTasks: [{
+          id: "task-1",
+          title: "Apply the requested source change",
+          summary: "Write the requested generated content to app.txt.",
+          batchBudget: 1
+        }]
+      },
+      operations: []
+    }
+  })
+].join("\n");
 
 // These workflow tests spawn real subprocess chains (fake codex + npm
 // scripts); under full-suite parallel load they can exceed vitest's 5s
@@ -42,14 +63,28 @@ async function waitForBundle(root: string, predicate: (bundle: ProjectBundle) =>
   throw new Error(`Timed out waiting for project state. Runs: ${bundle.runs.map((run) => `${run.id}:${run.status}`).join(", ")}`);
 }
 
-async function createFakeCodex(root: string, options: { failedVerification?: boolean; planningMessage?: string; codingMessage?: string } = {}): Promise<string> {
+async function createFakeCodex(root: string, options: {
+  failedVerification?: boolean;
+  planningMessage?: string;
+  planningMessages?: string[];
+  codingMessage?: string;
+  codingMessages?: string[];
+  writeAppOnCodingAttempt?: number;
+  capturePrompts?: boolean;
+  destructiveRootOnCodingAttempts?: number;
+  repairVerificationOnDebug?: boolean;
+} = {}): Promise<string> {
   const commandPath = path.join(root, "fake-codex.cjs");
   await writeFile(commandPath, `#!/usr/bin/env node
 const fs = require("fs");
 const path = require("path");
 const failedVerification = ${JSON.stringify(Boolean(options.failedVerification))};
-const planningMessage = ${JSON.stringify(options.planningMessage ?? "Planning complete. Files: app.txt. Tests: npm test.")};
-const codingMessage = ${JSON.stringify(options.codingMessage ?? "Coding changed app.txt")};
+const planningMessages = ${JSON.stringify(options.planningMessages ?? [options.planningMessage ?? TEST_IMPLEMENTATION_PLAN])};
+const codingMessages = ${JSON.stringify(options.codingMessages ?? [options.codingMessage ?? "Coding changed app.txt"])};
+const writeAppOnCodingAttempt = ${JSON.stringify(options.writeAppOnCodingAttempt ?? 1)};
+const capturePrompts = ${JSON.stringify(Boolean(options.capturePrompts))};
+const destructiveRootOnCodingAttempts = ${JSON.stringify(options.destructiveRootOnCodingAttempts ?? 0)};
+const repairVerificationOnDebug = ${JSON.stringify(Boolean(options.repairVerificationOnDebug))};
 let stdin = "";
 process.stdin.on("data", (chunk) => { stdin += chunk; });
 process.stdin.on("end", () => {
@@ -58,9 +93,32 @@ process.stdin.on("end", () => {
   const outputPath = outIndex >= 0 ? args[outIndex + 1] : null;
   const cdIndex = args.indexOf("--cd");
   const projectRoot = cdIndex >= 0 ? args[cdIndex + 1] : process.cwd();
-  const coding = stdin.includes("coding phase after an ArchiCode plan artifact");
+  const debugging = stdin.includes("debugging phase after a failed coding or verification run");
+  const coding = stdin.includes("coding phase after an ArchiCode plan artifact") || debugging;
+  const review = stdin.includes("implementation checkpoint review") || stdin.includes("archicodeStepReview");
+  const runtimeRoot = path.join(projectRoot, ".archicode", "runtime");
+  fs.mkdirSync(runtimeRoot, { recursive: true });
+  const counterPath = path.join(runtimeRoot, coding ? "fake-codex-coding-count" : review ? "fake-codex-review-count" : "fake-codex-planning-count");
+  const attempt = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, "utf8")) + 1 : 1;
+  const automaticRepair = repairVerificationOnDebug && debugging;
+  fs.writeFileSync(counterPath, String(attempt), "utf8");
+  if (capturePrompts) {
+    fs.appendFileSync(path.join(runtimeRoot, "fake-codex-prompts.log"), JSON.stringify({ coding, review, attempt, stdin }) + "\\n", "utf8");
+  }
   if (coding) {
-    fs.writeFileSync(path.join(projectRoot, "app.txt"), "generated from node plan\\n", "utf8");
+    if (automaticRepair) {
+      fs.writeFileSync(path.join(projectRoot, "verification-repaired.txt"), "repaired\\n", "utf8");
+    } else if (attempt <= destructiveRootOnCodingAttempts) {
+      for (const entry of fs.readdirSync(projectRoot)) {
+        fs.rmSync(path.join(projectRoot, entry), { recursive: true, force: true });
+      }
+      fs.mkdirSync(path.join(projectRoot, "src"), { recursive: true });
+      fs.mkdirSync(path.join(projectRoot, "node_modules", "replacement"), { recursive: true });
+      fs.writeFileSync(path.join(projectRoot, "package.json"), JSON.stringify({ name: "replacement-scaffold" }), "utf8");
+      fs.writeFileSync(path.join(projectRoot, "src", "main.ts"), "replacement scaffold\\n", "utf8");
+    } else if (attempt >= writeAppOnCodingAttempt) {
+      fs.writeFileSync(path.join(projectRoot, "app.txt"), "generated from node plan\\n", "utf8");
+    }
     if (failedVerification) {
       console.log(JSON.stringify({
         type: "item.completed",
@@ -74,7 +132,22 @@ process.stdin.on("end", () => {
       }));
     }
   }
-  const message = coding ? codingMessage : planningMessage;
+  const messages = coding ? codingMessages : planningMessages;
+  const message = review
+    ? JSON.stringify({ archicodeStepReview: { decision: "accept", summary: "The checkpoint matches the durable plan." } })
+    : automaticRepair
+      ? JSON.stringify({
+          archicodePatch: {
+            schemaVersion: 1,
+            summary: "Repaired the verification issue.",
+            runSummary: {
+              implementationStatus: "complete",
+              sourceAttribution: [{ path: "verification-repaired.txt", nodeIds: ["node-orchestrator"] }]
+            },
+            operations: []
+          }
+        })
+    : messages[Math.min(attempt - 1, messages.length - 1)];
   if (outputPath) fs.writeFileSync(outputPath, message, "utf8");
   process.exit(0);
 });
@@ -154,6 +227,19 @@ describe("phase workflow", () => {
       claims: [{ relation: "own", kind: "file", path: "app.txt" }]
     });
     expect(implementedNode.implementationScope?.claims.some((claim) => claim.path === "AGENTS.md" || claim.path === "README.md")).toBe(false);
+    expect(completed.run.sourceBaseline).toMatchObject({
+      version: 1,
+      capturedAt: expect.any(String),
+      fingerprint: expect.any(String),
+      fileCount: expect.any(Number)
+    });
+    const persistedSourceBaseline = JSON.parse(
+      await readFile(path.join(root, ".archicode", "runtime", "implementation-source-baseline.json"), "utf8")
+    ) as { runId?: string; summary?: { fingerprint?: string } };
+    expect(persistedSourceBaseline).toMatchObject({
+      runId: started.runId,
+      summary: { fingerprint: completed.run.sourceBaseline?.fingerprint }
+    });
     const retried = await retryRun(root, completed.run.id, {
       text: "Focus only on the settings panel.",
       evidence: ["last-error", "node-notes"]
@@ -215,6 +301,224 @@ describe("phase workflow", () => {
     });
   });
 
+  it("retries an empty direct-write handoff in direct-edit mode without consuming a productive batch", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-direct-retry-"));
+    const providerCommand = await createFakeCodex(root, {
+      codingMessages: [
+        "Coding completed without changing files.",
+        JSON.stringify({
+          archicodePatch: {
+            schemaVersion: 1,
+            summary: "Created app.txt on the protocol retry.",
+            runSummary: {
+              implementationStatus: "complete",
+              sourceAttribution: [{ path: "app.txt", nodeIds: ["node-orchestrator"] }]
+            },
+            operations: []
+          }
+        })
+      ],
+      writeAppOnCodingAttempt: 2,
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: providerCommand, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "fast",
+      promptSummary: "Create app.txt"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const captured = (await readFile(path.join(root, ".archicode", "runtime", "fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; attempt: number; stdin: string });
+    const retryPrompt = captured.find((item) => item.coding && item.attempt === 2)?.stdin ?? "";
+
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+    expect(await readFile(path.join(root, ".archicode", "runtime", "fake-codex-coding-count"), "utf8")).toBe("2");
+    expect(retryPrompt).toContain("DIRECT-WRITE RETRY NOTICE");
+    expect(retryPrompt).toContain("Edit the current task directly");
+    expect(retryPrompt).not.toContain("concrete propose-source-file operations that implement the current task");
+    expect(run.implementation?.currentBatch).toBe(1);
+    expect(run.implementation?.checkpoints).toHaveLength(1);
+    expect(run.logs.some((line) => line.text.includes("productive progress horizon unchanged"))).toBe(true);
+  });
+
+  it("automatically retries a destructive root scaffold with an exact safe recovery packet", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-root-scaffold-auto-recovery-"));
+    const safeVitePlan = [
+      "Decision: proceed",
+      "Goal: Create a Vue Vite project foundation.",
+      "Approach: Generate the Vue Vite template in a fresh temporary subdirectory, then call archicode_project_merge_scaffold with the generated project root so the harness merges safely and removes the staging ancestor.",
+      "Verification: Run npm run build.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Safely scaffold Vue Vite.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-1",
+              title: "Scaffold Vue Vite project through a staging directory",
+              summary: "Generate Vue TypeScript Vite files in a temporary subdirectory, then pass its generated project root to archicode_project_merge_scaffold for harness-owned merge and cleanup.",
+              acceptanceCriteria: ["package.json, vite.config.ts, and src/main.ts exist without changing .archicode."],
+              relevantFiles: ["package.json", "vite.config.ts", "src/main.ts"],
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const completion = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        summary: "Created app.txt after protected recovery.",
+        runSummary: {
+          implementationStatus: "complete",
+          sourceAttribution: [{ path: "app.txt", nodeIds: ["node-orchestrator"] }]
+        },
+        operations: []
+      }
+    });
+    const providerCommand = await createFakeCodex(root, {
+      destructiveRootOnCodingAttempts: 1,
+      planningMessage: safeVitePlan,
+      codingMessages: ["unsafe first attempt", completion],
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: providerCommand, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      promptSummary: "Create app.txt safely"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const captured = (await readFile(path.join(root, ".archicode", "runtime", "fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; attempt: number; stdin: string });
+    const planningPrompt = captured.find((item) => !item.coding)?.stdin ?? "";
+    const recoveryPrompt = captured.find((item) => item.coding && item.attempt === 2)?.stdin ?? "";
+
+    expect(await readFile(path.join(root, ".archicode", "runtime", "fake-codex-coding-count"), "utf8")).toBe("2");
+    expect(await readFile(path.join(root, "app.txt"), "utf8")).toContain("generated from node plan");
+    const allocatedStaging = run.scaffoldStagingDirectory!;
+    expect(recoveryPrompt).toContain("AUTOMATIC CODING SAFETY RECOVERY 1/2");
+    expect(allocatedStaging).toMatch(/^gaia-staging-[0-9a-f]{12}$/);
+    expect(planningPrompt).toContain(`exact scaffold staging directory "${allocatedStaging}"`);
+    expect(recoveryPrompt).toContain(`create-vite@latest ${allocatedStaging} --template vue-ts`);
+    expect(recoveryPrompt).toContain(`archicode_project_merge_scaffold with sourceDirectory "${allocatedStaging}"`);
+    expect(recoveryPrompt).toContain("Do not shell-copy, shell-move, or shell-delete");
+    expect(recoveryPrompt).toContain("Never target `.` with a generator");
+    expect(run.logs.some((entry) => entry.text.includes("Automatically retrying the same todo"))).toBe(true);
+    expect(run.implementation?.currentBatch).toBe(1);
+  });
+
+  it("restores repeated destructive scaffolds and pauses coding on the preserved plan", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-root-scaffold-rollback-"));
+    const providerCommand = await createFakeCodex(root, { destructiveRootOnCodingAttempts: 99 });
+    const bundle = await ensureFixtureProject(root);
+    const originalProjectId = bundle.project.id;
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "original-project" }), "utf8");
+    await mkdir(path.join(root, "src"), { recursive: true });
+    await writeFile(path.join(root, "src", "main.ts"), "original source\n", "utf8");
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: providerCommand, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      promptSummary: "Implement the planned source change safely"
+    });
+    const { bundle: recovered, run } = await waitForRun(root, runId, (item) => item.status === "needs-retry");
+
+    expect(run.phase).toBe("needs-retry");
+    expect(run.planArtifactIds.length).toBeGreaterThan(0);
+    expect(run.implementation?.needsReplan).toBeUndefined();
+    expect(run.implementation?.needsRetry?.reason).toContain("unsafe project-root");
+    expect(run.implementation?.needsRetry?.reason).toContain("after 2 protected automatic retries");
+    expect(run.logs.some((entry) => entry.text.includes("last valid plan/checkpoint were restored"))).toBe(true);
+    expect(run.logs.filter((entry) => entry.text.includes("Automatically retrying the same todo"))).toHaveLength(2);
+    expect(recovered.project.id).toBe(originalProjectId);
+    expect(JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).name).toBe("original-project");
+    expect(await readFile(path.join(root, "src", "main.ts"), "utf8")).toBe("original source\n");
+    expect(await readFile(path.join(root, ".archicode", "runtime", "fake-codex-coding-count"), "utf8")).toBe("3");
+    await expect(access(path.join(root, "node_modules"))).rejects.toThrow();
+  });
+
+  it("rejects a direct-write completion that attributes files absent from the filesystem diff", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-direct-claimed-diff-retry-"));
+    const completion = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        summary: "Created app.txt.",
+        runSummary: {
+          implementationStatus: "complete",
+          sourceAttribution: [{ path: "app.txt", nodeIds: ["node-orchestrator"] }]
+        },
+        operations: []
+      }
+    });
+    const providerCommand = await createFakeCodex(root, {
+      codingMessages: [completion, completion],
+      writeAppOnCodingAttempt: 2,
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: providerCommand, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "fast",
+      promptSummary: "Create app.txt"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const captured = (await readFile(path.join(root, ".archicode", "runtime", "fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; attempt: number; stdin: string });
+    const retryPrompt = captured.find((item) => item.coding && item.attempt === 2)?.stdin ?? "";
+
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+    expect(run.logs.some((line) => line.text.includes("claimed 1 changed file(s), but the filesystem diff was empty"))).toBe(true);
+    expect(retryPrompt).toContain("authoritative project snapshot contains no filesystem diff");
+    expect(run.implementation?.checkpoints).toHaveLength(1);
+    expect(run.implementation?.checkpoints[0]?.status).toBe("changed");
+  });
+
   it("blocks retry and debug actions while another run is active", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-active-lane-block-"));
     const bundle = await ensureFixtureProject(root);
@@ -252,6 +556,45 @@ describe("phase workflow", () => {
 
     await expect(retryRun(root, "run-failed")).rejects.toThrow("Finish or cancel the active run (run-active)");
     await expect(startDebuggingRun(root, "run-failed")).rejects.toThrow("Finish or cancel the active run (run-active)");
+  });
+
+  it("allows new toolbar work while an earlier implementation is paused at a recovery gate", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-paused-recovery-lane-"));
+    const command = await createSlowFakeCodex(root);
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+    const createdAt = new Date().toISOString();
+    await writeFile(path.join(root, ".archicode", "runs", "run-paused-retry.json"), JSON.stringify({
+      id: "run-paused-retry",
+      flowId: "flow-main",
+      nodeId: "node-orchestrator",
+      providerId: "codex-local",
+      status: "needs-retry",
+      phase: "needs-retry",
+      promptSummary: "Paused implementation",
+      permission: { decision: "allowed" },
+      logs: [],
+      runInstructions: "Retry the preserved todo.",
+      createdAt,
+      startedAt: createdAt
+    }, null, 2));
+
+    const started = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      promptSummary: "Start independent toolbar work"
+    });
+
+    expect(started.runId).not.toBe("run-paused-retry");
+    await cancelRun(root, started.runId);
+    await waitForRun(root, started.runId, (run) => run.status === "cancelled");
   });
 
   it("serializes concurrent run creation so only one write-capable run can claim the lane", async () => {
@@ -324,7 +667,7 @@ describe("phase workflow", () => {
   it("reconciles runtime profiles with the LLM before direct build commands", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-prebuild-runtime-reconcile-"));
     const providerCommand = path.join(root, "fake-reconcile-codex.cjs");
-    const buildCommand = "node build.cjs";
+    const buildCommand = "node install-and-build.cjs";
     await writeFile(providerCommand, `#!/usr/bin/env node
 const fs = require("fs");
 let stdin = "";
@@ -369,7 +712,7 @@ process.stdin.on("end", () => {
 `, "utf8");
     await chmod(providerCommand, 0o755);
     await writeFile(path.join(root, "setup.cjs"), "require('fs').writeFileSync('setup.txt', 'setup\\n', 'utf8');\n", "utf8");
-    await writeFile(path.join(root, "build.cjs"), "const fs = require('fs'); if (!fs.existsSync('setup.txt')) process.exit(7); fs.writeFileSync('built.txt', 'built\\n', 'utf8');\n", "utf8");
+    await writeFile(path.join(root, "install-and-build.cjs"), "const fs = require('fs'); if (!fs.existsSync('setup.txt')) process.exit(7); fs.writeFileSync('package-lock.json', '{\"lockfileVersion\":3}\\n', 'utf8'); fs.writeFileSync('built.txt', 'built\\n', 'utf8');\n", "utf8");
     await writeFile(path.join(root, "package.json"), JSON.stringify({
       scripts: {
         build: "node build.cjs"
@@ -426,7 +769,10 @@ process.stdin.on("end", () => {
     expect(run.logs.some((line) => line.text.includes("Pre-build runtime profile reconciliation"))).toBe(true);
     expect(run.logs.some((line) => line.text.includes("Running setup command before build"))).toBe(true);
     await expect(readFile(path.join(root, "setup.txt"), "utf8")).resolves.toBe("setup\n");
-    await expect(readFile(path.join(root, "built.txt"), "utf8")).resolves.toBe("built\n");
+    await expect(readFile(path.join(root, "built.txt"), "utf8")).rejects.toThrow();
+    await expect(readFile(path.join(root, "package-lock.json"), "utf8")).resolves.toContain("\"lockfileVersion\":3");
+    expect(run.logs.some((line) => line.text.includes("reverted 1 project-file side effect") && line.text.includes("built.txt"))).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("preserved durable dependency artifact") && line.text.includes("package-lock.json"))).toBe(true);
     expect(completed.project.settings.runTargetProfiles.some((profile) =>
       profile.id === "script-dev-web" && profile.runCommand === "npm run dev:web" && profile.setupCommand === "node setup.cjs"
     )).toBe(true);
@@ -465,9 +811,9 @@ process.stdin.on("end", () => {
       text?: string;
     };
     expect(planArtifact.title).toBe("Plan a tiny change");
-    expect(planArtifact.summary).toContain("Planning complete");
-    expect(planArtifact.providerSummary).toContain("Planning complete");
-    expect(planArtifact.text).toContain("Planning complete. Files: app.txt");
+    expect(planArtifact.summary).toContain("Decision: proceed");
+    expect(planArtifact.providerSummary).toContain("Decision: proceed");
+    expect(planArtifact.text).toContain("Plan one concrete source checkpoint");
   });
 
   it("pauses after planning when manual plan review is enabled, then codes after approval", async () => {
@@ -541,7 +887,34 @@ process.stdin.on("end", () => {
 
   it("refines a thin high-effort plan in-phase, capped, and still proceeds", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-refine-"));
-    const command = await createFakeCodex(root);
+    const repairedPlan = [
+      "Decision: proceed",
+      "Goal: Apply the tiny change.",
+      "Approach: Write one concrete project file.",
+      "Verification: Run the configured test.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Plan the tiny source change.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-repaired",
+              title: "Create app.txt",
+              summary: "Write the requested generated content to app.txt.",
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const command = await createFakeCodex(root, {
+      planningMessages: [
+        "Planning complete. Files: app.txt.",
+        "Planning still lacks a structured handoff.",
+        repairedPlan
+      ]
+    });
     const bundle = await ensureFixtureProject(root);
     await updateProjectSettings(root, {
       ...bundle.project.settings,
@@ -559,16 +932,277 @@ process.stdin.on("end", () => {
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
 
-    // The static fake plan never satisfies the validator, so refinement runs up
-    // to PLAN_REFINE_CAP (2) passes and then proceeds with the best draft.
+    // The first refinement is still malformed; the second produces a valid
+    // provider-authored task graph without falling into broad coding.
     const refineLogs = run.logs.filter((line) => /Planning refine pass/.test(line.text));
     expect(refineLogs).toHaveLength(2);
     expect(run.logs.some((line) => /Planning refine pass 1\/2/.test(line.text))).toBe(true);
   }, 15000);
 
-  it("keeps fast-effort planning one-shot with no refine passes", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-fast-oneshot-"));
-    const command = await createFakeCodex(root);
+  it("recovers invalid planning with a smaller provider-authored horizon instead of a generic coding task", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-horizon-recovery-"));
+    const recoveredPlan = [
+      "Decision: proceed",
+      "Goal: Establish the first verified implementation checkpoint.",
+      "Approach: Create app.txt as the smallest safe next slice.",
+      "Verification: Run the configured finite check.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Recover planning with one executable checkpoint.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-recovered",
+              title: "Create the first verified file",
+              summary: "Write generated project content to app.txt as the first implementation checkpoint.",
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const command = await createFakeCodex(root, {
+      planningMessages: [
+        "I need the project context before I can plan.",
+        "Please resend the request.",
+        "Planning failed before the JSON handoff.",
+        recoveredPlan
+      ],
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      planningReviewMode: "auto",
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "high",
+      promptSummary: "Build the project through resilient checkpoints"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const promptRecords = (await readFile(path.join(root, ".archicode/runtime/fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; stdin: string });
+
+    expect(run.logs.some((line) => line.text.includes("Automatic planning recovery 1/2"))).toBe(true);
+    expect(promptRecords.some((record) => !record.coding && record.stdin.includes("Planning Protocol Recovery Request"))).toBe(true);
+    expect(promptRecords.some((record) => !record.coding && record.stdin.includes("return exactly one concrete, executable implementationTask"))).toBe(true);
+    expect(run.implementation?.tasks.map((task) => task.id)).toEqual(["task-recovered"]);
+    expect(run.implementation?.fallbackReason).toBeUndefined();
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+  }, 20_000);
+
+  it("never falls through to broad coding when planning recovery is exhausted", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-recovery-exhausted-"));
+    const command = await createFakeCodex(root, {
+      planningMessage: "I still need the project context before I can return a task graph.",
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      planningReviewMode: "auto",
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "high",
+      promptSummary: "Build the project only from a valid executable plan"
+    });
+    const { run } = await waitForRun(root, runId, (item) =>
+      item.status === "needs-replan" && item.automaticPlanningRecoveryAttempts === 2
+    );
+    const promptRecords = (await readFile(path.join(root, ".archicode/runtime/fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; stdin: string });
+
+    expect(run.implementation?.tasks).toEqual([]);
+    expect(run.implementation?.fallbackReason).toBeUndefined();
+    expect(run.runInstructions).toContain("failed to produce an executable task graph");
+    expect(run.logs.filter((line) => line.text.includes("Automatic planning recovery") && line.text.includes("started")).length).toBe(2);
+    expect(promptRecords.some((record) => record.coding)).toBe(false);
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).rejects.toThrow();
+  }, 20_000);
+
+  it("preserves the last valid plan when a later refinement breaks the handoff protocol", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-preserve-valid-"));
+    const initialPlan = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        summary: "Initial broad plan.",
+        runSummary: {
+          implementationTasks: [
+            { id: "task-initial", title: "Implement the request", summary: "Plan a tiny change", batchBudget: 1 }
+          ]
+        },
+        operations: []
+      }
+    });
+    const improvedPlan = [
+      "**Decision:** proceed",
+      "**Goal:** Create the requested app text file.",
+      "**Approach:** Write app.txt from the selected node context.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Concrete app.txt plan.",
+          runSummary: {
+            implementationTasks: [
+              { id: "task-retained", title: "Create app.txt", summary: "Write the requested node-backed content to app.txt.", batchBudget: 1 }
+            ]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const command = await createFakeCodex(root, {
+      planningMessages: [initialPlan, improvedPlan, "Refinement failed before emitting the required JSON handoff."]
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "high",
+      promptSummary: "Plan a tiny change"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(run.logs.filter((line) => /Planning refine pass/.test(line.text))).toHaveLength(2);
+    expect(run.logs.some((line) => line.text.includes("retained the last valid plan with 1 implementation task(s)"))).toBe(true);
+    expect(run.implementation?.tasks.map((task) => task.id)).toEqual(["task-retained"]);
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+  }, 15000);
+
+  it("refines a root-target scaffold plan into a temporary-directory merge before coding", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-safe-scaffold-refine-"));
+    const scaffoldPlan = (safe: boolean) => [
+      "Decision: proceed",
+      "Goal: Create a Vue Vite project foundation.",
+      safe
+        ? "Approach: Run the generator in a fresh temporary subdirectory, then call archicode_project_merge_scaffold with the generated project root for harness-owned merge and staging cleanup."
+        : "Approach: Run create-vite directly inside the existing project root.",
+      "Verification: Run npm run build.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: safe ? "Safely stage the scaffold." : "Scaffold directly in the root.",
+          runSummary: {
+            implementationEffort: "fast",
+            implementationTasks: [{
+              id: "task-1",
+              title: "Scaffold Vue Vite project",
+              summary: safe
+                ? "Generate Vue TypeScript Vite files in a temporary subdirectory and merge them without deleting existing project-root files."
+                : "Initialize the Vue TypeScript Vite template directly in the existing project root.",
+              acceptanceCriteria: ["package.json, vite.config.ts, and src/main.ts exist."],
+              relevantFiles: ["package.json", "vite.config.ts", "src/main.ts"],
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const completion = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        summary: "Created the scaffold marker.",
+        runSummary: {
+          implementationStatus: "complete",
+          sourceAttribution: [{ path: "app.txt", nodeIds: ["node-orchestrator"] }]
+        },
+        operations: []
+      }
+    });
+    const command = await createFakeCodex(root, {
+      planningMessages: [scaffoldPlan(false), scaffoldPlan(true)],
+      codingMessage: completion,
+      capturePrompts: true
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "fast",
+      promptSummary: "Create a Vue Vite scaffold"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const promptRecords = (await readFile(path.join(root, ".archicode", "runtime", "fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; review: boolean; attempt: number; stdin: string });
+    const refinementPrompt = promptRecords.find((item) => !item.coding && !item.review && item.attempt === 2)?.stdin ?? "";
+
+    expect(refinementPrompt).toContain("Unsafe scaffold plan");
+    expect(refinementPrompt).toContain("harness-allocated staging directory");
+    expect(refinementPrompt).toContain("## Previous Draft");
+    expect(refinementPrompt).not.toContain("\"recentRuns\"");
+    expect(refinementPrompt).not.toContain("\"artifacts\"");
+    expect(run.implementation?.tasks[0]?.summary).toContain("temporary subdirectory");
+    await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+  });
+
+  it("gives a thin fast-effort plan one bounded repair pass", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-fast-repair-"));
+    const repairedPlan = [
+      "Decision: proceed",
+      "Goal: Apply the tiny change.",
+      "Approach: Write one concrete project file.",
+      "Verification: Run the configured test.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Plan the tiny source change.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-repaired",
+              title: "Create app.txt",
+              summary: "Write the requested generated content to app.txt.",
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const command = await createFakeCodex(root, {
+      planningMessages: ["Planning complete. Files: app.txt.", repairedPlan]
+    });
     const bundle = await ensureFixtureProject(root);
     await updateProjectSettings(root, {
       ...bundle.project.settings,
@@ -586,16 +1220,97 @@ process.stdin.on("end", () => {
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
 
-    expect(run.logs.some((line) => /Planning refine pass/.test(line.text))).toBe(false);
+    expect(run.logs.filter((line) => /Planning refine pass/.test(line.text))).toHaveLength(1);
+    expect(run.logs.some((line) => /Planning refine pass 1\/1/.test(line.text))).toBe(true);
   }, 15000);
 
-  it("does not refine a well-formed high-effort plan", async () => {
+  it("refines a functional-only UI plan to include the default product quality bar", async () => {
+    const functionalOnlyPlan = [
+      "Decision: proceed",
+      "Goal: Build the landing page.",
+      "Approach: Add the requested page components.",
+      "Verification: Run npm test.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Plan the landing page.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-landing",
+              title: "Build landing page",
+              summary: "Add the landing page content and navigation.",
+              acceptanceCriteria: ["The page renders."],
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const polishedPlan = [
+      "Decision: proceed",
+      "Goal: Build a polished landing page.",
+      "Approach: Establish the visual hierarchy and responsive component structure.",
+      "Verification: Run npm test and inspect responsive interaction states.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Plan a polished landing page.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-landing",
+              title: "Build polished responsive landing page",
+              summary: "Create the landing page with intentional typography, spacing, accessible interaction states, and a coherent visual hierarchy.",
+              acceptanceCriteria: [
+                "The page renders.",
+                "The layout is responsive and keyboard-accessible.",
+                "Typography, spacing, color, and content form a coherent product presentation."
+              ],
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-ui-quality-"));
+    const command = await createFakeCodex(root, {
+      planningMessages: [functionalOnlyPlan, polishedPlan]
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "fast",
+      promptSummary: "Build a landing page"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(run.logs.some((line) =>
+      line.text.includes("User-facing work lacks a concrete UI/UX quality outcome")
+    )).toBe(true);
+    expect(run.implementation?.tasks[0]?.acceptanceCriteria).toEqual(expect.arrayContaining([
+      expect.stringContaining("responsive"),
+      expect.stringContaining("coherent product presentation")
+    ]));
+  }, 15000);
+
+  it("does not refine a well-formed high-effort plan with bold headings", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-clean-"));
     const planningMessage = [
-      "Decision: proceed",
-      "Goal: Add a generated app text file.",
-      "Approach: Create app.txt from the node plan.",
-      "Verification: npm test.",
+      "**Decision:** proceed",
+      "**Goal:** Add a generated app text file.",
+      "**Approach:** Create app.txt from the node plan.",
+      "**Verification:** npm test.",
       "```json",
       JSON.stringify({
         archicodePatch: {
@@ -636,14 +1351,41 @@ process.stdin.on("end", () => {
     expect(run.logs.some((line) => /Planning refine pass/.test(line.text))).toBe(false);
   }, 15000);
 
-  it("does not refine when high-effort planning asks questions", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-plan-ask-norefine-"));
+  it("refines question-only plans when plan review is automatic", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-auto-plan-question-refine-"));
+    const repairedPlan = [
+      "Decision: proceed",
+      "Goal: Apply the tiny change using reversible assumptions.",
+      "Approach: Write one concrete project file.",
+      "Verification: Run the configured test.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Proceed with a reversible implementation assumption.",
+          runSummary: {
+            assumptions: ["Use the existing project platform."],
+            implementationTasks: [{
+              id: "task-repaired",
+              title: "Create app.txt",
+              summary: "Write the requested generated content to app.txt.",
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
     const command = await createFakeCodex(root, {
-      planningMessage: "Decision: ask_questions\nWhich platform should this target first?"
+      planningMessages: [
+        "Decision: ask_questions\nWhich platform should this target first?",
+        repairedPlan
+      ],
+      capturePrompts: true
     });
     const bundle = await ensureFixtureProject(root);
     await updateProjectSettings(root, {
       ...bundle.project.settings,
+      planningReviewMode: "auto",
       providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
         ? { ...provider, enabled: true, localCommand: command }
         : { ...provider, enabled: false }),
@@ -657,6 +1399,44 @@ process.stdin.on("end", () => {
       promptSummary: "Plan a tiny change"
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(run.logs.filter((line) => /Planning refine pass/.test(line.text))).toHaveLength(1);
+    const promptRecords = (await readFile(path.join(root, ".archicode/runtime/fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; stdin: string });
+    const planningRecords = promptRecords.filter((record) =>
+      !record.coding && record.stdin.includes("mandatory planning phase before coding")
+    );
+    expect(planningRecords.length).toBeGreaterThanOrEqual(2);
+    expect(planningRecords.slice(0, 2).every((record) =>
+      record.stdin.includes("Planning review is automatic") &&
+      record.stdin.includes("Do not choose Decision: ask_questions")
+    )).toBe(true);
+  }, 15000);
+
+  it("accepts a question gate without refinement when plan review is manual", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-manual-plan-question-gate-"));
+    const command = await createFakeCodex(root, {
+      planningMessage: "Decision: ask_questions\nWhich platform should this target first?"
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      planningReviewMode: "manual",
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      effort: "high",
+      promptSummary: "Plan a tiny change"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "awaiting-plan-review");
 
     expect(run.logs.some((line) => /Planning refine pass/.test(line.text))).toBe(false);
   }, 15000);
@@ -733,7 +1513,7 @@ process.stdin.on("end", () => {
 
   it("continues into coding without a second provider-launch approval for workspace-write Codex Local", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-code-no-provider-permission-"));
-    const command = await createFakeCodex(root);
+    const command = await createFakeCodex(root, { capturePrompts: true });
     const bundle = await ensureFixtureProject(root);
     await updateProjectSettings(root, {
       ...bundle.project.settings,
@@ -756,8 +1536,16 @@ process.stdin.on("end", () => {
     });
     const { bundle: completed, run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
     const nodes = completed.flows[0]?.nodes.filter((node) => !node.locked && node.stage !== "draft-approved-production") ?? [];
+    const captured = (await readFile(path.join(root, ".archicode", "runtime", "fake-codex-prompts.log"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { coding: boolean; stdin: string });
+    const codingPrompt = captured.find((item) => item.coding)?.stdin ?? "";
 
     await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
+    expect(codingPrompt).toContain("archicode_project_merge_scaffold");
+    expect(codingPrompt).not.toContain("archicode_console_run_command");
+    expect(codingPrompt).toContain("uses only its configured native sandbox");
     expect(run.permission.decision).toBe("allowed");
     expect(run.permission.reason).toContain("workspace write");
     expect(nodes.every((node) => node.stage === "draft")).toBe(true);
@@ -800,8 +1588,21 @@ process.stdin.on("end", () => {
   previous.push({ args, stdin });
   fs.writeFileSync(${JSON.stringify(argsPath)}, JSON.stringify(previous), "utf8");
   const hasApprovedContext7 = args.some((arg) => String(arg).includes("mcp_servers.context7.command"));
-  const message = hasApprovedContext7
-    ? "Planning complete after approved MCP tool."
+  const coding = stdin.includes("coding phase after an ArchiCode plan artifact");
+  const message = coding
+    ? JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "The documentation-only planning request needs no source edits.",
+          runSummary: {
+            implementationStatus: "complete",
+            notes: "The requested MCP-backed planning check is complete; no project files need to change."
+          },
+          operations: []
+        }
+      })
+    : hasApprovedContext7
+    ? ${JSON.stringify(TEST_IMPLEMENTATION_PLAN)}
     : JSON.stringify({
         archicodeMcpRequest: {
           serverId: "context7",
@@ -904,7 +1705,7 @@ process.stdin.on("end", () => {
   }
   const message = coding
     ? JSON.stringify({ archicodePatch: { schemaVersion: 1, summary: "Bad sidecar", operations: [{ kind: "write-file", path: "extra.txt" }] } })
-    : "Planning complete. Files: app.txt.";
+    : ${JSON.stringify(TEST_IMPLEMENTATION_PLAN)};
   if (outputPath) fs.writeFileSync(outputPath, message, "utf8");
   process.exit(0);
 });
@@ -930,6 +1731,12 @@ process.stdin.on("end", () => {
 
     expect(run.status).not.toBe("awaiting-code-review");
     expect(run.sourceDiffArtifactIds).toHaveLength(1);
+    expect(run.logs.some((entry) =>
+      entry.stream === "stderr" && entry.text.includes("invalid or unsupported coding handoff")
+    )).toBe(false);
+    expect(run.implementation?.checkpoints.some((checkpoint) =>
+      checkpoint.warnings.some((warning) => warning.includes("metadata sidecar was invalid"))
+    )).toBe(true);
     await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated with invalid sidecar");
   });
 
@@ -955,7 +1762,7 @@ process.stdin.on("end", () => {
   if (coding && !hasDecision) fs.unlinkSync(path.join(projectRoot, "keep.custom"));
   const message = coding
     ? JSON.stringify({ archicodePatch: { schemaVersion: 1, summary: "Coding step complete.", runSummary: { implementationStatus: "complete" }, operations: [] } })
-    : "Planning complete.";
+    : ${JSON.stringify(TEST_IMPLEMENTATION_PLAN)};
   if (outputPath) fs.writeFileSync(outputPath, message, "utf8");
   process.exit(0);
 });
@@ -1016,9 +1823,9 @@ process.stdin.on("end", () => {
       providerId: "codex-local",
       promptSummary: "Code and surface failed verification"
     });
-    const { bundle: completed, run } = await waitForRun(root, runId, (item) => item.status === "failed");
+    const { bundle: completed, run } = await waitForRun(root, runId, (item) => item.status === "needs-retry");
 
-    expect(run.phase).toBe("complete");
+    expect(run.phase).toBe("needs-retry");
     expect(run.command).toBeUndefined();
     expect(run.logs.some((line) => line.text.includes("Verification phase started"))).toBe(false);
     expect(run.logs.some((line) => line.text.includes("Targeted verification failed: npm install && npm run test -- --run"))).toBe(true);
@@ -1036,23 +1843,20 @@ process.stdin.on("end", () => {
 
     await expect(readFile(path.join(root, "app.txt"), "utf8")).resolves.toContain("generated from node plan");
     expect(run.sourceDiffArtifactIds.length).toBeGreaterThan(0);
-    expect(run.runInstructions).toContain("Implementation stopped before all planned source tasks completed");
-    expect(run.runInstructions).toContain("npm install");
-    expect(run.runInstructions).toContain("npm run test -- --run");
-    expect(run.runInstructions).toContain("npm run build");
-    expect(run.implementation?.checkpoints.map((checkpoint) => checkpoint.status)).toEqual(["failed", "no-changes"]);
+    expect(run.runInstructions).toContain("Coding exhausted 3 protocol attempts");
+    expect(run.automaticImplementationReplanAttempts).toBeUndefined();
+    expect(run.implementation?.checkpoints.map((checkpoint) => checkpoint.status)).toEqual([
+      "failed",
+      "no-changes",
+      "no-changes",
+      "no-changes"
+    ]);
     expect(run.logs.some((line) => line.text.includes("retrying with tighter guidance"))).toBe(true);
+    expect(run.logs.filter((line) => line.text.includes("Automatic implementation replan")).length).toBe(0);
     expect(run.logs.some((line) => line.text.includes("Automatic debug pass 1/6 continuing in this run"))).toBe(false);
-    expect(run.logs.some((line) => line.text.startsWith("Final status: Implementation stopped before all planned source tasks completed"))).toBe(true);
     const editableNodes = completed.flows[0]?.nodes.filter((node) => !node.locked && node.stage !== "draft-approved-production") ?? [];
     expect(editableNodes.every((node) => node.stage === "draft")).toBe(true);
-    expect(editableNodes.every((node) => node.flags.includes("needs-attention"))).toBe(true);
     expect(editableNodes.every((node) => node.flags.includes("modified-not-built"))).toBe(true);
-    expect(completed.notes.some((note) =>
-      note.kind === "system-note" &&
-      note.body.includes(`Run ${runId} failed`) &&
-      note.body.includes("npm install")
-    )).toBe(true);
   }, 15_000);
 
   it("keeps verification separate from the inferred dev command after verification passes", async () => {
@@ -1093,6 +1897,79 @@ process.stdin.on("end", () => {
     await expect(readFile(path.join(root, "AGENTS.md"), "utf8")).resolves.toContain("ArchiCode graph");
     await expect(readFile(path.join(root, "README.md"), "utf8")).resolves.toContain("npm run test");
   }, 30000);
+
+  it("keeps a recoverable final verification issue active until automatic repair succeeds", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-verification-repair-status-"));
+    await writeFile(path.join(root, "package.json"), JSON.stringify({
+      scripts: {
+        typecheck: "node -e \"process.exit(0)\"",
+        build: "node -e \"const fs=require('fs'); process.exit(fs.existsSync('verification-repaired.txt') ? 0 : 1)\""
+      }
+    }, null, 2));
+    const planningMessage = [
+      "Decision: proceed",
+      "Goal: Create and verify one project file.",
+      "Approach: Write app.txt, then run a light checkpoint before the final build.",
+      "Verification: Run npm run typecheck per checkpoint and npm run build at final verification.",
+      JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Create one file with finite verification.",
+          runSummary: {
+            implementationTasks: [{
+              id: "task-1",
+              title: "Create the requested project file",
+              summary: "Write the requested generated content to app.txt.",
+              relevantFiles: ["app.txt"],
+              lightVerificationCommand: "npm run typecheck",
+              verificationCommand: "npm run build",
+              batchBudget: 1
+            }]
+          },
+          operations: []
+        }
+      })
+    ].join("\n");
+    const command = await createFakeCodex(root, {
+      planningMessage,
+      repairVerificationOnDebug: true,
+      codingMessage: JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: "Created app.txt.",
+          runSummary: {
+            implementationStatus: "complete",
+            sourceAttribution: [{ path: "app.txt", nodeIds: ["node-orchestrator"] }]
+          },
+          operations: []
+        }
+      })
+    });
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "codex-local"
+        ? { ...provider, enabled: true, localCommand: command, localSandbox: "workspace-write" }
+        : { ...provider, enabled: false }),
+      stopOnUnansweredQuestions: false
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "codex-local",
+      promptSummary: "Create a project file and verify it"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(run.origin).toBe("auto-verification-debug");
+    expect(run.automaticVerificationDebugAttempts).toBe(1);
+    expect(run.logs.some((line) => /Automatic repair pass 1\/10/.test(line.text))).toBe(true);
+    expect(run.logs.some((line) => /Pandora|Debugging phase started/.test(line.text))).toBe(false);
+    expect(run.logs.some((line) => /Verification repair phase started/.test(line.text))).toBe(true);
+    expect(run.logs.some((line) => /Automatic repair budget exhausted/.test(line.text))).toBe(false);
+    await expect(readFile(path.join(root, "verification-repaired.txt"), "utf8")).resolves.toContain("repaired");
+  }, 15000);
 
   it("retries a transient verification failure once before escalating", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-transient-verify-"));
@@ -1135,7 +2012,8 @@ process.stdin.on("end", () => {
     // The run succeeded via the transient retry rather than escalating to a debug pass.
     expect(run.logs.some((line) => /transient\/environmental error; retrying/.test(line.text))).toBe(true);
     expect(run.logs.some((line) => line.text.includes("Automatic debug pass"))).toBe(false);
-    await expect(readFile(path.join(root, "retry-marker.txt"), "utf8")).resolves.toContain("1");
+    await expect(readFile(path.join(root, "retry-marker.txt"), "utf8")).rejects.toThrow();
+    expect(run.logs.some((line) => line.text.includes("reverted 1 project-file side effect") && line.text.includes("retry-marker.txt"))).toBe(true);
   }, 30000);
 
   it("retries a cancelled verification run as a verification resume with inherited context", async () => {

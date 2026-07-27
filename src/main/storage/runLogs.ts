@@ -35,6 +35,7 @@ export const runPhasesByStatus: Record<Run["status"], readonly RunPhase[]> = {
   "coding": ["coding"],
   "awaiting-code-review": ["awaiting-code-review"],
   "debugging": ["debugging"],
+  "needs-retry": ["needs-retry"],
   "needs-replan": ["needs-replan"],
   "verifying": ["verifying"],
   "succeeded": ["complete"],

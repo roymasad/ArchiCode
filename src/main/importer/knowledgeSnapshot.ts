@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Flow } from "../../shared/schema";
 import { codeKnowledgeSnapshotSchema, type CodeKnowledgeEdge, type CodeKnowledgeNode, type CodeKnowledgeSnapshot } from "../../shared/codeKnowledge";
@@ -246,7 +246,29 @@ export function buildCodeKnowledgeSnapshot(input: {
 }
 
 export async function writeCodeKnowledgeSnapshot(projectRoot: string, snapshot: CodeKnowledgeSnapshot): Promise<void> {
-  await writeJson(projectStatePath(projectRoot, "runtime", SNAPSHOT_FILE), codeKnowledgeSnapshotSchema.parse(snapshot));
+  const filePaths = snapshot.nodes
+    .filter((node) => node.kind === "file")
+    .map((node) => node.path);
+  const fileHashes: Record<string, string> = {};
+  for (let offset = 0; offset < filePaths.length; offset += 32) {
+    const entries = await Promise.all(filePaths.slice(offset, offset + 32).map(async (filePath) => {
+      const absolute = path.resolve(projectRoot, filePath);
+      const relative = path.relative(path.resolve(projectRoot), absolute);
+      if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+      try {
+        return [filePath, createHash("sha256").update(await readFile(absolute)).digest("hex")] as const;
+      } catch {
+        return null;
+      }
+    }));
+    for (const entry of entries) {
+      if (entry) fileHashes[entry[0]] = entry[1];
+    }
+  }
+  await writeJson(projectStatePath(projectRoot, "runtime", SNAPSHOT_FILE), codeKnowledgeSnapshotSchema.parse({
+    ...snapshot,
+    fileHashes
+  }));
 }
 
 export async function readCodeKnowledgeSnapshot(projectRoot: string): Promise<CodeKnowledgeSnapshot | null> {
@@ -282,4 +304,38 @@ export async function codeKnowledgeSnapshotNeedsRefresh(projectRoot: string, sna
     if (changed.some(Boolean)) return true;
   }
   return false;
+}
+
+export async function codeKnowledgeFileFreshness(
+  projectRoot: string,
+  snapshot: Pick<CodeKnowledgeSnapshot, "fileHashes"> | null,
+  filePaths: string[]
+): Promise<Array<{
+  path: string;
+  currentSha256?: string;
+  cachedSha256?: string;
+  status: "current" | "changed" | "untracked" | "missing";
+}>> {
+  const project = path.resolve(projectRoot);
+  return Promise.all([...new Set(filePaths)].map(async (filePath) => {
+    const absolute = path.resolve(project, filePath);
+    const relative = path.relative(project, absolute);
+    const cachedSha256 = snapshot?.fileHashes?.[filePath];
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      return { path: filePath, cachedSha256, status: "missing" as const };
+    }
+    try {
+      const currentSha256 = createHash("sha256").update(await readFile(absolute)).digest("hex");
+      return {
+        path: filePath,
+        currentSha256,
+        cachedSha256,
+        status: cachedSha256
+          ? cachedSha256 === currentSha256 ? "current" as const : "changed" as const
+          : "untracked" as const
+      };
+    } catch {
+      return { path: filePath, cachedSha256, status: "missing" as const };
+    }
+  }));
 }

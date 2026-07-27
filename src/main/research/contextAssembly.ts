@@ -15,6 +15,7 @@ import { estimateTextTokens } from "../../shared/contextBudget";
 import { compactImplementationScope, implementationScopeAdvisory } from "../../shared/implementationScope";
 import { archicodeCapabilityDigest, archicodeCapabilityVersion, archicodeCurrentProjectOptions } from "../../shared/appCapabilities";
 import { gaiaAgent, pandoraAgent } from "../../shared/agentIdentities";
+import { isRunBlockingProjectChanges } from "../../shared/runStatus";
 import { readProjectConventions } from "../projectConventions";
 import type { ProviderMcpTool } from "../mcp";
 import { listRuntimeServices } from "../storage/runtimeServices";
@@ -54,20 +55,6 @@ export function graphNodeLink(flowId: string, nodeId: string): string {
   return `archicode://node/${encodeURIComponent(flowId)}/${encodeURIComponent(nodeId)}`;
 }
 
-export const ACTIVE_RESEARCH_QUEUE_RUN_STATUSES = new Set<ProjectBundle["runs"][number]["status"]>([
-  "preparing",
-  "queued",
-  "needs-permission",
-  "running",
-  "planning",
-  "awaiting-plan-review",
-  "coding",
-  "awaiting-code-review",
-  "debugging",
-  "needs-replan",
-  "verifying"
-]);
-
 export const RESEARCH_ACTIVE_QUEUE_RUN_LIMIT = 4;
 export const RESEARCH_RECENT_QUEUE_RUN_LIMIT = 4;
 export const RESEARCH_TRACE_RUN_LIMIT = 2;
@@ -75,7 +62,7 @@ export const RESEARCH_ERROR_RUN_LIMIT = 2;
 export const RESEARCH_GRAPH_CHANGE_LIMIT = 32;
 
 export function isActiveResearchQueueRun(run: ProjectBundle["runs"][number]): boolean {
-  return ACTIVE_RESEARCH_QUEUE_RUN_STATUSES.has(run.status) && !run.queueRemovedAt;
+  return isRunBlockingProjectChanges(run);
 }
 
 export function activeResearchGraphLockRuns(bundle: ProjectBundle): ProjectBundle["runs"] {

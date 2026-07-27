@@ -6,10 +6,11 @@ import { useShallow } from "zustand/react/shallow";
 import { llmPatchProposalSchema, type LlmPatchProposal, type LlmUsage, type ProjectBundle, type ProjectSettings, type Run, type RunEvidenceKind } from "@shared/schema";
 import { gaiaAgent, pandoraAgent } from "@shared/agentIdentities";
 import { formatCostUsd, formatTokenCount, llmUsageTotalTokens } from "@shared/llmPricing";
+import { isAutomaticVerificationRepairActive } from "@shared/runStatus";
 import { useArchicodeStore, type RunGuidanceInput } from "../store/useArchicodeStore";
 import { isRunErrorResolved, runFailureDetails, runFailureMessage } from "../utils/runErrors";
 import { runFailureNextStep, runFailureStatusLabel, runFailureTone } from "../utils/runFailureTaxonomy";
-import { latestProviderExplanation, runHasGeneratedPlan, runPlanText, runProgressItems } from "../utils/runProgress";
+import { latestProviderExplanation, runHasGeneratedPlan, runPlanActionLabel, runPlanText, runProgressItems } from "../utils/runProgress";
 import { runStageItems, type RunStageTone } from "../utils/runStages";
 import { isRunBlockingNewChange, verificationOutcome } from "../utils/runStatus";
 import { codexLocalSandboxLabel, localProviderUsageUnavailableDetail } from "../utils/providerProfiles";
@@ -17,7 +18,7 @@ import { matches as chordMatches } from "../utils/keybindings";
 import { explainRunPrompt } from "../utils/explainPrompts";
 import { ContextSizeIndicator } from "./ContextSizeIndicator";
 import { RunReportDialog } from "./RunReportDialog";
-import { Button, EmptyState, IconButton, StatusPill, TextArea, Tooltip } from "./ui";
+import { Button, DialogContent, DialogRoot, EmptyState, IconButton, StatusPill, TextArea, Tooltip } from "./ui";
 
 const queueWidthStoragePrefix = "archicode-run-queue-width";
 const defaultQueueWidth = 290;
@@ -80,7 +81,8 @@ function isActive(run: Run): boolean {
 }
 
 function isDebugRunActive(run: Run): boolean {
-  return run.status === "debugging" || (run.phase === "debugging" && isActive(run));
+  return !isAutomaticVerificationRepairActive(run) &&
+    (run.status === "debugging" || (run.phase === "debugging" && isActive(run)));
 }
 
 function isLiveQueueRun(run: Run): boolean {
@@ -91,7 +93,7 @@ function isLiveQueueRun(run: Run): boolean {
 function statusTone(status: Run["status"]): "neutral" | "accent" | "success" | "warning" | "danger" {
   if (status === "succeeded") return "success";
   if (status === "failed" || status === "cancelled") return "danger";
-  if (status === "needs-permission" || status === "awaiting-plan-review" || status === "awaiting-code-review") return "warning";
+  if (status === "needs-permission" || status === "awaiting-plan-review" || status === "awaiting-code-review" || status === "needs-retry") return "warning";
   if (status === "debugging") return "warning";
   if (status === "preparing" || status === "running" || status === "queued" || status === "planning" || status === "coding" || status === "verifying") return "accent";
   return "neutral";
@@ -128,8 +130,17 @@ function statusLabel(status: Run["status"]): string {
   if (status === "needs-permission") return t("approval");
   if (status === "awaiting-plan-review") return t("plan review");
   if (status === "awaiting-code-review") return t("code review");
+  if (status === "needs-retry") return t("retry");
   if (status === "needs-replan") return t("replan");
   return t(status);
+}
+
+function displayedStatusTone(run: Run): ReturnType<typeof statusTone> {
+  return isAutomaticVerificationRepairActive(run) ? "accent" : statusTone(run.status);
+}
+
+function displayedStatusLabel(run: Run): string {
+  return isAutomaticVerificationRepairActive(run) ? t("repairing") : statusLabel(run.status);
 }
 
 function implementationFallbackReason(run: Run): string | null {
@@ -159,7 +170,9 @@ function runHeadline(run: Run, openQuestionCount = 0, runs: Run[] = []): string 
   if (run.status === "awaiting-code-review") return run.sourceDiffArtifactIds.length ? t("Source changes ready for review") : t("Code review needs source changes");
   if (run.status === "planning") return t("Planning the change");
   if (run.status === "coding") return t("Applying the change");
+  if (isAutomaticVerificationRepairActive(run)) return t("Repairing a verification issue");
   if (run.status === "debugging") return t("Debugging the failure");
+  if (run.status === "needs-retry") return t("Needs retry");
   if (run.status === "needs-replan") return t("Needs replanning");
   if (run.status === "verifying") return t("Verifying the change");
   if (run.status === "queued") return t("Waiting in queue");
@@ -170,6 +183,7 @@ function runHeadline(run: Run, openQuestionCount = 0, runs: Run[] = []): string 
 }
 
 function activeRunAgentTitle(run: Run): string | null {
+  if (isAutomaticVerificationRepairActive(run)) return gaiaAgent.title;
   if (run.status === "debugging" || run.phase === "debugging") return pandoraAgent.title;
   if (run.purpose === "run-discovery") return null;
   if (run.status === "planning" || run.status === "coding" || run.phase === "planning" || run.phase === "coding") return gaiaAgent.title;
@@ -203,7 +217,11 @@ function runSummary(run: Run, runs: Run[] = []): string {
       ? t("Review the generated source changes, then approve the run to continue verification.")
       : t("No source-change artifact was recorded for this manual code review. Reject with guidance or cancel this run.");
   }
+  if (run.status === "needs-retry") return run.runInstructions ?? "Coding could not complete the current todo. Retry from the last valid checkpoint.";
   if (run.status === "needs-replan") return run.runInstructions ?? "Coding found a planning gap. Retry to replan from the captured blocker context.";
+  if (isAutomaticVerificationRepairActive(run)) {
+    return run.runInstructions ?? "Verification found an issue. ArchiCode is applying a repair and will verify again.";
+  }
   const fallbackSummary = implementationFallbackSummary(run);
   if (fallbackSummary && (run.status === "coding" || run.status === "debugging" || run.status === "verifying" || run.status === "succeeded" || run.status === "failed" || run.status === "cancelled")) return fallbackSummary;
   if ((run.status === "succeeded" || run.status === "cancelled") && run.runInstructions) return run.runInstructions;
@@ -405,7 +423,9 @@ function workflowTitle(run: Run, openQuestionCount = 0, runs: Run[] = []): strin
   if (run.status === "planning") return t("Planning");
   if (implementationFallbackReason(run) && run.status === "succeeded") return t("Completed with planning fallback");
   if (run.status === "coding") return t("Coding");
+  if (isAutomaticVerificationRepairActive(run)) return t("Repairing");
   if (run.status === "debugging") return t("Debugging");
+  if (run.status === "needs-retry") return t("Needs retry");
   if (run.status === "needs-replan") return t("Needs replan");
   if (run.status === "verifying") return t("Verifying");
   if (hasProblemNoSourceChanges(run)) return t("No code changes");
@@ -436,9 +456,13 @@ function workflowSummary(run: Run, openQuestionCount = 0, runs: Run[] = []): str
   }
   if (run.status === "preparing") return "ArchiCode is collecting context and preparing the run artifact.";
   if (run.status === "planning") return "The provider is preparing the implementation plan. Open Trace for full text.";
+  if (isAutomaticVerificationRepairActive(run)) {
+    return "Verification found an issue. ArchiCode is applying a repair and will verify again; technical evidence remains available in Trace.";
+  }
   const fallbackSummary = implementationFallbackSummary(run);
   if (fallbackSummary && (run.status === "coding" || run.status === "debugging" || run.status === "verifying" || run.status === "succeeded" || run.status === "failed" || run.status === "cancelled")) return fallbackSummary;
   if (run.status === "coding" || run.status === "debugging") return "The provider is editing files. Progress appears here; full output is in Trace.";
+  if (run.status === "needs-retry") return "Coding could not complete the current todo. Retry will preserve the full plan and verified checkpoints, then retry only this todo with a smaller coding context.";
   if (run.status === "needs-replan") return "Coding found that the plan is incomplete or wrong. Retry to send the blocker back through planning, or cancel this run.";
   if (run.status === "verifying") return "Verification is running against the generated change.";
   if (hasProblemNoSourceChanges(run)) {
@@ -466,7 +490,7 @@ function workflowTone(run: Run, runs: Run[] = []): RunStageTone {
   if (failure) return runFailureTone(failure.classification);
   if (implementationFallbackReason(run)) return "warning";
   if (run.status === "failed" || run.status === "cancelled" || hasProblemNoSourceChanges(run)) return "danger";
-  if (run.status === "needs-permission" || run.status === "awaiting-plan-review" || run.status === "awaiting-code-review") return "warning";
+  if (run.status === "needs-permission" || run.status === "awaiting-plan-review" || run.status === "awaiting-code-review" || run.status === "needs-retry") return "warning";
   if (run.status === "succeeded") return "success";
   if (isActive(run)) return "accent";
   return "neutral";
@@ -504,8 +528,8 @@ function rejectTooltip(run: Run): string {
 
 function cancelTooltip(run: Run): string {
   return run.status === "awaiting-code-review" || run.status === "awaiting-plan-review" || run.status === "needs-permission"
-    ? "Stop the run without recording a review rejection."
-    : "Stop this run.";
+    ? "Confirm stopping the run without recording a review rejection."
+    : "Confirm stopping this run.";
 }
 
 function graphReviewTooltip(count: number): string {
@@ -563,6 +587,8 @@ export function RunConsole() {
   const [guidanceEvidence, setGuidanceEvidence] = useState<RunEvidenceKind[]>([]);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
+  const [cancelConfirmationRunId, setCancelConfirmationRunId] = useState<string | null>(null);
+  const [cancelBusy, setCancelBusy] = useState(false);
   const [reportRunId, setReportRunId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [queueWidth, setQueueWidth] = useState(() => readStoredQueueWidth(rootPath));
@@ -586,6 +612,7 @@ export function RunConsole() {
   const selectedPlanText = selected ? runPlanText(selected, bundle?.artifacts ?? []) : null;
   const selectedPromptText = selected ? runSummary(selected, runs) : null;
   const selectedHasGeneratedPlan = selected ? runHasGeneratedPlan(selected, bundle?.artifacts ?? []) : false;
+  const selectedPlanActionLabel = selected ? runPlanActionLabel(selected, selectedHasGeneratedPlan) : "Open Prompt";
   const progressItems = selected ? runProgressItems(selected, 7) : [];
   const stageItems = selected
     ? runStageItems(selected, {
@@ -595,6 +622,9 @@ export function RunConsole() {
     : [];
   const selectedImplementationCounter = selected ? implementationCounter(selected) : null;
   const selectedSubject = selected ? runSubject(bundle, selected) : "";
+  const cancelConfirmationRun = cancelConfirmationRunId
+    ? runs.find((run) => run.id === cancelConfirmationRunId) ?? null
+    : null;
   const reportRun = reportRunId ? runs.find((run) => run.id === reportRunId) ?? null : null;
   const selectedContextIndicator = selected ? runContextIndicator(selected) : null;
   const selectedProvider = selected
@@ -622,12 +652,33 @@ export function RunConsole() {
       : { type: "flow" as const, flowId: selected.flowId };
     void startScopedResearchChat(scope, explainRunPrompt(selected));
   };
+  const requestCancelRun = (runId: string) => {
+    setCancelBusy(false);
+    setCancelConfirmationRunId(runId);
+  };
+  const confirmCancelRun = async () => {
+    if (!cancelConfirmationRunId || cancelBusy) return;
+    setCancelBusy(true);
+    try {
+      await cancelRun(cancelConfirmationRunId);
+      setCancelConfirmationRunId(null);
+    } finally {
+      setCancelBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!hasLiveQueueTimer) return undefined;
     const interval = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(interval);
   }, [hasLiveQueueTimer]);
+
+  useEffect(() => {
+    if (cancelConfirmationRunId && (!cancelConfirmationRun || !isActive(cancelConfirmationRun))) {
+      setCancelConfirmationRunId(null);
+      setCancelBusy(false);
+    }
+  }, [cancelConfirmationRun, cancelConfirmationRunId]);
 
   useEffect(() => {
     setQueueWidth(readStoredQueueWidth(rootPath));
@@ -826,7 +877,7 @@ export function RunConsole() {
                   type="button"
                   className={[
                     run.id === selected?.id ? "is-active" : "",
-                    isLiveQueueRun(run) ? `is-live-run is-live-run-${statusTone(run.status)}` : "",
+                    isLiveQueueRun(run) ? `is-live-run is-live-run-${displayedStatusTone(run)}` : "",
                     isDebugRunActive(run) ? "is-debugging-run" : ""
                   ].filter(Boolean).join(" ")}
                   onClick={() => selectRun(run.id)}
@@ -840,8 +891,8 @@ export function RunConsole() {
                       <span className="run-queue-live-pulse run-queue-live-pulse-left" />
                     </span>
                   ) : null}
-                  <StatusPill tone={errorResolved ? "neutral" : failure ? runFailureTone(failure.classification) : noSourceChanges ? "danger" : planningFallback ? "warning" : statusTone(run.status)}>
-                    {errorResolved ? t("resolved") : failure ? runFailureStatusLabel(failure.classification) : noSourceChanges ? t("no changes") : planningFallback ? t("fallback") : statusLabel(run.status)}
+                  <StatusPill tone={errorResolved ? "neutral" : failure ? runFailureTone(failure.classification) : noSourceChanges ? "danger" : planningFallback ? "warning" : displayedStatusTone(run)}>
+                    {errorResolved ? t("resolved") : failure ? runFailureStatusLabel(failure.classification) : noSourceChanges ? t("no changes") : planningFallback ? t("fallback") : displayedStatusLabel(run)}
                   </StatusPill>
                   <small>{queueSummary}</small>
                   <span className="run-queue-duration" title={isActive(run) ? t("Elapsed run time") : t("Final run time")}>{elapsed}</span>
@@ -917,7 +968,7 @@ export function RunConsole() {
                       </Tooltip>
                     ) : null}
                     <Tooltip content={cancelTooltip(selected)}>
-                      <Button type="button" title={cancelTooltip(selected)} onClick={() => cancelRun(selected.id)}>
+                      <Button type="button" title={cancelTooltip(selected)} onClick={() => requestCancelRun(selected.id)}>
                         <PauseCircle size={16} />
                         <span>{t("Cancel")}</span>
                       </Button>
@@ -955,7 +1006,7 @@ export function RunConsole() {
                       </Button>
                     </Tooltip>
                     <Tooltip content={cancelTooltip(selected)}>
-                      <Button type="button" title={cancelTooltip(selected)} onClick={() => cancelRun(selected.id)}>
+                      <Button type="button" title={cancelTooltip(selected)} onClick={() => requestCancelRun(selected.id)}>
                         <PauseCircle size={16} />
                         <span>{t("Cancel")}</span>
                       </Button>
@@ -973,7 +1024,7 @@ export function RunConsole() {
                   </>
                 ) : null}
                 {isActive(selected) && !selectedNeedsAction ? (
-                  <Button type="button" onClick={() => cancelRun(selected.id)}>
+                  <Button type="button" onClick={() => requestCancelRun(selected.id)}>
                     <PauseCircle size={16} />
                     <span>{t("Cancel")}</span>
                   </Button>
@@ -1032,7 +1083,7 @@ export function RunConsole() {
                     type="button"
                     onClick={openPlanTab}
                   >
-                    <span>{selectedHasGeneratedPlan ? t("Open Plan") : t("Open Prompt")}</span>
+                    <span>{t(selectedPlanActionLabel)}</span>
                   </Button>
                 ) : null}
                 {selected.sourceDiffArtifactIds.length ? (
@@ -1178,6 +1229,36 @@ export function RunConsole() {
           </>
         </div>
       ) : null}
+
+      <DialogRoot
+        open={Boolean(cancelConfirmationRun)}
+        onOpenChange={(open) => {
+          if (!open && !cancelBusy) setCancelConfirmationRunId(null);
+        }}
+      >
+        {cancelConfirmationRun ? (
+          <DialogContent
+            title={t("Stop this run?")}
+            description={t("The active provider and this run will be stopped.")}
+          >
+            <div className="confirm-summary">
+              <div className="confirm-summary-grid">
+                <span><b>{t("Effect")}</b>{t("Planning, coding, debugging, or verification still in progress will stop.")}</span>
+                <span><b>{t("Warning")}</b>{t("Source changes already written to the project will remain.")}</span>
+              </div>
+            </div>
+            <div className="dialog-actions">
+              <Button type="button" variant="danger" disabled={cancelBusy} onClick={() => void confirmCancelRun()}>
+                <PauseCircle size={16} />
+                <span>{t("Cancel run")}</span>
+              </Button>
+              <Button type="button" disabled={cancelBusy} onClick={() => setCancelConfirmationRunId(null)}>
+                {t("Keep running")}
+              </Button>
+            </div>
+          </DialogContent>
+        ) : null}
+      </DialogRoot>
 
       <RunReportDialog
         open={Boolean(reportRun)}

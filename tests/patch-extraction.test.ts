@@ -247,6 +247,44 @@ Thanks.`;
     });
   });
 
+  it("repairs null optional planning task fields from weaker model handoffs", () => {
+    const output = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        runId: "stale-run-id",
+        summary: "Plan a sequence of small implementation checkpoints.",
+        runSummary: {
+          implementationTasks: [
+            {
+              id: "task-1",
+              title: "Scaffold the app",
+              summary: "Create the initial application scaffold.",
+              verificationCommand: null,
+              lightVerificationCommand: "npm run typecheck",
+              batchBudget: 1
+            }
+          ]
+        },
+        operations: []
+      }
+    });
+
+    const result = extractArchicodePatch(output, "run-current");
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.proposal?.runId).toBe("run-current");
+    expect(result.proposal?.runSummary?.implementationTasks).toEqual([{
+      id: "task-1",
+      title: "Scaffold the app",
+      summary: "Create the initial application scaffold.",
+      acceptanceCriteria: [],
+      relevantFiles: [],
+      dependencies: [],
+      lightVerificationCommand: "npm run typecheck",
+      batchBudget: 1
+    }]);
+  });
+
   it("keeps coding handoffs source-only and quarantines non-source metadata", () => {
     const output = JSON.stringify({
       archicodePatch: {
@@ -378,6 +416,39 @@ Thanks.`;
     expect(result.proposal?.runSummary?.implementationStatus).toBe("complete");
     expect(result.proposal?.operations).toHaveLength(0);
     expect(result.errors).toHaveLength(0);
+  });
+
+  it("lifts a direct-write summary alias without losing source attribution", () => {
+    const output = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        runSummary: {
+          implementationStatus: "complete",
+          summary: "Implemented the polished landing page.",
+          sourceAttribution: [
+            { path: "src/views/LandingView.vue", nodeIds: ["node-landing"] },
+            { path: "src/styles.css", nodeIds: ["node-landing", "node-design-system"] }
+          ]
+        },
+        operations: []
+      }
+    });
+
+    const result = extractArchicodePatch(output, "run-direct-summary-alias", { phase: "coding" });
+
+    expect(result.errors).toHaveLength(0);
+    expect(result.proposal).toMatchObject({
+      runId: "run-direct-summary-alias",
+      summary: "Implemented the polished landing page.",
+      runSummary: {
+        implementationStatus: "complete",
+        sourceAttribution: [
+          { path: "src/views/LandingView.vue", nodeIds: ["node-landing"] },
+          { path: "src/styles.css", nodeIds: ["node-landing", "node-design-system"] }
+        ]
+      },
+      operations: []
+    });
   });
 });
 

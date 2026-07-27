@@ -48,6 +48,10 @@ import { providerHasCompletedCapabilityCheck, providerImageInputSupportStatus } 
 import { researchPersonalities, type GlobalResearchPersonality, type GlobalResearchVerbosity } from "@shared/researchPersonality";
 import { runtimeInsight } from "@shared/runtimeInsights";
 import { stripAnsiEscapes } from "@shared/terminalText";
+import {
+  runtimeUrlFromText,
+  runtimeUrlPattern
+} from "@shared/runtimeUrl";
 import { useArchicodeStore, type ProjectSettingsTab } from "../store/useArchicodeStore";
 import { runFailureMessage } from "../utils/runErrors";
 import { isRunBlockingNewChange } from "../utils/runStatus";
@@ -427,7 +431,7 @@ export const speechLanguageAliases: Record<string, string> = {
   it: "italian"
 };
 
-export const runtimeUrlPattern = /(https?:\/\/[^\s"'<>),]+)/g;
+export { runtimeUrlPattern };
 
 export function providerSupportsImages(provider: ProjectSettings["providers"][number] | undefined): boolean {
   if (!provider || provider.kind === "offline-manual") return false;
@@ -449,8 +453,7 @@ export function runtimeCwdLabel(cwd: string | undefined): string {
 }
 
 export function extractRuntimeUrl(text: string): string | null {
-  const match = stripAnsiEscapes(text).match(runtimeUrlPattern);
-  return match?.[1]?.replace(/[.,;]+$/, "") ?? null;
+  return runtimeUrlFromText(text) ?? null;
 }
 
 export function runtimePrimaryUrl(service: RuntimeService): string | null {

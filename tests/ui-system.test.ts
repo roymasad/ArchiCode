@@ -119,6 +119,14 @@ describe("renderer UI system", () => {
     expect(debugTrigger).toContain("disabled={!bundle || runChangeBlocked}");
   });
 
+  it("keeps Run disabled until completed-run target reconciliation reaches the renderer", () => {
+    const toolbar = readProjectToolbarSource();
+
+    expect(toolbar).toContain("runTargetRefreshPendingRunIds");
+    expect(toolbar).toContain("Finalizing runtime targets from the completed run.");
+    expect(toolbar).toContain("disabled={!bundle || runChangeBlocked || runTargetsRefreshing}");
+  });
+
   it("keeps renderer store subscriptions selector-scoped", () => {
     const rendererRoot = resolve(repoRoot, "src/renderer/src");
     const offenders = sourceFilesUnder(rendererRoot)
@@ -956,6 +964,7 @@ describe("renderer UI system", () => {
     const artifacts = readFileSync(resolve(repoRoot, "src/renderer/src/components/ArtifactBrowser.tsx"), "utf8");
     const store = readStoreSource();
     const runStages = readFileSync(resolve(repoRoot, "src/renderer/src/utils/runStages.ts"), "utf8");
+    const runProgress = readFileSync(resolve(repoRoot, "src/renderer/src/utils/runProgress.ts"), "utf8");
     const storage = readFileSync(resolve(repoRoot, "src/main/storage/runEngine.ts"), "utf8");
     const css = readFileSync(resolve(repoRoot, "src/renderer/src/styles/app.css"), "utf8");
 
@@ -970,10 +979,12 @@ describe("renderer UI system", () => {
     expect(trace).toContain("const showStatusPill = !hasStoredClear || visibleLogs.length > 0;");
     expect(toolbar).toContain("runChangeBlocked");
     expect(toolbar).toContain("Run App");
-    expect(consolePanel).toContain("Open Plan");
-    expect(consolePanel).toContain("Open Prompt");
+    expect(runProgress).toContain('"Open Plan"');
+    expect(runProgress).toContain('"Open Draft Plan"');
+    expect(runProgress).toContain('"Open Prompt"');
     expect(consolePanel).toContain("selected.planArtifactIds.length");
-    expect(consolePanel).toContain('selectedHasGeneratedPlan ? t("Open Plan") : t("Open Prompt")');
+    expect(consolePanel).toContain("runPlanActionLabel(selected, selectedHasGeneratedPlan)");
+    expect(consolePanel).toContain("t(selectedPlanActionLabel)");
     expect(consolePanel).toContain('selected.status === "awaiting-plan-review" && !selectedOpenQuestionCount');
     expect(consolePanel).toContain("run-review-document");
     expect(consolePanel).toContain("Plan awaiting approval");
@@ -1480,6 +1491,32 @@ describe("renderer UI system", () => {
     expect(inspector).toContain("setTypeDraft(trimmed);");
   });
 
+  it("keeps title and description typing local until blur instead of racing project saves", () => {
+    const inspector = readFileSync(resolve(repoRoot, "src/renderer/src/components/NodeInspector.tsx"), "utf8");
+
+    expect(inspector).toContain('const [titleDraft, setTitleDraft] = useState("");');
+    expect(inspector).toContain('const [descriptionDraft, setDescriptionDraft] = useState("");');
+    expect(inspector).toContain("onChange={(event) => setTitleDraft(event.target.value)}");
+    expect(inspector).toContain("onChange={(event) => setDescriptionDraft(event.target.value)}");
+    expect(inspector).not.toContain("onChange={(event) => updateNodeKeepingDetailsScroll({ id: node.id, title: event.target.value })}");
+    expect(inspector).not.toContain("onChange={(event) => updateNodeKeepingDetailsScroll({ id: node.id, description: event.target.value })}");
+  });
+
+  it("defers the remaining freeform property inputs instead of persisting every keystroke", () => {
+    const inspector = readNodeInspectorSource();
+
+    expect(inspector).toContain('const [edgeLabelDraft, setEdgeLabelDraft] = useState("");');
+    expect(inspector).toContain("onChange={(event) => setEdgeLabelDraft(event.target.value)}");
+    expect(inspector).not.toContain("onChange={(event) => updateSelectedEdge(event.target.value)}");
+    expect(inspector).toContain("function CustomPropertyWidget(");
+    expect(inspector).toContain("onBlur={(event) => commit(event.currentTarget.value)}");
+    expect(inspector).not.toContain("onChange={(event) => onChange(event.target.value)}");
+    expect(inspector).toContain("export function DraftNumberInput(");
+    expect(inspector).toContain("onBlur={() => void commit()}");
+    expect(inspector).not.toContain('onChange={(event) => updateNodeSize("width", event.target.valueAsNumber)}');
+    expect(inspector).not.toContain('onChange={(event) => updateSelectedNodeSize("width", event.target.valueAsNumber)}');
+  });
+
   it("reveals and scrolls to the active file-preview path in the file tree", () => {
     const browser = readFileSync(resolve(repoRoot, "src/renderer/src/components/ProjectFileBrowser.tsx"), "utf8");
     const filesSlice = readFileSync(resolve(repoRoot, "src/renderer/src/store/gitFilesSlice.ts"), "utf8");
@@ -1590,6 +1627,19 @@ describe("renderer UI system", () => {
     expect(toolbar).toContain('title={t("Clean this layout?")}');
     expect(toolbar).toContain("Existing node positions will be overwritten. You can undo this layout change with Cmd/Ctrl+Z.");
     expect(toolbar).toContain("setCleanLayoutConfirmOpen(false);\n                void autoLayout();");
+  });
+
+  it("requires custom confirmation before cancelling an active run", () => {
+    const runConsole = readFileSync(resolve(repoRoot, "src/renderer/src/components/RunConsole.tsx"), "utf8");
+
+    expect(runConsole.match(/onClick=\{\(\) => requestCancelRun\(selected\.id\)\}/g)).toHaveLength(3);
+    expect(runConsole).not.toContain("onClick={() => cancelRun(selected.id)}");
+    expect(runConsole).toContain("DialogRoot");
+    expect(runConsole).toContain('title={t("Stop this run?")}');
+    expect(runConsole).toContain("Source changes already written to the project will remain.");
+    expect(runConsole).toContain("await cancelRun(cancelConfirmationRunId);");
+    expect(runConsole).toContain('<span>{t("Cancel run")}</span>');
+    expect(runConsole).toContain('{t("Keep running")}');
   });
 
   it("explains that all existing agent instruction files are loaded", () => {
@@ -1965,6 +2015,17 @@ describe("renderer UI system", () => {
     expect(css).toContain(".node-context-badge.tone-warning");
   });
 
+  it("waits for one second of pointer inactivity before showing a canvas node tooltip", () => {
+    const nodeCard = readFileSync(resolve(repoRoot, "src/renderer/src/components/ArchicodeNodeCard.tsx"), "utf8");
+
+    expect(nodeCard).toContain("nodeTooltipInactivityDelayMs = 1_000");
+    expect(nodeCard).toContain("onPointerMove={scheduleNodeTooltip}");
+    expect(nodeCard).toContain("clearTimeout(nodeTooltipDelayRef.current)");
+    expect(nodeCard).toContain("if (nodeTooltipPointerInsideRef.current) setNodeTooltipOpen(true)");
+    expect(nodeCard).toContain("open={nodeTooltipOpen}");
+    expect(nodeCard).not.toContain("<strong title={node.title}>");
+  });
+
   it("supports root-flow creation, Git URL onboarding, scope breadcrumbs, and node color accents", () => {
     const sidebar = readFileSync(resolve(repoRoot, "src/renderer/src/components/ProjectSidebar.tsx"), "utf8");
     const canvas = readFileSync(resolve(repoRoot, "src/renderer/src/components/FlowCanvas.tsx"), "utf8");
@@ -2040,6 +2101,9 @@ describe("renderer UI system", () => {
     expect(panel).toContain("openExternalMarkdownHref");
     expect(panel).toContain("PopoverTrigger asChild");
     expect(panel).toContain("research-memory-popover");
+    expect(panel).toContain('className="research-memory-summary"');
+    expect(panel).toContain("MemoryLinkList");
+    expect(panel).toContain("openExternalMarkdownHref(item.url)");
     expect(panel).toContain("if (!notes.length && !error) return null;");
     expect(panel).toContain("research-status-cluster");
     expect(panel).toContain("ResearchWorkCapsule");
@@ -2064,6 +2128,8 @@ describe("renderer UI system", () => {
     expect(css).toContain(".research-memory-panel");
     expect(memoryCapsuleStyles).toContain("border: 1px solid transparent;");
     expect(css).toContain(".research-memory-popover");
+    expect(css).toContain(".research-memory-summary");
+    expect(css).toContain("white-space: pre-wrap;");
     expect(css).toContain(".research-work-capsule");
     expect(css).toContain(".research-work-capsule > svg");
     expect(css).toContain(".research-background-tooltip-activity");

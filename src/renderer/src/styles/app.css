@@ -13340,6 +13340,10 @@ button.activity-maintenance-indicator {
   color: var(--text);
 }
 
+.research-memory-summary {
+  white-space: pre-wrap;
+}
+
 .research-memory-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -13368,6 +13372,14 @@ button.activity-maintenance-indicator {
   font-size: var(--text-sm);
   line-height: 1.35;
   overflow-wrap: anywhere;
+}
+
+.research-memory-list a {
+  color: var(--accent);
+}
+
+.research-memory-list li small {
+  color: var(--muted);
 }
 
 .research-memory-error {

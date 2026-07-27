@@ -1,21 +1,8 @@
 import type { Run } from "@shared/schema";
-
-const blockingRunStatuses = new Set<Run["status"]>([
-  "preparing",
-  "queued",
-  "needs-permission",
-  "running",
-  "planning",
-  "awaiting-plan-review",
-  "coding",
-  "awaiting-code-review",
-  "debugging",
-  "needs-replan",
-  "verifying"
-]);
+import { isRunBlockingProjectChanges } from "@shared/runStatus";
 
 export function isRunBlockingNewChange(run: Run): boolean {
-  return blockingRunStatuses.has(run.status);
+  return isRunBlockingProjectChanges(run);
 }
 
 export function latestVerificationExitCode(run: Run): number | "unknown" | null {

@@ -63,6 +63,7 @@ export const runPhaseSchema = z.enum([
   "coding",
   "awaiting-code-review",
   "debugging",
+  "needs-retry",
   "needs-replan",
   "verifying",
   "complete"
@@ -77,6 +78,7 @@ export const runStatusSchema = z.enum([
   "coding",
   "awaiting-code-review",
   "debugging",
+  "needs-retry",
   "needs-replan",
   "verifying",
   "succeeded",
@@ -794,13 +796,13 @@ export const phaseModelPolicySchema = z.object({
 });
 
 export const phaseModelPoliciesSchema = z.object({
-  planning: phaseModelPolicySchema.default({ temperature: 0.2, reasoningMode: "high", maxOutputTokens: 16000 }),
-  coding: phaseModelPolicySchema.default({ temperature: 0.1, reasoningMode: "medium", maxOutputTokens: 64000 }),
-  debugging: phaseModelPolicySchema.default({ temperature: 0.0, reasoningMode: "high", maxOutputTokens: 32000 }),
-  review: phaseModelPolicySchema.default({ temperature: 0.1, reasoningMode: "medium", maxOutputTokens: 12000 }),
-  verifying: phaseModelPolicySchema.default({ temperature: 0.0, reasoningMode: "low", maxOutputTokens: 4000 }),
-  summarizing: phaseModelPolicySchema.default({ temperature: 0.1, reasoningMode: "low", maxOutputTokens: 8000 }),
-  brainstorming: phaseModelPolicySchema.default({ temperature: 0.6, reasoningMode: "medium", maxOutputTokens: 24000 })
+  planning: phaseModelPolicySchema.default({ reasoningMode: "high", maxOutputTokens: 16000 }),
+  coding: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 64000 }),
+  debugging: phaseModelPolicySchema.default({ reasoningMode: "high", maxOutputTokens: 32000 }),
+  review: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 12000 }),
+  verifying: phaseModelPolicySchema.default({ reasoningMode: "low", maxOutputTokens: 4000 }),
+  summarizing: phaseModelPolicySchema.default({ reasoningMode: "low", maxOutputTokens: 8000 }),
+  brainstorming: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 24000 })
 });
 
 export const defaultPhaseModelPolicies = phaseModelPoliciesSchema.parse({});
@@ -810,10 +812,10 @@ export const subagentModelProfileSchema = z.enum(["picasso", "sherlock", "solomo
 export const subagentModelPoliciesSchema = z.object({
   // Match the previous shared Research policy by default. These become
   // independent only when the user customizes a subagent card.
-  picasso: phaseModelPolicySchema.default({ temperature: 0.6, reasoningMode: "medium", maxOutputTokens: 32000 }),
-  sherlock: phaseModelPolicySchema.default({ temperature: 0.6, reasoningMode: "high", maxOutputTokens: 32000 }),
-  solomon: phaseModelPolicySchema.default({ temperature: 0.6, reasoningMode: "medium", maxOutputTokens: 32000 }),
-  delphi: phaseModelPolicySchema.default({ temperature: 0.1, reasoningMode: "high", maxOutputTokens: 32000 })
+  picasso: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 32000 }),
+  sherlock: phaseModelPolicySchema.default({ reasoningMode: "high", maxOutputTokens: 32000 }),
+  solomon: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 32000 }),
+  delphi: phaseModelPolicySchema.default({ reasoningMode: "high", maxOutputTokens: 32000 })
 });
 
 export const defaultSubagentModelPolicies = subagentModelPoliciesSchema.parse({});
@@ -963,6 +965,7 @@ export const runTargetProfileSchema = z.object({
   notReadyPattern: z.string().optional(),
   readyTargetPattern: z.string().optional(),
   runtimeReadyPattern: z.string().optional(),
+  diagnosticUrlPatterns: z.array(z.string()).max(32).optional(),
   diagnosticCommands: z.array(z.string()).default([]),
   recoveryCommands: z.array(z.string()).default([]),
   retryAfterRecovery: z.boolean().default(true),
@@ -1021,6 +1024,19 @@ export const runScopeSchema = z.object({
   label: z.string().optional()
 }).default({ kind: "flow", nodeIds: [] });
 
+export const runSourceBaselineSchema = z.object({
+  version: z.literal(1),
+  capturedAt: z.string().datetime(),
+  fingerprint: z.string().min(1),
+  fileCount: z.number().int().nonnegative(),
+  git: z.object({
+    repoRoot: z.string(),
+    headCommit: z.string().min(1),
+    treeHash: z.string().min(1).optional(),
+    branch: z.string().optional()
+  }).optional()
+});
+
 const normalizeLegacyEffort = (value: unknown): unknown => value === "normal" ? "high" : value;
 export const runEffortSchema = z.preprocess(normalizeLegacyEffort, z.enum(["high", "fast", "auto"])).default("high");
 export const implementationEffortSelectionSchema = z.preprocess(normalizeLegacyEffort, z.enum(["high", "fast"]));
@@ -1055,7 +1071,15 @@ export const runImplementationCheckpointSchema = z.object({
     exitCode: z.number().int().nullable(),
     passed: z.boolean(),
     summary: z.string(),
-    logArtifactId: z.string().optional()
+    logArtifactId: z.string().optional(),
+    outputFingerprint: z.string().optional()
+  }).optional(),
+  review: z.object({
+    decision: z.enum(["accept", "fix", "redo"]),
+    summary: z.string(),
+    repairInstructions: z.string().optional(),
+    artifactId: z.string().optional(),
+    reviewedAt: z.string()
   }).optional(),
   warnings: z.array(z.string()).default([]),
   quarantinedOperationsCount: z.number().int().nonnegative().default(0),
@@ -1067,6 +1091,17 @@ export const runImplementationTaskSchema = z.object({
   id: z.string(),
   title: z.string(),
   summary: z.string().optional(),
+  acceptanceCriteria: z.array(z.string()).optional(),
+  relevantFiles: z.array(z.string()).optional(),
+  dependencies: z.array(z.string()).optional(),
+  parentTaskId: z.string().optional(),
+  recoveryDepth: z.number().int().nonnegative().optional(),
+  subdivision: z.object({
+    reason: z.string(),
+    childTaskIds: z.array(z.string()).min(2),
+    recoveryAttempt: z.number().int().positive(),
+    createdAt: z.string().datetime()
+  }).optional(),
   status: z.enum(["todo", "doing", "done", "blocked"]).default("todo"),
   verificationCommand: z.string().optional(),
   lightVerificationCommand: z.string().optional(),
@@ -1075,6 +1110,8 @@ export const runImplementationTaskSchema = z.object({
 
 export const runImplementationStateSchema = z.object({
   currentBatch: z.number().int().nonnegative().default(0),
+  // Legacy field name: this is the current renewable progress horizon, not an
+  // execution ceiling. Productive checkpoints extend it as needed.
   maxBatches: z.number().int().positive().default(6),
   currentTaskId: z.string().optional(),
   tasks: z.array(runImplementationTaskSchema).default([]),
@@ -1084,6 +1121,12 @@ export const runImplementationStateSchema = z.object({
     reason: z.string(),
     suggestedQuestions: z.array(z.string()).default([])
   }).optional(),
+  needsRetry: z.object({
+    reason: z.string(),
+    taskId: z.string().optional(),
+    recoveryPhase: z.enum(["coding", "step-review"]).default("coding")
+  }).optional(),
+  stepGuidance: z.string().optional(),
   summary: z.string().optional(),
   checkpoints: z.array(runImplementationCheckpointSchema).default([])
 });
@@ -1264,6 +1307,15 @@ export const runSchema = z.object({
   // Automatic verification repairs stay within the originating run. This
   // counter limits that in-place recovery loop without creating child runs.
   automaticVerificationDebugAttempts: z.number().int().nonnegative().optional(),
+  // Automatic implementation replans preserve completed checkpoints and
+  // regenerate only the remaining task split when progress stalls.
+  automaticImplementationReplanAttempts: z.number().int().nonnegative().optional(),
+  // Coding recovery preserves the durable plan and retries only the current
+  // semantic step with tighter, smaller execution context.
+  automaticCodingRecoveryAttempts: z.number().int().nonnegative().optional(),
+  // Planning protocol recovery is tracked separately from coding recovery so
+  // malformed plan handoffs do not consume the implementation repair budget.
+  automaticPlanningRecoveryAttempts: z.number().int().nonnegative().optional(),
   purpose: z.enum(["implement", "build-discovery", "run-discovery"]).optional(),
   effort: runEffortSchema,
   promptSummary: z.string(),
@@ -1365,6 +1417,17 @@ export const runSchema = z.object({
   // this source-changing run began. Retries inherit it so an unfixed policy
   // failure cannot become part of a newer global baseline and pass later.
   policyBaselineViolationIds: z.array(z.string()).max(10000).optional(),
+  // Real top-level directories present when this run began. Scaffold merge
+  // uses absence from this immutable baseline as run-ownership provenance.
+  scaffoldBaselineDirectories: z.array(z.string().min(1).max(255)).max(10000).optional(),
+  // Exact project-relative top-level staging envelope allocated by the
+  // harness. Providers may choose what to generate, but never where staging
+  // lives; merge and cleanup are bound to this path.
+  scaffoldStagingDirectory: z.string().min(1).max(255).optional(),
+  // Repository/source state captured after a successful implementation. The
+  // full per-file hash map lives in runtime control state; this compact record
+  // makes the completed run's freshness boundary durable and inspectable.
+  sourceBaseline: runSourceBaselineSchema.optional(),
   affectedNodeIds: z.array(z.string()).default([]),
   plannedCommands: z.array(z.string()).default([]),
   plannedAllowedRoots: z.array(z.string()).default([]),
@@ -1823,6 +1886,9 @@ export const llmPatchProposalSchema = z.object({
       id: z.string().optional(),
       title: z.string(),
       summary: z.string().optional(),
+      acceptanceCriteria: z.array(z.string()).default([]),
+      relevantFiles: z.array(z.string()).default([]),
+      dependencies: z.array(z.string()).default([]),
       verificationCommand: z.string().optional(),
       lightVerificationCommand: z.string().optional(),
       batchBudget: z.number().int().positive().optional()

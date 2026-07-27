@@ -27,6 +27,7 @@ export const codeKnowledgeSnapshotSchema = z.object({
   version: z.literal(1),
   generatedAt: z.string().datetime(),
   source: z.enum(["codebase-import", "evidence-refresh"]),
+  fileHashes: z.record(z.string()).optional(),
   nodes: z.array(codeKnowledgeNodeSchema).max(6000),
   edges: z.array(codeKnowledgeEdgeSchema).max(18000),
   communities: z.array(z.object({ id: z.string(), label: z.string(), nodeCount: z.number().int().nonnegative() })).max(512),

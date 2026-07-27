@@ -9,7 +9,8 @@ import {
   projectBundleSchema,
   projectSchema,
   providerSettingsSchema,
-  defaultPhaseModelPolicies
+  defaultPhaseModelPolicies,
+  defaultSubagentModelPolicies
 } from "../../shared/schema";
 import type { Artifact, DebugIncident, Flow, GraphChangeRecord, ImplementationScopeClaim, NodePatch, Note, PresentationNodeMutation, PresentationPatchRequest, PresentationPatchResult, Project, ProjectBundle, ProjectSettings, Run } from "../../shared/schema";
 import {
@@ -25,6 +26,7 @@ import {
 } from "../../shared/schema";
 import { createSeedProject } from "../../shared/fixtures";
 import { normalizeEvidenceFlow } from "../../shared/graph";
+import { isRunBlockingProjectChanges } from "../../shared/runStatus";
 import { createProjectFromTemplate, flutterRunTargetProfiles, type ProjectTemplateId } from "../../shared/templates";
 import { applyCommandSettings, inferCommandSettings, mergeRunTargetProfiles, migrateLegacyGeneratedAgentInstructions } from "./commandInference";
 import { reconcileObsoleteGraphChanges, reconcileOrphanedInProgressRuns, reconcileVerifiedNodeBuildFlags } from "./runEngine";
@@ -57,6 +59,11 @@ import {
 } from "./ledgers";
 import { finalizeNodeNotesForApproval, isNoteAutoResolveNodeState } from "./notes";
 import { proposedSourceContent } from "./patches";
+import {
+  isProjectStateProtectionActive,
+  recoverInterruptedProjectStateProtection,
+  withProjectControlStateRead
+} from "./projectStateGuard";
 import { hydrateGraphEvidenceLocalState } from "./graphEvidenceLocalState";
 import { recoverPendingResyncTransactions } from "../importer/resyncPersistence";
 import { readArchitecturePolicyEvaluation, refreshGraphArchitecturePolicyEvaluation } from "../policies/architecturePolicies";
@@ -98,7 +105,8 @@ export const PROJECT_STATE_LOCAL_GITIGNORE_PATTERNS = [
   ".archicode/reviews/",
   ".archicode/repair-backup-*/",
   ".archicode/runtime/",
-  ".archicode/tmp/"
+  ".archicode/tmp/",
+  "gaia-staging-*/"
 ];
 export const DEFAULT_PROJECT_GITIGNORE_PATTERNS = [
   "node_modules/",
@@ -957,11 +965,19 @@ export async function refreshEdgeEvidenceFreshness(projectRoot: string, flows: F
 }
 
 export async function loadProject(projectRoot: string): Promise<ProjectBundle> {
+  await recoverInterruptedProjectStateProtection(projectRoot);
+  return withProjectControlStateRead(projectRoot, () => loadProjectFromStableControlState(projectRoot));
+}
+
+async function loadProjectFromStableControlState(projectRoot: string): Promise<ProjectBundle> {
   await recoverPendingResyncTransactions(projectRoot);
   const validationErrors: string[] = [];
   const projectRaw = await readJson<Project | null>(projectStatePath(projectRoot, "project.json"), null);
 
   if (!projectRaw) {
+    if (isProjectStateProtectionActive(projectRoot)) {
+      throw new Error("ArchiCode project metadata became unavailable during an active coding transaction; refusing to initialize a replacement project.");
+    }
     return ensureProject(projectRoot);
   }
 
@@ -1074,15 +1090,25 @@ export async function migrateLegacyCommandDefaults(projectRoot: string, project:
 }
 
 export async function migrateMissingRunProfiles(projectRoot: string, project: Project): Promise<Project> {
-  if (project.settings.buildTargetsLocked) return project;
+  const sanitizedProfiles = mergeRunTargetProfiles(project.settings.runTargetProfiles, []);
+  const sanitizedProject = sanitizedProfiles === project.settings.runTargetProfiles
+    ? project
+    : projectSchema.parse({
+        ...project,
+        settings: {
+          ...project.settings,
+          runTargetProfiles: sanitizedProfiles
+        },
+        updatedAt: iso()
+      });
+  if (sanitizedProject.settings.buildTargetsLocked) return sanitizedProject;
   const inferred = await inferCommandSettings(projectRoot);
-  if (!inferred.runTargetProfiles.length) return project;
-  const runTargetProfiles = mergeRunTargetProfiles(project.settings.runTargetProfiles, inferred.runTargetProfiles);
-  if (runTargetProfiles === project.settings.runTargetProfiles) return project;
+  const runTargetProfiles = mergeRunTargetProfiles(sanitizedProject.settings.runTargetProfiles, inferred.runTargetProfiles);
+  if (runTargetProfiles === sanitizedProject.settings.runTargetProfiles) return sanitizedProject;
   return projectSchema.parse({
-    ...project,
+    ...sanitizedProject,
     settings: {
-      ...project.settings,
+      ...sanitizedProject.settings,
       runTargetProfiles
     },
     updatedAt: iso()
@@ -1160,6 +1186,24 @@ export const legacyPhaseModelPolicies = [
     verifying: { temperature: 0.0, reasoningMode: "low", maxOutputTokens: 4000, enabledTools: [] },
     summarizing: { temperature: 0.1, reasoningMode: "low", maxOutputTokens: 4000, enabledTools: [] },
     brainstorming: { temperature: 0.6, reasoningMode: "medium", maxOutputTokens: 24000, enabledTools: [] }
+  },
+  {
+    planning: { temperature: 0.2, reasoningMode: "high", maxOutputTokens: 16000, enabledTools: [] },
+    coding: { temperature: 0.1, reasoningMode: "medium", maxOutputTokens: 64000, enabledTools: [] },
+    debugging: { temperature: 0.0, reasoningMode: "high", maxOutputTokens: 32000, enabledTools: [] },
+    review: { temperature: 0.1, reasoningMode: "medium", maxOutputTokens: 12000, enabledTools: [] },
+    verifying: { temperature: 0.0, reasoningMode: "low", maxOutputTokens: 4000, enabledTools: [] },
+    summarizing: { temperature: 0.1, reasoningMode: "low", maxOutputTokens: 8000, enabledTools: [] },
+    brainstorming: { temperature: 0.6, reasoningMode: "medium", maxOutputTokens: 24000, enabledTools: [] }
+  },
+  {
+    planning: { reasoningMode: "high", maxOutputTokens: 16000, enabledTools: [] },
+    coding: { reasoningMode: "medium", maxOutputTokens: 64000, enabledTools: [] },
+    debugging: { reasoningMode: "high", maxOutputTokens: 32000, enabledTools: [] },
+    review: { reasoningMode: "medium", maxOutputTokens: 12000, enabledTools: [] },
+    verifying: { reasoningMode: "low", maxOutputTokens: 4000, enabledTools: [] },
+    summarizing: { reasoningMode: "low", maxOutputTokens: 4000, enabledTools: [] },
+    brainstorming: { reasoningMode: "medium", maxOutputTokens: 12000, enabledTools: [] }
   }
 ] as const;
 
@@ -1171,6 +1215,7 @@ export function isUntouchedLegacyPhasePolicy(phase: (typeof phasePolicyKeys)[num
 
 export function migrateDefaultPhaseModelPolicies(provider: ProjectSettings["providers"][number]): ProjectSettings["providers"][number] {
   const policies = provider.phaseModelPolicies ?? defaultPhaseModelPolicies;
+  const subagentPolicies = provider.subagentModelPolicies ?? defaultSubagentModelPolicies;
   let changed = false;
   const nextPolicies = { ...policies };
   for (const phase of phasePolicyKeys) {
@@ -1178,7 +1223,28 @@ export function migrateDefaultPhaseModelPolicies(provider: ProjectSettings["prov
     nextPolicies[phase] = defaultPhaseModelPolicies[phase];
     changed = true;
   }
-  return changed ? { ...provider, phaseModelPolicies: nextPolicies } : provider;
+  const legacySubagentTemperatures = {
+    picasso: 0.6,
+    sherlock: 0.6,
+    solomon: 0.6,
+    delphi: 0.1
+  } as const;
+  const nextSubagentPolicies = { ...subagentPolicies };
+  for (const profile of ["picasso", "sherlock", "solomon", "delphi"] as const) {
+    const policy = subagentPolicies[profile];
+    const currentDefault = defaultSubagentModelPolicies[profile];
+    const untouched = policy.temperature === legacySubagentTemperatures[profile]
+      && policy.reasoningMode === currentDefault.reasoningMode
+      && policy.maxOutputTokens === currentDefault.maxOutputTokens
+      && policy.modelOverride === undefined
+      && policy.enabledTools.length === 0;
+    if (!untouched) continue;
+    nextSubagentPolicies[profile] = defaultSubagentModelPolicies[profile];
+    changed = true;
+  }
+  return changed
+    ? { ...provider, phaseModelPolicies: nextPolicies, subagentModelPolicies: nextSubagentPolicies }
+    : provider;
 }
 
 export function migrateProject(project: Project, fallback: Project): Project {
@@ -1255,20 +1321,6 @@ export async function saveFlow(
   return policyResult?.changed ? loadProject(projectRoot) : bundle;
 }
 
-const PRESENTATION_BLOCKING_RUN_STATUSES = new Set<Run["status"]>([
-  "preparing",
-  "queued",
-  "needs-permission",
-  "running",
-  "planning",
-  "awaiting-plan-review",
-  "coding",
-  "awaiting-code-review",
-  "debugging",
-  "needs-replan",
-  "verifying"
-]);
-
 function presentationMutationCurrentValue(node: Flow["nodes"][number], mutation: PresentationNodeMutation): unknown {
   if (mutation.field === "size") return node.size ?? null;
   return node[mutation.field];
@@ -1290,7 +1342,7 @@ export async function applyPresentationPatch(
   const parsed = presentationPatchRequestSchema.parse(request);
   return withPresentationMutationLock(projectRoot, parsed.flowId, async () => {
     const current = await loadProject(projectRoot);
-    if (current.runs.some((run) => PRESENTATION_BLOCKING_RUN_STATUSES.has(run.status))) {
+    if (current.runs.some(isRunBlockingProjectChanges)) {
       return {
         status: "conflict",
         bundle: current,

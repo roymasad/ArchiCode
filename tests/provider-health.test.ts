@@ -801,6 +801,26 @@ process.exit(2);
     expect(result.stdout).toBe(".......");
   });
 
+  it("keeps a silent local provider alive while it continues changing its workspace", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-provider-workspace-activity-"));
+    const result = await runLocalProcess(
+      process.execPath,
+      [
+        "-e",
+        "const fs=require('fs'); let n=0; const timer=setInterval(()=>{n+=1; fs.writeFileSync('provider-progress.txt',String(n)); if(n===5){clearInterval(timer); process.exit(0)}},400)"
+      ],
+      "",
+      root,
+      undefined,
+      undefined,
+      { inactivityTimeoutMs: 1200 }
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("");
+    await expect(readFile(path.join(root, "provider-progress.txt"), "utf8")).resolves.toBe("5");
+  });
+
   it("extracts context windows from OpenAI-compatible model metadata", () => {
     const detected = extractContextWindowFromModels({
       data: [
@@ -1210,6 +1230,47 @@ process.exit(2);
     expect(anthropicBody.output_config).toEqual({ effort: "medium" });
   });
 
+  it("forces automatic API planning to proceed with reversible assumptions", () => {
+    const openaiProvider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "openai-compatible")!;
+    const anthropicProvider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "anthropic-compatible")!;
+    const openaiPolicy = resolvePhaseModelPolicy(openaiProvider, "planning");
+    const anthropicPolicy = resolvePhaseModelPolicy(anthropicProvider, "planning");
+    const openaiBody = buildOpenAICompatibleBody(
+      openaiProvider,
+      "{}",
+      "Plan a feature",
+      false,
+      "planning",
+      openaiPolicy,
+      inferModelCapabilityProfile(openaiProvider, openaiPolicy.modelOverride),
+      "",
+      undefined,
+      false,
+      false,
+      false
+    );
+    const anthropicBody = buildAnthropicCompatibleBody(
+      anthropicProvider,
+      "{}",
+      "Plan a feature",
+      false,
+      "planning",
+      anthropicPolicy,
+      inferModelCapabilityProfile(anthropicProvider, anthropicPolicy.modelOverride),
+      "",
+      undefined,
+      false,
+      false,
+      false
+    );
+    const prompt = `${JSON.stringify(openaiBody)}\n${JSON.stringify(anthropicBody)}`;
+
+    expect(prompt).toContain("Planning review is automatic");
+    expect(prompt).toContain("Begin with exactly this visible decision line: Decision: proceed");
+    expect(prompt).toContain("reasonable, reversible assumptions");
+    expect(prompt).not.toContain("Decision: ask_questions or Decision: proceed");
+  });
+
   it("adds reasoning controls only for supported OpenAI-compatible models", () => {
     const seed = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "openai-compatible")!;
     const nonReasoningProvider = { ...seed, model: "gpt-4.1" };
@@ -1226,7 +1287,7 @@ process.exit(2);
     const body = buildAnthropicCompatibleBody(provider, "{}", "Debug", false, "debugging", resolvePhaseModelPolicy(provider, "debugging"));
 
     expect(body.max_tokens).toBe(32000);
-    expect(body.temperature).toBe(1);
+    expect(body.temperature).toBeUndefined();
     expect(body.thinking).toEqual({ type: "adaptive", display: "omitted" });
     expect(body.output_config).toEqual({ effort: "medium" });
   });
@@ -1273,7 +1334,7 @@ process.exit(2);
     expect(firstBody.output_config).toEqual({ effort: "medium" });
     expect(secondBody.thinking).toBeUndefined();
     expect(secondBody.output_config).toBeUndefined();
-    expect(secondBody.temperature).toBe(0.2);
+    expect(secondBody.temperature).toBeUndefined();
     expect(progress.join("\n")).toContain("Retrying once without Anthropic thinking controls");
   });
 
@@ -1282,7 +1343,7 @@ process.exit(2);
     const provider = { ...seed, model: "claude-haiku-4-5" };
     const body = buildAnthropicCompatibleBody(provider, "{}", "Debug", false, "debugging", resolvePhaseModelPolicy(provider, "debugging"));
 
-    expect(body.temperature).toBe(1);
+    expect(body.temperature).toBeUndefined();
     expect(body.thinking).toEqual(expect.objectContaining({ type: "enabled", budget_tokens: expect.any(Number) }));
     expect(body.output_config).toBeUndefined();
   });
@@ -1988,7 +2049,7 @@ process.stdin.on("end", () => {
 
     expect(body.tools).toEqual([{ type: "web_search_20260318", name: "web_search" }]);
     expect(body.max_tokens).toBe(24000);
-    expect(body.temperature).toBe(1);
+    expect(body.temperature).toBeUndefined();
     expect(body.thinking).toEqual({ type: "adaptive", display: "omitted" });
     expect(body.output_config).toEqual({ effort: "medium" });
     const prompt = JSON.stringify(body);

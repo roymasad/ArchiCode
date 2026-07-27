@@ -57,7 +57,7 @@ describe("application localization", () => {
     expect(translate(instance, "run.implementation.batchUsed", {
       count: 1,
       tasks: translate(instance, "run.implementation.tasksDone", { done: 2, total: 2 })
-    })).toBe("1 lot utilisé · 2/2 tâches terminées");
+    })).toBe("1 point de contrôle terminé · 2/2 tâches terminées");
   });
 
   it("loads Spanish synchronously and preserves interpolation", () => {

@@ -38,4 +38,45 @@ describe("project-scoped tool argument repair", () => {
     expect(isRepairableProjectToolError("archicode_project_inspect_cli", error)).toBe(true);
     expect(repairableProjectToolResult("archicode_project_inspect_cli", error)).toContain("archicode_spawn_delphi");
   });
+
+  it("defaults only an empty planning rules call to the mandatory read-only inspection", () => {
+    const defaulted = normalizeProjectToolArguments(
+      "/tmp/archicode-rules-project",
+      "archicode_project_manage_rules",
+      "{}",
+      { defaultEmptyRulesAction: "list_violations" }
+    );
+    const declaredIntent = normalizeProjectToolArguments(
+      "/tmp/archicode-rules-project",
+      "archicode_project_manage_rules",
+      JSON.stringify({ flowId: "flow-main" }),
+      { defaultEmptyRulesAction: "list_violations" }
+    );
+
+    expect(defaulted.changed).toBe(true);
+    expect(defaulted.repairs).toContain("default-rules-action");
+    expect(JSON.parse(defaulted.argumentsJson)).toEqual({ action: "list_violations" });
+    expect(declaredIntent).toEqual({
+      argumentsJson: JSON.stringify({ flowId: "flow-main" }),
+      changed: false
+    });
+  });
+
+  it("returns targeted retry guidance for a missing rules action", () => {
+    const error = new Error("A valid rules action is required.");
+
+    expect(isRepairableProjectToolError("archicode_project_manage_rules", error)).toBe(true);
+    expect(repairableProjectToolResult("archicode_project_manage_rules", error)).toContain('{"action":"list_violations"}');
+  });
+
+  it("keeps scaffold path validation failures inside the same coding trajectory", () => {
+    const error = new Error("tmp-scaffold/generated-app must be reached only through real directories; generated-app is missing, not a directory, or a symlink.");
+    const provenanceError = new Error(".scaffold-vue existed before this run and cannot be merged or removed as run-owned staging.");
+
+    expect(isRepairableProjectToolError("archicode_project_merge_scaffold", error)).toBe(true);
+    expect(isRepairableProjectToolError("archicode_project_merge_scaffold", provenanceError)).toBe(true);
+    expect(repairableProjectToolResult("archicode_project_merge_scaffold", error)).toContain("nested generated roots inside it are supported");
+    expect(repairableProjectToolResult("archicode_project_merge_scaffold", provenanceError)).toContain("Never reuse a pre-existing ancestor");
+    expect(repairableProjectToolResult("archicode_project_merge_scaffold", error)).toContain("preserving the durable plan");
+  });
 });

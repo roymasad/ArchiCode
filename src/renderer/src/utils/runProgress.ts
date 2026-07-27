@@ -112,6 +112,17 @@ export function runHasGeneratedPlan(run: Run, artifacts: RunPlanArtifactSummary[
   return Boolean(runPlanOutput(run) || generatedArtifactPlanText(run, artifacts));
 }
 
+export function runPlanActionLabel(
+  run: Run,
+  hasGeneratedPlan: boolean
+): "Open Prompt" | "Open Draft Plan" | "Open Plan" {
+  if (!hasGeneratedPlan) return "Open Prompt";
+  if (run.status === "planning" || (run.status === "needs-permission" && run.phase === "planning")) {
+    return "Open Draft Plan";
+  }
+  return "Open Plan";
+}
+
 function textFromUnknown(value: unknown): string | null {
   if (typeof value === "string" && value.trim()) return value.trim();
   if (Array.isArray(value)) {
@@ -554,8 +565,12 @@ function isToolLifecycleBlock(block: TraceBlock, calls: McpToolCall[]): boolean 
 }
 
 export function runTraceGroups(run: Run, limit = 120): RunTraceGroup[] {
-  const toolCalls = run.mcpToolCalls ?? [];
-  const logGroups = traceBlocks(run.logs)
+  // Bound expensive JSON reassembly and formatting before parsing. Applying
+  // the display limit only after traceBlocks made every tab switch reprocess
+  // multi-megabyte provider histories even though the UI shows 120 groups.
+  const recentLogs = run.logs.slice(-Math.max(200, limit * 3));
+  const toolCalls = (run.mcpToolCalls ?? []).slice(-Math.max(120, limit * 2));
+  const logGroups = traceBlocks(recentLogs)
     .filter((block) => !isToolLifecycleBlock(block, toolCalls))
     .flatMap((block, index) => {
       const group = groupFromBlock(block, index);

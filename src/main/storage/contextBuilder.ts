@@ -18,7 +18,8 @@ import { deriveContextBudgetPlan, estimateTextTokens } from "../../shared/contex
 import { gaiaAgent } from "../../shared/agentIdentities";
 import { archicodeCapabilityDigest, archicodeCapabilityVersion, archicodeCurrentProjectOptions } from "../../shared/appCapabilities";
 import { compactProjectConventions, readProjectConventions } from "../projectConventions";
-import { getGitStatus } from "../projectTools";
+import { codeKnowledgeFileFreshness, readCodeKnowledgeSnapshot } from "../importer/knowledgeSnapshot";
+import { getGitStatus, runGit } from "../projectTools";
 import { enabledMcpServers } from "../mcp";
 import { summarizeWithProvider } from "../providers";
 import { searchSemanticIndex, semanticRelatedNodeIds, type SemanticSearchResult } from "../semanticIndex";
@@ -26,6 +27,7 @@ import { defaultLocalEnvironment, hydrateProviderForUse, loadProject } from "./p
 import { sortNotesForModelContext, uniqueIds } from "./runEngine";
 import { CONTEXT_GRAPH_CHANGE_LIMIT, shouldIncludeNoteInLlmContext } from "./ledgers";
 import { noteAttachmentMetadata } from "./artifacts";
+import { implementationSourceFreshness, type ImplementationSourceFreshness } from "./implementationSourceBaseline";
 import { id, iso, projectStatePath, writeJson } from "./persistence";
 
 export function normalizeRunScope(flow: Flow, nodeId?: string, scope?: RunScope): RunScope {
@@ -67,15 +69,26 @@ export async function currentGitContext(projectRoot: string): Promise<Record<str
         guidance: "This project folder is not currently a Git repository. Do not repeatedly run git status or git rev-parse as a repo probe unless the user asks to initialize/use Git."
       };
     }
+    const [head, tree] = await Promise.all([
+      runGit(projectRoot, ["rev-parse", "--verify", "HEAD"]),
+      runGit(projectRoot, ["rev-parse", "--verify", "HEAD^{tree}"])
+    ]);
     return {
       isRepo: true,
       repoRoot: status.repoRoot,
+      headCommit: head.ok ? head.stdout.trim() : undefined,
+      treeHash: tree.ok ? tree.stdout.trim() : undefined,
       currentBranch: status.currentBranch,
       upstream: status.upstream,
       ahead: status.ahead,
       behind: status.behind,
       branchCount: status.branches.length,
       changedFileCount: status.changes.length,
+      changedFiles: status.changes.slice(0, 64).map((change) => ({
+        path: change.path,
+        index: change.index,
+        workingTree: change.workingTree
+      })),
       recentCommitCount: status.recentCommits.length,
       guidance: "This Git summary was refreshed for this agent call. Use it before probing basic repository state again."
     };
@@ -141,13 +154,422 @@ export function projectGraphForRunContext(bundle: ProjectBundle): Array<{
   });
 }
 
+const CONTEXT_RUN_TEXT_LIMIT = 600;
+const CONTEXT_RUN_LIST_LIMIT = 8;
+const CONTEXT_RUN_CHECKPOINT_LIMIT = 3;
+
+function boundedContextRunText(value: string | undefined, limit = CONTEXT_RUN_TEXT_LIMIT): string | undefined {
+  const normalized = value?.replace(/\s+/g, " ").trim();
+  if (!normalized) return undefined;
+  return normalized.length <= limit ? normalized : `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
+}
+
+function boundedContextRunList(values: string[] | undefined, limit = CONTEXT_RUN_LIST_LIMIT): string[] {
+  return (values ?? [])
+    .map((value) => boundedContextRunText(value, 320))
+    .filter((value): value is string => Boolean(value))
+    .slice(-limit);
+}
+
+/**
+ * Historical runs are continuity evidence, not replay transcripts. Keeping
+ * their complete logs, full task packets, and nested context summaries in
+ * every later planning prompt caused context to grow with each retry. This
+ * projection preserves the durable decisions, failure evidence, verification,
+ * and reloadable artifact ids while leaving raw detail in the run record.
+ */
+export function compactRunForContext(run: Run): Record<string, unknown> {
+  const implementation = run.implementation;
+  const runMemory = run.runMemory;
+  const lastError = [...run.logs].reverse().find((entry) => entry.stream === "stderr");
+  const taskCounts = implementation?.tasks.reduce<Record<string, number>>((counts, task) => {
+    counts[task.status] = (counts[task.status] ?? 0) + 1;
+    return counts;
+  }, {});
+  return {
+    id: run.id,
+    flowId: run.flowId,
+    nodeId: run.nodeId,
+    providerId: run.providerId,
+    status: run.status,
+    phase: run.phase,
+    stoppedAtPhase: run.stoppedAtPhase,
+    purpose: run.purpose,
+    effort: run.effort,
+    promptSummary: boundedContextRunText(run.promptSummary),
+    scope: run.scope,
+    affectedNodeIds: run.affectedNodeIds,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    completedAt: run.completedAt,
+    lastVerification: run.lastVerification,
+    sourceBaseline: run.sourceBaseline,
+    runInstructions: boundedContextRunText(run.runInstructions),
+    lastError: lastError ? {
+      at: lastError.at,
+      text: boundedContextRunText(lastError.text)
+    } : undefined,
+    runMemory: runMemory ? {
+      summary: boundedContextRunText(runMemory.summary),
+      goal: boundedContextRunText(runMemory.goal, 360),
+      currentPhase: runMemory.currentPhase,
+      currentTask: boundedContextRunText(runMemory.currentTask, 280),
+      todos: runMemory.todos.slice(0, CONTEXT_RUN_LIST_LIMIT).map((todo) => ({
+        title: boundedContextRunText(todo.title, 220),
+        status: todo.status,
+        notes: boundedContextRunText(todo.notes, 280)
+      })),
+      completedWork: boundedContextRunList(runMemory.completedWork),
+      decisions: boundedContextRunList(runMemory.decisions),
+      constraints: boundedContextRunList(runMemory.constraints),
+      touchedFiles: boundedContextRunList(runMemory.touchedFiles),
+      failedAttempts: boundedContextRunList(runMemory.failedAttempts),
+      verification: boundedContextRunList(runMemory.verification),
+      openQuestions: boundedContextRunList(runMemory.openQuestions),
+      artifactIds: runMemory.artifactIds.slice(-12),
+      nextStep: boundedContextRunText(runMemory.nextStep, 320),
+      updatedAt: runMemory.updatedAt
+    } : undefined,
+    implementation: implementation ? {
+      currentTaskId: implementation.currentTaskId,
+      taskCounts,
+      tasks: implementation.tasks.slice(0, 12).map((task) => ({
+        id: task.id,
+        title: boundedContextRunText(task.title, 180),
+        status: task.status,
+        parentTaskId: task.parentTaskId
+      })),
+      needsMoreWork: implementation.needsMoreWork,
+      needsRetry: implementation.needsRetry,
+      needsReplan: implementation.needsReplan,
+      summary: boundedContextRunText(implementation.summary),
+      recentCheckpoints: implementation.checkpoints.slice(-CONTEXT_RUN_CHECKPOINT_LIMIT).map((checkpoint) => ({
+        batchNumber: checkpoint.batchNumber,
+        taskId: checkpoint.taskId,
+        status: checkpoint.status,
+        summary: boundedContextRunText(checkpoint.summary, 360),
+        sourceDiffArtifactId: checkpoint.sourceDiffArtifactId,
+        verification: checkpoint.verification ? {
+          command: checkpoint.verification.command,
+          passed: checkpoint.verification.passed,
+          summary: boundedContextRunText(checkpoint.verification.summary, 280),
+          logArtifactId: checkpoint.verification.logArtifactId
+        } : undefined,
+        review: checkpoint.review ? {
+          decision: checkpoint.review.decision,
+          summary: boundedContextRunText(checkpoint.review.summary, 280),
+          artifactId: checkpoint.review.artifactId
+        } : undefined
+      }))
+    } : undefined,
+    planArtifactIds: run.planArtifactIds.slice(-3),
+    sourceDiffArtifactIds: run.sourceDiffArtifactIds.slice(-6),
+    reportArtifactId: run.reportArtifactId
+  };
+}
+
+const CONTEXT_DURABLE_RUN_ARTIFACT_TYPES = new Set<Artifact["type"]>(["plan", "run-report"]);
+const CONTEXT_REFERENCE_ARTIFACT_TYPES = new Set<Artifact["type"]>(["attachment", "screenshot", "instructions"]);
+const CONTEXT_ACTIVE_RUN_EVIDENCE_LIMIT = 4;
+const CONTEXT_TERMINAL_RUN_RECOVERY_EVIDENCE_LIMIT = 2;
+
+function latestArtifacts(artifacts: Artifact[], limit: number): Artifact[] {
+  if (limit <= 0) return [];
+  return [...artifacts]
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    .slice(-limit);
+}
+
+/**
+ * Artifacts from a completed run remain inspectable on disk and through their
+ * ids in compact run history. Replaying every batch handoff, review, log, and
+ * diff as top-level context metadata makes repeat implementations grow with
+ * prior checkpoint count. Keep the durable plan/report contract, plus bounded
+ * recovery evidence only when no report exists. Active runs retain a small
+ * recent evidence window, while user/reference artifacts are never pruned by
+ * run-history compaction.
+ */
+export function artifactsForRunContext(
+  artifacts: Artifact[],
+  relatedRuns: Run[],
+  includedNodeIds: Set<string>,
+  limit: number
+): Artifact[] {
+  if (limit <= 0) return [];
+  const relatedRunById = new Map(relatedRuns.map((run) => [run.id, run]));
+  const selectedRunArtifactIds = new Set<string>();
+
+  for (const run of relatedRuns) {
+    const runArtifacts = artifacts.filter((artifact) => artifact.runId === run.id);
+    for (const artifact of latestArtifacts(
+      runArtifacts.filter((artifact) => artifact.type === "plan"),
+      1
+    )) {
+      selectedRunArtifactIds.add(artifact.id);
+    }
+    for (const artifact of latestArtifacts(
+      runArtifacts.filter((artifact) => artifact.type === "run-report"),
+      1
+    )) {
+      selectedRunArtifactIds.add(artifact.id);
+    }
+
+    const terminal = run.status === "succeeded" || run.status === "failed" || run.status === "cancelled";
+    const hasDurableReport = runArtifacts.some((artifact) => artifact.type === "run-report");
+    const evidenceLimit = terminal
+      ? hasDurableReport ? 0 : CONTEXT_TERMINAL_RUN_RECOVERY_EVIDENCE_LIMIT
+      : CONTEXT_ACTIVE_RUN_EVIDENCE_LIMIT;
+    for (const artifact of latestArtifacts(
+      runArtifacts.filter((artifact) =>
+        !CONTEXT_DURABLE_RUN_ARTIFACT_TYPES.has(artifact.type) &&
+        !CONTEXT_REFERENCE_ARTIFACT_TYPES.has(artifact.type) &&
+        artifact.type !== "chat-artifact" &&
+        artifact.type !== "context-manifest"
+      ),
+      evidenceLimit
+    )) {
+      selectedRunArtifactIds.add(artifact.id);
+    }
+  }
+
+  return artifacts.filter((artifact) => {
+    if (artifact.type === "chat-artifact" || artifact.type === "context-manifest") return false;
+    const graphRelevant = !artifact.nodeId || includedNodeIds.has(artifact.nodeId);
+    if (CONTEXT_REFERENCE_ARTIFACT_TYPES.has(artifact.type)) return graphRelevant;
+    if (!artifact.runId) return graphRelevant;
+    if (!relatedRunById.has(artifact.runId)) return false;
+    return selectedRunArtifactIds.has(artifact.id);
+  })
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    .slice(-limit);
+}
+
+function successfulImplementationRuns(bundle: ProjectBundle, flowId: string): Run[] {
+  return bundle.runs
+    .filter((run) =>
+      run.flowId === flowId &&
+      run.status === "succeeded" &&
+      Boolean(run.completedAt) &&
+      (!run.purpose || run.purpose === "implement")
+    )
+    .sort((left, right) => (right.completedAt ?? right.createdAt).localeCompare(left.completedAt ?? left.createdAt));
+}
+
+function latestSuccessfulImplementationAt(bundle: ProjectBundle, flowId: string): string | undefined {
+  return successfulImplementationRuns(bundle, flowId)[0]?.completedAt;
+}
+
+function successfulRunCoversNode(run: Run, nodeId: string): boolean {
+  if (run.scope?.kind === "project") return true;
+  const explicitNodeIds = new Set([
+    ...(run.scope?.nodeIds ?? []),
+    ...run.affectedNodeIds,
+    ...(run.nodeId ? [run.nodeId] : [])
+  ]);
+  if (run.scope?.kind === "nodes" || run.scope?.kind === "no-scope" || explicitNodeIds.size) {
+    return explicitNodeIds.has(nodeId);
+  }
+  return !run.scope || run.scope.kind === "flow";
+}
+
+function successfulRunCoversGraphChange(run: Run, change: GraphChangeRecord): boolean {
+  if (run.flowId !== change.flowId || (run.completedAt ?? run.createdAt) <= change.createdAt) return false;
+  if (!change.nodeIds.length) {
+    return run.scope?.kind === "project" || (
+      (!run.scope || run.scope.kind === "flow") &&
+      !run.nodeId &&
+      !(run.scope?.nodeIds.length)
+    );
+  }
+  return change.nodeIds.every((nodeId) => successfulRunCoversNode(run, nodeId));
+}
+
+function failedRunStillRelevant(bundle: ProjectBundle, failedRun: Run): boolean {
+  if (!failedRun.nodeId) return true;
+  return !successfulImplementationRuns(bundle, failedRun.flowId).some((successfulRun) =>
+    (successfulRun.completedAt ?? successfulRun.createdAt) > failedRun.createdAt &&
+    successfulRunCoversNode(successfulRun, failedRun.nodeId!)
+  );
+}
+
+function pendingGraphChangeFrontier(bundle: ProjectBundle, flow: Flow): GraphChangeRecord[] {
+  const pending = bundle.graphChanges.filter((change) => change.flowId === flow.id && change.status === "pending");
+  const successfulRuns = successfulImplementationRuns(bundle, flow.id);
+  if (!successfulRuns.length) return pending;
+  return pending.filter((change) => !successfulRuns.some((run) => successfulRunCoversGraphChange(run, change)));
+}
+
+function normalizedSourceHint(value: string): string {
+  return value.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function sourcePathMatchesIntent(filePath: string, intentText?: string): boolean {
+  const intentTokens = (intentText?.toLowerCase().match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? [])
+    .filter((token) => !["change", "correct", "create", "edit", "make", "remove", "replace", "update"].includes(token));
+  const normalizedPath = normalizedSourceHint(filePath).toLowerCase();
+  return intentTokens.some((token) => normalizedPath.includes(token));
+}
+
+function codeKnowledgeDependencyCandidates(
+  snapshot: NonNullable<Awaited<ReturnType<typeof readCodeKnowledgeSnapshot>>>,
+  seedPaths: string[]
+): string[] {
+  const seeds = new Set(seedPaths.map(normalizedSourceHint));
+  const pathByNodeId = new Map(snapshot.nodes.map((node) => [node.id, normalizedSourceHint(node.path)]));
+  const candidates = new Set<string>();
+  for (const edge of snapshot.edges) {
+    if (edge.kind === "contains") continue;
+    const sourcePath = pathByNodeId.get(edge.source);
+    const targetPath = pathByNodeId.get(edge.target);
+    if (!sourcePath || !targetPath) continue;
+    const source = normalizedSourceHint(sourcePath);
+    const target = normalizedSourceHint(targetPath);
+    if (seeds.has(source)) candidates.add(target);
+    if (seeds.has(target)) candidates.add(source);
+  }
+  return [...candidates].filter((filePath) => !seeds.has(filePath)).slice(0, 48);
+}
+
+async function buildAdaptivePlanningContext(input: {
+  projectRoot: string;
+  bundle: ProjectBundle;
+  flow: Flow;
+  runScope: RunScope;
+  selectedNodeIds: string[];
+  includedNodeIds: Set<string>;
+  semanticCodeMatches: SemanticSearchResult[];
+  relatedRuns: Run[];
+  gitContext: Record<string, unknown>;
+  sourceFreshness: ImplementationSourceFreshness;
+  intentText?: string;
+}): Promise<Record<string, unknown>> {
+  const tactical = input.runScope.kind === "no-scope";
+  const frontier = tactical ? [] : pendingGraphChangeFrontier(input.bundle, input.flow);
+  const frontierNodeIds = uniqueIds(frontier.flatMap((change) => change.nodeIds));
+  const seedNodeIds = tactical
+    ? []
+    : input.selectedNodeIds.length
+      ? input.selectedNodeIds
+      : frontierNodeIds.length
+        ? frontierNodeIds
+        : [...input.includedNodeIds];
+  const seedNodeSet = new Set(seedNodeIds);
+  const pathReasons = new Map<string, Set<string>>();
+  const seedDirectories = new Set<string>();
+  const addPath = (filePath: string | undefined, reason: string) => {
+    const normalized = filePath ? normalizedSourceHint(filePath) : "";
+    if (!normalized || normalized === ".") return;
+    pathReasons.set(normalized, new Set([...(pathReasons.get(normalized) ?? []), reason]));
+  };
+  for (const node of input.flow.nodes.filter((candidate) => seedNodeSet.has(candidate.id))) {
+    for (const claim of node.implementationScope?.claims ?? []) {
+      if (claim.kind === "directory") seedDirectories.add(normalizedSourceHint(claim.path));
+      else addPath(claim.path, `implementation scope for ${node.title}`);
+    }
+  }
+  for (const match of input.semanticCodeMatches) addPath(match.ref, "semantic retrieval candidate");
+  for (const change of input.sourceFreshness.changedFiles) {
+    const normalized = normalizedSourceHint(change.path);
+    const withinSeedDirectory = [...seedDirectories].some((directory) =>
+      normalized === directory || normalized.startsWith(`${directory}/`)
+    );
+    const relevantToInitialScope = input.runScope.kind === "project"
+      || pathReasons.has(normalized)
+      || withinSeedDirectory
+      || (tactical && sourcePathMatchesIntent(normalized, input.intentText));
+    if (relevantToInitialScope) addPath(normalized, "changed since the last successful implementation");
+  }
+  if (input.sourceFreshness.status === "unavailable") {
+    const changedFiles = Array.isArray(input.gitContext.changedFiles)
+      ? input.gitContext.changedFiles as Array<{ path?: string }>
+      : [];
+    for (const change of changedFiles) addPath(change.path, "current filesystem/Git change");
+  }
+
+  const priorSuccessfulRun = input.relatedRuns.find((run) => run.status === "succeeded");
+  for (const filePath of tactical ? [] : priorSuccessfulRun?.runMemory?.touchedFiles.slice(-12) ?? []) {
+    if (!/\s/.test(filePath)) addPath(filePath, "recent successful-run locator");
+  }
+
+  const snapshot = await readCodeKnowledgeSnapshot(input.projectRoot);
+  const initialSeedPaths = [...pathReasons.keys()];
+  const dependencyCandidates = snapshot ? codeKnowledgeDependencyCandidates(snapshot, initialSeedPaths) : [];
+  for (const filePath of dependencyCandidates) addPath(filePath, "one-hop dependency candidate");
+  const allPaths = [...pathReasons.keys()].slice(0, 72);
+  const freshness = await codeKnowledgeFileFreshness(input.projectRoot, snapshot, allPaths);
+  const freshnessByPath = new Map(freshness.map((entry) => [entry.path, entry]));
+  const priorSuccessAt = latestSuccessfulImplementationAt(input.bundle, input.flow.id);
+  const broadChange = input.runScope.kind === "project"
+    || (!tactical && input.sourceFreshness.status === "uncertain" && input.sourceFreshness.changedFiles.length > 0)
+    || seedNodeIds.length > 6
+    || seedDirectories.size > 6
+    || allPaths.length > 36;
+  const mode = broadChange
+    ? "expanded"
+    : tactical
+      ? "tactical"
+      : priorSuccessAt && (frontier.length || input.selectedNodeIds.length)
+        ? "incremental"
+        : "adaptive";
+
+  return {
+    mode,
+    intent: input.intentText?.trim() || undefined,
+    sourceOfTruth: "The current filesystem is authoritative. Previous runs, semantic matches, Implementation Scope, and Code Knowledge only locate likely files.",
+    priorSuccessfulImplementationAt: priorSuccessAt,
+    changeFrontier: {
+      graphRecordCount: frontier.length,
+      nodeIds: frontierNodeIds,
+      selectedNodeIds: input.selectedNodeIds
+    },
+    sourceFreshness: {
+      status: input.sourceFreshness.status,
+      baselineRunId: input.sourceFreshness.baselineRunId,
+      baselineCapturedAt: input.sourceFreshness.baselineCapturedAt,
+      git: input.sourceFreshness.git,
+      changedFileCount: input.sourceFreshness.changedFiles.length,
+      changedFiles: input.sourceFreshness.changedFiles.slice(0, tactical ? 24 : 96),
+      omittedChangedFiles: Math.max(0, input.sourceFreshness.changedFiles.length - (tactical ? 24 : 96)),
+      guidance: input.sourceFreshness.guidance
+    },
+    initialScope: {
+      nodeIds: seedNodeIds,
+      seedDirectories: [...seedDirectories].slice(0, 24),
+      files: allPaths.map((filePath) => {
+        const state = freshnessByPath.get(filePath);
+        return {
+          path: filePath,
+          reasons: [...(pathReasons.get(filePath) ?? [])],
+          freshness: state?.status ?? "untracked",
+          currentSha256: state && "currentSha256" in state ? state.currentSha256 : undefined,
+          cachedSha256: state && "cachedSha256" in state ? state.cachedSha256 : undefined
+        };
+      })
+    },
+    knowledge: {
+      generatedAt: snapshot?.generatedAt,
+      hashBound: Boolean(snapshot && Object.keys(snapshot.fileHashes ?? {}).length),
+      contract: "A cached fact or dependency is reusable only when its file hash matches. Stale or untracked entries are locator hints and must be reread before use."
+    },
+    expansionPolicy: [
+      tactical
+        ? "Use the run intent to locate the smallest current source surface first; do not pull unrelated pending graph work into this tactical edit."
+        : "Read the current seed files first; do not replay broad repository discovery merely because tools are available.",
+      "The source-freshness list invalidates stale knowledge; it is not permission to inspect or edit unrelated files. Pull changed paths into the working scope only when the intent, graph scope, or a current dependency connects them.",
+      "Automatically widen to current imports, reverse dependents, shared contracts, entrypoints, manifests, configuration, generated-code boundaries, and verification evidence when the change affects them.",
+      "If the change frontier is broad, architecture-level, cross-module, or uncertain, expand without an arbitrary file ceiling.",
+      "Before coding, name the real relevantFiles discovered from current source; never rely on cached contents."
+    ]
+  };
+}
+
 export async function buildContext(
   projectRoot: string,
   flowId: string,
   nodeId?: string,
   providerId?: string,
   scope?: RunScope,
-  options: { persistArtifacts?: boolean } = {}
+  options: { persistArtifacts?: boolean; intentText?: string } = {}
 ): Promise<{ text: string; artifacts: Artifact[]; summary: RunContextSummary }> {
   const persistArtifacts = options.persistArtifacts ?? true;
   const bundle = await loadProject(projectRoot);
@@ -189,13 +611,19 @@ export async function buildContext(
   let semanticCodeMatches: SemanticSearchResult[] = [];
   if (bundle.project.settings.semanticIndex.enabled) {
     const queryNodes = selectedNodeIds.map((idValue) => flow.nodes.find((node) => node.id === idValue)).filter((node): node is Flow["nodes"][number] => Boolean(node));
+    const intentText = options.intentText?.trim();
     const semanticQuery = queryNodes.length
-      ? queryNodes.map((node) => `${node.title}\n${node.description}\n${node.acceptanceCriteria.join("\n")}`).join("\n")
-      : `${flow.name}\n${runScope.label ?? "active implementation work"}`;
+      ? [
+          intentText,
+          queryNodes.map((node) => `${node.title}\n${node.description}\n${node.acceptanceCriteria.join("\n")}`).join("\n")
+        ].filter(Boolean).join("\n")
+      : intentText || `${flow.name}\n${runScope.label ?? "active implementation work"}`;
     try {
-      semanticRelatedIds = (await semanticRelatedNodeIds(projectRoot, bundle, semanticQuery, bundle.project.settings.semanticIndex.maxRelatedNodes))
-        .filter((result) => result.flowId === flow.id && !selectedNodeIds.includes(result.nodeId))
-        .map((result) => result.nodeId);
+      semanticRelatedIds = runScope.kind === "no-scope"
+        ? []
+        : (await semanticRelatedNodeIds(projectRoot, bundle, semanticQuery, bundle.project.settings.semanticIndex.maxRelatedNodes))
+          .filter((result) => result.flowId === flow.id && !selectedNodeIds.includes(result.nodeId))
+          .map((result) => result.nodeId);
       semanticCodeMatches = await searchSemanticIndex(projectRoot, semanticQuery, {
         kinds: ["code-file"],
         limit: bundle.project.settings.semanticIndex.maxRelatedNodes,
@@ -206,10 +634,16 @@ export async function buildContext(
       semanticCodeMatches = [];
     }
   }
-  const plan = planContextWorkingSet(bundle, flow, selectedNodeIds, semanticRelatedIds);
+  const workingNodes = workingNodesForFlow(flow);
+  const plan: ContextPlan = runScope.kind === "no-scope"
+    ? {
+        includedNodeIds: [],
+        summarizedNodeIds: workingNodes.map((node) => node.id),
+        reasons: {}
+      }
+    : planContextWorkingSet(bundle, flow, selectedNodeIds, semanticRelatedIds);
   const includedNodeSet = new Set(plan.includedNodeIds);
   const summarizedNodeSet = new Set(plan.summarizedNodeIds);
-  const workingNodes = workingNodesForFlow(flow);
   const workingNodeIds = new Set(workingNodes.map((node) => node.id));
   const ignoredGraph = compactIgnoredGraph(bundle);
   const detailedNodes = flow.nodes.filter((node) =>
@@ -260,29 +694,53 @@ export async function buildContext(
     attachments: noteAttachmentMetadata(bundle, note)
   }));
   const relatedRuns = contextSettings.includeRuns
-    ? bundle.runs.filter((run) => run.flowId === flow.id && (!run.nodeId || includedNodeIds.has(run.nodeId) || run.status === "failed"))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, budgetPlan.recentRunLimit)
-    : [];
-  const artifacts = contextSettings.includeArtifacts
-    ? bundle.artifacts.filter((artifact) =>
-      artifact.type !== "chat-artifact" && (
-        (!artifact.nodeId || includedNodeIds.has(artifact.nodeId)) ||
-        (artifact.runId && relatedRuns.some((run) => run.id === artifact.runId))
+    ? bundle.runs.filter((run) =>
+      run.flowId === flow.id &&
+      (
+        !run.nodeId ||
+        includedNodeIds.has(run.nodeId) ||
+        (run.status === "failed" && failedRunStillRelevant(bundle, run))
       )
-    ).slice(-budgetPlan.artifactLimit)
+    )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, runScope.kind === "no-scope" ? Math.min(2, budgetPlan.recentRunLimit) : budgetPlan.recentRunLimit)
     : [];
-  const pendingGraphChanges = graphChangesForContext(bundle, flow, includedNodeIds, workingNodeIds, selectedNodeIds);
+  const compactRelatedRuns = relatedRuns.map(compactRunForContext);
+  const artifacts = contextSettings.includeArtifacts
+    ? artifactsForRunContext(bundle.artifacts, relatedRuns, includedNodeIds, budgetPlan.artifactLimit)
+    : [];
+  const pendingGraphChanges = runScope.kind === "no-scope"
+    ? []
+    : graphChangesForContext(bundle, flow, includedNodeIds, workingNodeIds, selectedNodeIds);
+  const pendingGraphSourceRecordCount = new Set(pendingGraphChanges.flatMap((change) => change.recordIds)).size;
   const graphChangeHistory = {
     includedPendingLimit: CONTEXT_GRAPH_CHANGE_LIMIT,
+    foldedToCurrentNetState: true,
+    sourceRecordCount: pendingGraphSourceRecordCount,
     fullLedgerPath: ".archicode/graph-changes.jsonl",
     archiveLedgerPath: ".archicode/graph-changes-archive.jsonl",
-    note: "pendingGraphChanges is a compact recent/relevant window. If more or all historical graph change detail is needed, inspect the JSONL ledger in fullLedgerPath; resolved records older than the project's retention window are compacted into archiveLedgerPath."
+    note: "pendingGraphChanges is folded by current affected entity so repeated field edits do not replay as separate planning facts. The full append-only audit remains available in fullLedgerPath; inspect it only when historical sequence materially matters."
   };
   const summaries = contextSettings.includeSummaries
     ? bundle.summaries.slice(-budgetPlan.artifactLimit)
     : [];
-  const gitContext = await currentGitContext(projectRoot);
+  const [gitContext, sourceFreshness] = await Promise.all([
+    currentGitContext(projectRoot),
+    implementationSourceFreshness(projectRoot)
+  ]);
+  const adaptivePlanning = await buildAdaptivePlanningContext({
+    projectRoot,
+    bundle,
+    flow,
+    runScope,
+    selectedNodeIds,
+    includedNodeIds,
+    semanticCodeMatches,
+    relatedRuns,
+    gitContext,
+    sourceFreshness,
+    intentText: options.intentText
+  });
   const selectedMemory = memoryRecords.filter((record) =>
     record.scope === "project" ||
     record.scopeId === flow.id ||
@@ -323,7 +781,13 @@ export async function buildContext(
       { label: "summarized nodes", count: summarizedNodes.length },
       { label: "ignored graph items", count: ignoredGraph.flows.length + ignoredGraph.nodes.length },
       { label: "notes", count: nodeNotes.length },
-      { label: "pending graph changes", count: pendingGraphChanges.length },
+      {
+        label: "pending graph changes",
+        count: pendingGraphChanges.length,
+        detail: pendingGraphSourceRecordCount > pendingGraphChanges.length
+          ? `${pendingGraphSourceRecordCount} records folded into ${pendingGraphChanges.length} current change(s)`
+          : undefined
+      },
       { label: "recent runs", count: relatedRuns.length },
       { label: "artifacts", count: artifacts.length },
       { label: "summaries", count: summaries.length },
@@ -449,6 +913,7 @@ export async function buildContext(
       allowedNodes: sourceAttributionAllowedNodes
     },
     implementationScopePolicy: implementationScopeAdvisory,
+    adaptivePlanning,
     semanticRetrieval: {
       ...semanticRetrievalAdvisory,
       codeMatches: semanticCodeMatches.map((match) => ({ path: match.ref, score: Number(match.score.toFixed(3)), symbol: match.metadata?.symbol, startLine: match.metadata?.startLine ? Number(match.metadata.startLine) : undefined, endLine: match.metadata?.endLine ? Number(match.metadata.endLine) : undefined, preview: match.preview }))
@@ -464,7 +929,12 @@ export async function buildContext(
       agentGuidance: "Use archicode_project_read_artifact with an attachment id or path only when the task needs the attachment contents or visual details."
     },
     notes: nodeNotesWithAttachments,
-    recentRuns: relatedRuns,
+    runHistoryPolicy: {
+      format: "compact continuity summaries",
+      omitted: "Raw logs, complete task packets, and nested historical context are omitted from the prompt.",
+      recovery: "Use the listed run and artifact ids to inspect exact historical evidence only when it is materially relevant."
+    },
+    recentRuns: compactRelatedRuns,
     artifacts,
     summaries
   };
@@ -534,6 +1004,7 @@ export async function buildContext(
     graphIndex: compactedGraphIndex,
     runScope: context.runScope,
     implementationScopePolicy: implementationScopeAdvisory,
+    adaptivePlanning,
     semanticRetrieval: context.semanticRetrieval,
     graphChangeHistory,
     pendingGraphChanges,
@@ -572,6 +1043,7 @@ export async function buildContext(
       projectConventions: compactedProjectConventions,
       graphIndex: compactedGraphIndex,
       implementationScopePolicy: implementationScopeAdvisory,
+      adaptivePlanning,
       contextBudget: budgetPlan,
       contextManifest: {
         id: manifest.id,
@@ -687,27 +1159,77 @@ export function graphChangesForContext(
   includedNodeIds: Set<string>,
   workingNodeIds: Set<string>,
   selectedNodeIds: string[] = []
-): Array<Pick<GraphChangeRecord, "id" | "actor" | "kind" | "summary" | "nodeIds" | "edgeIds" | "subflowIds" | "fieldPaths" | "snippets" | "createdAt">> {
+): Array<Pick<GraphChangeRecord, "id" | "actor" | "kind" | "summary" | "nodeIds" | "edgeIds" | "subflowIds" | "fieldPaths" | "snippets" | "createdAt"> & {
+  recordCount: number;
+  recordIds: string[];
+}> {
   const selectedNodeIdSet = new Set(selectedNodeIds);
-  return bundle.graphChanges
+  const frontierRecordIds = new Set(pendingGraphChangeFrontier(bundle, flow).map((change) => change.id));
+  const relevant = bundle.graphChanges
     .filter((change) => {
-      if (change.flowId !== flow.id || change.status !== "pending") return false;
+      if (
+        change.flowId !== flow.id ||
+        change.status !== "pending" ||
+        !frontierRecordIds.has(change.id)
+      ) return false;
       if (selectedNodeIdSet.size) return change.nodeIds.some((idValue) => selectedNodeIdSet.has(idValue) || includedNodeIds.has(idValue));
-      return !change.nodeIds.length || change.nodeIds.some((nodeId) => workingNodeIds.has(nodeId));
+      return !change.nodeIds.length || change.nodeIds.some((nodeId) => includedNodeIds.has(nodeId) && workingNodeIds.has(nodeId));
     })
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  type Fold = {
+    latest: GraphChangeRecord;
+    recordIds: string[];
+    nodeIds: Set<string>;
+    edgeIds: Set<string>;
+    subflowIds: Set<string>;
+    fieldPaths: Set<string>;
+    snippets: Map<string, GraphChangeRecord["snippets"][number]>;
+  };
+  const folds = new Map<string, Fold>();
+  for (const change of relevant) {
+    const keys = change.nodeIds.length
+      ? change.nodeIds.map((nodeId) => `node:${nodeId}`)
+      : change.edgeIds.length
+        ? change.edgeIds.map((edgeId) => `edge:${edgeId}`)
+        : change.subflowIds.length
+          ? change.subflowIds.map((subflowId) => `subflow:${subflowId}`)
+          : ["flow"];
+    for (const key of keys) {
+      const fold = folds.get(key) ?? {
+        latest: change,
+        recordIds: [],
+        nodeIds: new Set<string>(),
+        edgeIds: new Set<string>(),
+        subflowIds: new Set<string>(),
+        fieldPaths: new Set<string>(),
+        snippets: new Map<string, GraphChangeRecord["snippets"][number]>()
+      };
+      fold.latest = change;
+      fold.recordIds.push(change.id);
+      change.nodeIds.forEach((value) => fold.nodeIds.add(value));
+      change.edgeIds.forEach((value) => fold.edgeIds.add(value));
+      change.subflowIds.forEach((value) => fold.subflowIds.add(value));
+      change.fieldPaths.forEach((value) => fold.fieldPaths.add(value));
+      change.snippets.forEach((snippet) => fold.snippets.set(snippet.path, snippet));
+      folds.set(key, fold);
+    }
+  }
+  return [...folds.values()]
+    .sort((left, right) => right.latest.createdAt.localeCompare(left.latest.createdAt))
     .slice(0, CONTEXT_GRAPH_CHANGE_LIMIT)
-    .map((change) => ({
-      id: change.id,
-      actor: change.actor,
-      kind: change.kind,
-      summary: change.summary,
-      nodeIds: change.nodeIds,
-      edgeIds: change.edgeIds,
-      subflowIds: change.subflowIds,
-      fieldPaths: change.fieldPaths,
-      snippets: change.snippets,
-      createdAt: change.createdAt
+    .map((fold) => ({
+      id: fold.latest.id,
+      actor: fold.latest.actor,
+      kind: fold.latest.kind,
+      summary: fold.latest.summary,
+      nodeIds: [...fold.nodeIds],
+      edgeIds: [...fold.edgeIds],
+      subflowIds: [...fold.subflowIds],
+      fieldPaths: [...fold.fieldPaths],
+      snippets: [...fold.snippets.values()].slice(0, 12),
+      createdAt: fold.latest.createdAt,
+      recordCount: fold.recordIds.length,
+      recordIds: fold.recordIds
     }));
 }
 
@@ -734,10 +1256,15 @@ export function planContextWorkingSet(bundle: ProjectBundle, flow: Flow, selecte
     .filter((note) => note.flowId === flow.id && workingNodeIds.has(note.nodeId) && note.kind === "llm-question" && !note.resolved)
     .map((note) => note.nodeId));
   const failedRunNodeIds = new Set(bundle.runs
-    .filter((run) => run.flowId === flow.id && run.nodeId && workingNodeIds.has(run.nodeId) && run.status === "failed")
+    .filter((run) =>
+      run.flowId === flow.id &&
+      run.nodeId &&
+      workingNodeIds.has(run.nodeId) &&
+      run.status === "failed" &&
+      failedRunStillRelevant(bundle, run)
+    )
     .map((run) => run.nodeId as string));
-  const pendingGraphChangeNodeIds = new Set(bundle.graphChanges
-    .filter((change) => change.flowId === flow.id && change.status === "pending")
+  const pendingGraphChangeNodeIds = new Set(pendingGraphChangeFrontier(bundle, flow)
     .flatMap((change) => change.nodeIds)
     .filter((idValue) => workingNodeIds.has(idValue)));
 
@@ -941,7 +1468,7 @@ export type FilesystemScopeEvaluation = {
   violations: string[];
 };
 
-export type SourceSnapshot = Map<string, string>;
+export type { SourceSnapshot } from "./sourceSnapshot";
 
 export async function evaluateFilesystemScope(
   projectRoot: string,

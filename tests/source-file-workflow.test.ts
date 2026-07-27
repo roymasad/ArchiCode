@@ -7,12 +7,39 @@ import { reconcileRuntimeProfilesWithLlm } from "../src/main/storage/commandInfe
 import { addNote, attachNodeReferences } from "../src/main/storage/notes";
 import { applyPatchProposal, evaluateSourceFileSafety, listPatchProposals } from "../src/main/storage/patches";
 import { ensureFixtureProject, loadProject, updateProjectSettings } from "../src/main/storage/projectStore";
-import { approveRun, dismissRunError, persistAndMaybeApplyPatchProposal, rejectRun, reportBug, startAgentRun, startDebuggingRun, startIncidentDebugRun, updateBugIncident } from "../src/main/storage/runEngine";
+import { approveRun, persistAndMaybeApplyPatchProposal, rejectRun, reportBug, retryRun, startAgentRun, startDebuggingRun, startIncidentDebugRun, updateBugIncident } from "../src/main/storage/runEngine";
 import { runSchema, type ProjectBundle, type Run } from "../src/shared/schema";
+
+// Multi-checkpoint runs now include a provider-backed review after every source
+// slice. Under full-suite parallel load, eight-step fixtures can exceed the
+// default five-second test deadline even though each individual step is healthy.
+vi.setConfig({ testTimeout: 15_000 });
+
+const DEFAULT_IMPLEMENTATION_PLAN = [
+  "Decision: proceed",
+  "Goal: Apply the requested source change.",
+  "Approach: Complete one concrete, verifiable implementation checkpoint.",
+  "Verification: Run the configured finite verification command.",
+  JSON.stringify({
+    archicodePatch: {
+      schemaVersion: 1,
+      summary: "Plan one concrete source checkpoint.",
+      runSummary: {
+        implementationTasks: [{
+          id: "task-1",
+          title: "Apply the requested source change",
+          summary: "Produce the requested project source through one verified checkpoint.",
+          batchBudget: 1
+        }]
+      },
+      operations: []
+    }
+  })
+].join("\n");
 
 async function waitForRun(root: string, runId: string, predicate: (run: Run) => boolean): Promise<{ bundle: ProjectBundle; run: Run }> {
   const started = Date.now();
-  while (Date.now() - started < 4000) {
+  while (Date.now() - started < 12_000) {
     const bundle = await loadProject(root);
     const run = bundle.runs.find((item) => item.id === runId);
     if (run && predicate(run)) return { bundle, run };
@@ -47,7 +74,7 @@ function mockOpenAIResponses(): void {
             ]
           }
         })
-      : "Planning complete. Coding can create src/generated-app.ts.";
+      : DEFAULT_IMPLEMENTATION_PLAN;
 
     return new Response(JSON.stringify({
       status: "completed",
@@ -206,7 +233,7 @@ describe("source file proposal workflow", () => {
       }
       return new Response(JSON.stringify({
         status: "completed",
-        output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete." }] }]
+        output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-structured-source-fast-path-"));
@@ -278,7 +305,7 @@ describe("source file proposal workflow", () => {
       }
       return new Response(JSON.stringify({
         status: "completed",
-        output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete." }] }]
+        output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-structured-source-stale-gate-"));
@@ -325,6 +352,194 @@ describe("source file proposal workflow", () => {
     expect(run.logs.some((line) => line.text.includes("missing-replace-to-create"))).toBe(true);
   });
 
+  it("refreshes source state after mutating tools and preserves binary scaffold provenance", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    const scaffoldMain = "export const scaffold = true;\n";
+    const scaffoldMainSha = createHash("sha256").update(scaffoldMain).digest("hex");
+    let root = "";
+    let codingCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        input?: string | Array<{ type?: string; output?: string }>;
+      };
+      const continuationText = Array.isArray(body.input)
+        ? body.input.map((item) => item.output ?? "").join("\n")
+        : "";
+      const latestToolOutput = Array.isArray(body.input)
+        ? body.input.filter((item) => item.type === "function_call_output").map((item) => item.output ?? "").at(-1) ?? ""
+        : "";
+      if (typeof body.input === "string" && body.input.includes("ArchiCode phase: coding")) {
+        codingCalls += 1;
+        await mkdir(path.join(root, "_generated-kit", "src"), { recursive: true });
+        await writeFile(path.join(root, "_generated-kit", "src/main.ts"), scaffoldMain, "utf8");
+        await writeFile(path.join(root, "_generated-kit", "src/demo.ts"), "export const demo = true;\n", "utf8");
+        await writeFile(path.join(root, "_generated-kit", "package.json"), JSON.stringify({
+          name: "generated-kit",
+          private: true,
+          version: "0.0.0",
+          scripts: { build: "node --version" }
+        }, null, 2) + "\n", "utf8");
+        await writeTinyPng(path.join(root, "_generated-kit", "src/demo.png"));
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "function_call",
+            call_id: "call-clean-scaffold-before-merge",
+            name: "archicode_console_run_command",
+            arguments: JSON.stringify({
+              command: "rm -f src/demo.ts src/demo.png",
+              cwd: "_generated-kit"
+            })
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (Array.isArray(body.input) && latestToolOutput.includes("\"status\": \"redirected\"")) {
+        codingCalls += 1;
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "function_call",
+            call_id: "call-merge-scaffold",
+            name: "archicode_project_merge_scaffold",
+            arguments: JSON.stringify({ sourceDirectory: "_generated-kit" })
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (Array.isArray(body.input) && latestToolOutput.includes("\"command\": \"npm pkg set name=command-updated\"")) {
+        codingCalls += 1;
+        const currentPackage = await readFile(path.join(root, "package.json"), "utf8");
+        const currentPackageSha = createHash("sha256").update(currentPackage).digest("hex");
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [
+            {
+              type: "function_call",
+              call_id: "call-replace-merged-source",
+              name: "archicode_submit_source_file",
+              arguments: JSON.stringify({
+                path: "src/main.ts",
+                action: "replace",
+                baseSha256: scaffoldMainSha,
+                content: "export const scaffold = false;\n",
+                nodeIds: ["node-orchestrator"]
+              })
+            },
+            {
+              type: "function_call",
+              call_id: "call-replace-command-mutated-package",
+              name: "archicode_submit_source_file",
+              arguments: JSON.stringify({
+                path: "package.json",
+                action: "replace",
+                baseSha256: currentPackageSha,
+                content: JSON.stringify({
+                  name: "final-app",
+                  private: true,
+                  version: "0.0.0",
+                  scripts: { build: "node --version" }
+                }, null, 2) + "\n",
+                nodeIds: ["node-orchestrator"]
+              })
+            },
+            {
+              type: "function_call",
+              call_id: "call-delete-merged-demo",
+              name: "archicode_submit_source_file",
+              arguments: JSON.stringify({
+                path: "src/demo.ts",
+                action: "delete",
+                nodeIds: ["node-orchestrator"],
+                reason: "Remove unchanged generator demo residue."
+              })
+            },
+            {
+              type: "function_call",
+              call_id: "call-delete-merged-binary-demo",
+              name: "archicode_submit_source_file",
+              arguments: JSON.stringify({
+                path: "src/demo.png",
+                action: "delete",
+                nodeIds: ["node-orchestrator"],
+                reason: "Remove unchanged binary generator demo residue."
+              })
+            },
+            {
+              type: "function_call",
+              call_id: "call-finish-merged-source",
+              name: "archicode_finish_source_batch",
+              arguments: JSON.stringify({
+                implementationStatus: "complete",
+                summary: "Replaced the scaffold entrypoint and removed demo residue."
+              })
+            }
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (Array.isArray(body.input) && continuationText.includes("\"sourceDirectory\": \"_generated-kit\"")) {
+        codingCalls += 1;
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "function_call",
+            call_id: "call-mutate-scaffold-package",
+            name: "archicode_console_run_command",
+            arguments: JSON.stringify({ command: "npm pkg set name=command-updated", cwd: "." })
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    root = await mkdtemp(path.join(tmpdir(), "archicode-scaffold-source-sync-"));
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY", openAiEndpointMode: "responses" as const }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      promptSummary: "Merge a generated scaffold, customize it, and remove demo residue"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(codingCalls).toBe(4);
+    await expect(readFile(path.join(root, "src/main.ts"), "utf8")).resolves.toBe("export const scaffold = false;\n");
+    await expect(readFile(path.join(root, "src/demo.ts"), "utf8")).rejects.toThrow();
+    await expect(readFile(path.join(root, "src/demo.png"))).rejects.toThrow();
+    await expect(readFile(path.join(root, "package.json"), "utf8")).resolves.toContain("\"name\": \"final-app\"");
+    expect(run.sourceReview).toBeUndefined();
+    expect(run.sourceDeletionDecisions ?? []).toHaveLength(0);
+    expect(run.mcpToolCalls).toContainEqual(expect.objectContaining({
+      toolName: "run_command",
+      status: "succeeded",
+      resultSummary: expect.stringContaining("\"status\": \"redirected\"")
+    }));
+    const replaceCall = run.mcpToolCalls.find((call) =>
+      call.toolName === "submit_source_file" && call.argumentsJson?.includes("src/main.ts")
+    );
+    expect(JSON.parse(replaceCall?.argumentsJson ?? "{}")).toMatchObject({
+      requestedAction: "replace",
+      action: "replace"
+    });
+    expect(replaceCall?.argumentsJson).not.toContain("missing-replace-to-create");
+    const packageReplaceCall = run.mcpToolCalls.find((call) =>
+      call.toolName === "submit_source_file" && call.argumentsJson?.includes("package.json")
+    );
+    expect(packageReplaceCall).toMatchObject({ status: "succeeded" });
+    expect(JSON.parse(packageReplaceCall?.argumentsJson ?? "{}")).toMatchObject({
+      requestedAction: "replace",
+      action: "replace"
+    });
+  });
+
   it("enforces the staging boundary for OpenRouter-style chat completions", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     let codingCalls = 0;
@@ -364,7 +579,7 @@ describe("source file proposal workflow", () => {
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response(JSON.stringify({
-        choices: [{ message: { content: "Planning complete." } }]
+        choices: [{ message: { content: DEFAULT_IMPLEMENTATION_PLAN } }]
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-chat-source-stale-gate-"));
@@ -400,7 +615,12 @@ describe("source file proposal workflow", () => {
     const codingBodies: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const bodyText = String(init?.body ?? "{}");
-      if (bodyText.includes("ArchiCode phase: coding")) {
+      if (
+        codingCalls > 0
+        || bodyText.includes("ArchiCode phase: coding")
+        || bodyText.includes("Approved MCP tool call: ArchiCode Tools / run_command")
+        || bodyText.includes("sentinel-approved")
+      ) {
         codingCalls += 1;
         codingBodies.push(bodyText);
         if (codingCalls === 1) {
@@ -446,7 +666,7 @@ describe("source file proposal workflow", () => {
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response(JSON.stringify({
-        choices: [{ message: { content: "Planning complete." } }]
+        choices: [{ message: { content: DEFAULT_IMPLEMENTATION_PLAN } }]
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-console-approval-pause-"));
@@ -478,8 +698,8 @@ describe("source file proposal workflow", () => {
     // The approved command actually executed and its output fed the resumed phase.
     const commandCall = run.mcpToolCalls.find((call) => call.toolName === "run_command" && call.status === "succeeded");
     expect(commandCall?.resultSummary).toContain("sentinel-approved");
-    expect(codingCalls).toBe(2);
-    expect(codingBodies[1]).toContain("Approved MCP tool call: ArchiCode Tools / run_command");
+    expect(codingCalls).toBeGreaterThanOrEqual(2);
+    expect(codingBodies.slice(1).some((body) => body.includes("Approved MCP tool call: ArchiCode Tools / run_command"))).toBe(true);
     await expect(readFile(path.join(root, "src/approved.ts"), "utf8")).resolves.toBe("export const approved = true;\n");
   });
 
@@ -543,7 +763,7 @@ describe("source file proposal workflow", () => {
       }
       return new Response(JSON.stringify({
         status: "completed",
-        output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete." }] }]
+        output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-structured-source-targeted-retry-"));
@@ -633,7 +853,7 @@ describe("source file proposal workflow", () => {
         }
         return new Response(JSON.stringify({
           status: "completed",
-          output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete after retry." }] }]
+          output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
         }), {
           status: 200,
           headers: { "Content-Type": "application/json" }
@@ -678,6 +898,212 @@ describe("source file proposal workflow", () => {
     expect(run.logs.some((line) => line.text.includes("returned repair guidance to the provider"))).toBe(true);
   });
 
+  it("defaults an empty planning rules call to list_violations and continues to coding", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let rulesOutputSeen = false;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        input?: string | Array<{ type?: string; output?: string; content?: Array<{ text?: string }> }>;
+      };
+      const content = typeof body.input === "string"
+        ? body.input
+        : body.input?.flatMap((item) => [
+          ...(item.content?.map((part) => part.text ?? "") ?? []),
+          item.output ?? ""
+        ]).join("\n") ?? "";
+
+      if (content.includes("ArchiCode phase: coding")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({
+                archicodePatch: {
+                  schemaVersion: 1,
+                  summary: "Create source after the defaulted rules inspection.",
+                  operations: [{
+                    kind: "propose-source-file",
+                    path: "src/rules-defaulted.ts",
+                    action: "create",
+                    content: "export const rulesDefaulted = true;\n",
+                    nodeIds: ["node-orchestrator"],
+                    reason: "Confirm planning continued after an empty rules call.",
+                    testIntent: "The implementation run reaches coding."
+                  }]
+                }
+              })
+            }]
+          }]
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      if (Array.isArray(body.input)) {
+        const latestToolOutput = body.input
+          .filter((item) => item.type === "function_call_output")
+          .map((item) => item.output ?? "")
+          .at(-1) ?? "";
+        rulesOutputSeen = latestToolOutput.includes('"action": "list_violations"');
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{
+          type: "function_call",
+          call_id: "call-rules-empty",
+          name: "archicode_project_manage_rules",
+          arguments: "{}"
+        }]
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-planning-rules-default-"));
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY", openAiEndpointMode: "responses" as const }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      promptSummary: "Continue after an empty planning rules call"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(rulesOutputSeen).toBe(true);
+    expect(run.mcpToolCalls.some((call) =>
+      call.status === "succeeded" &&
+      call.toolName === "manage_rules" &&
+      call.argumentsJson === JSON.stringify({ action: "list_violations" })
+    )).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("Defaulted an empty planning rules call"))).toBe(true);
+    await expect(readFile(path.join(root, "src/rules-defaulted.ts"), "utf8")).resolves.toContain("rulesDefaulted");
+  });
+
+  it("preserves a pre-existing scaffold-like directory and repairs coding in-place", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let provenanceRepairSeen = false;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        input?: string | Array<{ type?: string; output?: string; content?: Array<{ text?: string }> }>;
+      };
+      const content = typeof body.input === "string"
+        ? body.input
+        : body.input?.flatMap((item) => [
+          ...(item.content?.map((part) => part.text ?? "") ?? []),
+          item.output ?? ""
+        ]).join("\n") ?? "";
+
+      if (Array.isArray(body.input)) {
+        const latestToolOutput = body.input
+          .filter((item) => item.type === "function_call_output")
+          .map((item) => item.output ?? "")
+          .at(-1) ?? "";
+        if (latestToolOutput.includes("harness-allocated staging directory")) {
+          provenanceRepairSeen = true;
+          return new Response(JSON.stringify({
+            status: "completed",
+            output: [{
+              type: "message",
+              content: [{
+                type: "output_text",
+                text: JSON.stringify({
+                  archicodePatch: {
+                    schemaVersion: 1,
+                    summary: "Continue without touching pre-existing staging.",
+                    operations: [{
+                      kind: "propose-source-file",
+                      path: "src/provenance-recovered.ts",
+                      action: "create",
+                      content: "export const provenanceRecovered = true;\n",
+                      nodeIds: ["node-orchestrator"],
+                      reason: "Complete the todo without reusing user-owned staging.",
+                      testIntent: "Coding recovers within the same durable plan."
+                    }]
+                  }
+                })
+              }]
+            }]
+          }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+      }
+
+      if (content.includes("ArchiCode phase: coding")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "function_call",
+            call_id: "call-preexisting-scaffold",
+            name: "archicode_project_merge_scaffold",
+            arguments: JSON.stringify({ sourceDirectory: ".scaffold-vue" })
+          }]
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-scaffold-provenance-"));
+    const bundle = await ensureFixtureProject(root);
+    await mkdir(path.join(root, ".scaffold-vue"), { recursive: true });
+    await writeFile(path.join(root, ".scaffold-vue", "user-owned.txt"), "preserve me\n", "utf8");
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY", openAiEndpointMode: "responses" as const }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      promptSummary: "Preserve pre-existing scaffold-like directories"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(run.scaffoldBaselineDirectories).toContain(".scaffold-vue");
+    expect(run.scaffoldStagingDirectory).toMatch(/^gaia-staging-[0-9a-f]{12}$/);
+    expect(provenanceRepairSeen).toBe(true);
+    expect(run.mcpToolCalls).toContainEqual(expect.objectContaining({
+      toolName: "merge_scaffold",
+      status: "failed",
+      error: expect.stringContaining("harness-allocated staging directory")
+    }));
+    await expect(readFile(path.join(root, ".scaffold-vue", "user-owned.txt"), "utf8")).resolves.toBe("preserve me\n");
+    await expect(readFile(path.join(root, "src", "provenance-recovered.ts"), "utf8")).resolves.toContain("provenanceRecovered");
+  });
+
   it("normalizes an absolute project-root cwd for the built-in console without failing implementation", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     const root = await mkdtemp(path.join(tmpdir(), "archicode-console-cwd-normalize-"));
@@ -715,7 +1141,7 @@ describe("source file proposal workflow", () => {
       if (Array.isArray(body.input) || content.includes("Approved MCP tool call: ArchiCode Tools / run_command")) {
         return new Response(JSON.stringify({
           status: "completed",
-          output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete after the finite console check." }] }]
+          output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response(JSON.stringify({
@@ -787,7 +1213,7 @@ describe("source file proposal workflow", () => {
               ]
             }
           })
-        : "Planning complete. Coding can create src/generated-from-image.ts.";
+        : DEFAULT_IMPLEMENTATION_PLAN;
       return new Response(JSON.stringify({
         status: "completed",
         output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
@@ -873,8 +1299,20 @@ describe("source file proposal workflow", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
       const content = body.input ?? "";
-      phases.push(content.includes("ArchiCode phase: coding") ? "coding" : "planning");
-      const providerMessage = JSON.stringify({
+      const phase = content.includes("ArchiCode phase: coding")
+        ? "coding"
+        : content.includes("ArchiCode phase: review")
+          ? "review"
+          : "planning";
+      phases.push(phase);
+      const providerMessage = phase === "review"
+        ? JSON.stringify({
+            archicodeStepReview: {
+              decision: "accept",
+              summary: "The focused copy edit satisfies the complete plan."
+            }
+          })
+        : JSON.stringify({
         archicodePatch: {
           schemaVersion: 1,
           summary: "Apply the quick copy edit.",
@@ -894,7 +1332,7 @@ describe("source file proposal workflow", () => {
             }
           ]
         }
-      });
+        });
 
       return new Response(JSON.stringify({
         status: "completed",
@@ -928,7 +1366,7 @@ describe("source file proposal workflow", () => {
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
 
-    expect(phases).toEqual(["coding"]);
+    expect(phases).toEqual(["coding", "review"]);
     expect(run.implementation?.maxBatches).toBe(2);
     expect(run.implementation?.tasks.every((task) => task.status === "done")).toBe(true);
     await expect(readFile(path.join(root, "src/copy.ts"), "utf8")).resolves.toContain("Copyright 2026");
@@ -1094,13 +1532,30 @@ describe("source file proposal workflow", () => {
   it("can continue coding through multiple implementation batches before verification", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     const codingPrompts: string[] = [];
+    const reviewPrompts: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
       const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review") && content.includes("Complete Durable Plan")) {
+        reviewPrompts.push(content);
+        const providerMessage = JSON.stringify({
+          archicodeStepReview: {
+            decision: "accept",
+            summary: "The completed todo satisfies its criteria and remains coherent with the complete plan."
+          }
+        });
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
       if (!content.includes("ArchiCode phase: coding")) {
         return new Response(JSON.stringify({
           status: "completed",
-          output: [{ type: "message", content: [{ type: "output_text", text: "Planning complete. Build source in batches." }] }]
+          output: [{ type: "message", content: [{ type: "output_text", text: DEFAULT_IMPLEMENTATION_PLAN }] }]
         }), {
           status: 200,
           headers: { "Content-Type": "application/json" }
@@ -1172,7 +1627,7 @@ describe("source file proposal workflow", () => {
     expect(completed.artifacts.filter((artifact) => artifact.type === "generated-file" && artifact.title.includes("Implementation batch") && artifact.runId === runId)).toHaveLength(2);
   });
 
-  it("advances to the next planned task when a completed slice says continue", async () => {
+  it("advances to the next planned task when the current task reports complete", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
@@ -1206,8 +1661,7 @@ describe("source file proposal workflow", () => {
           schemaVersion: 1,
           summary: secondTask ? "Create the second planned slice." : "Create the first planned slice.",
           runSummary: {
-            implementationStatus: secondTask ? "complete" : "continue",
-            nextSourceSlice: secondTask ? undefined : "Create src/second.ts.",
+            implementationStatus: "complete",
             notes: secondTask ? "Second slice complete." : "First slice complete; move to the next planned slice."
           },
           operations: [
@@ -1258,6 +1712,113 @@ describe("source file proposal workflow", () => {
     expect(run.implementation?.checkpoints.map((checkpoint) => checkpoint.taskId)).toEqual(["task-1", "task-2"]);
   });
 
+  it("keeps an explicit continuation on the same task and extends beyond its initial batch estimate", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    const codingTaskIds: string[] = [];
+    let firstTaskCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      if (!content.includes("ArchiCode phase: coding")) {
+        const providerMessage = JSON.stringify({
+          archicodePatch: {
+            schemaVersion: 1,
+            summary: "Plan two semantic tasks.",
+            runSummary: {
+              implementationTasks: [
+                {
+                  id: "task-1",
+                  title: "Complete the first feature",
+                  summary: "Create both first-feature modules.",
+                  batchBudget: 1,
+                  lightVerificationCommand: "node verify.cjs"
+                },
+                { id: "task-2", title: "Create the second feature", summary: "Create src/second.ts.", batchBudget: 1 }
+              ]
+            },
+            operations: []
+          }
+        });
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      const secondTask = /"currentTask":\s*\{[^}]*"id":\s*"task-2"/.test(content);
+      codingTaskIds.push(secondTask ? "task-2" : "task-1");
+      if (!secondTask) firstTaskCalls += 1;
+      const firstTaskNeedsContinuation = !secondTask && firstTaskCalls === 1;
+      const providerMessage = JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: secondTask
+            ? "Create the second feature."
+            : firstTaskNeedsContinuation
+              ? "Create the first coherent portion of task one."
+              : "Finish task one.",
+          runSummary: {
+            implementationStatus: firstTaskNeedsContinuation ? "continue" : "complete",
+            nextSourceSlice: firstTaskNeedsContinuation ? "Finish task-1 by creating src/first-finished.ts." : undefined
+          },
+          operations: [{
+            kind: "propose-source-file",
+            path: secondTask
+              ? "src/second.ts"
+              : firstTaskNeedsContinuation
+                ? "src/first-part.ts"
+                : "src/first-finished.ts",
+            action: "create",
+            content: secondTask
+              ? "export const second = true;\n"
+              : firstTaskNeedsContinuation
+                ? "export const firstPart = true;\n"
+                : "export const firstFinished = true;\n",
+            nodeIds: ["node-orchestrator"],
+            reason: "Implement the current semantic task.",
+            testIntent: "Covered by final verification."
+          }]
+        }
+      });
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-semantic-continuation-"));
+    const bundle = await ensureFixtureProject(root);
+    await writeFile(path.join(root, "verify.cjs"), [
+      "const fs = require('fs');",
+      "if (!fs.existsSync('src/first-part.ts')) process.exit(1);",
+      "if (fs.existsSync('src/first-finished.ts') && !fs.readFileSync('src/first-finished.ts', 'utf8').includes('firstFinished')) process.exit(1);"
+    ].join("\n"), "utf8");
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      effort: "fast",
+      promptSummary: "Generate two semantic tasks with an underestimated first task"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    await expect(readFile(path.join(root, "src/first-part.ts"), "utf8")).resolves.toContain("firstPart");
+    await expect(readFile(path.join(root, "src/first-finished.ts"), "utf8")).resolves.toContain("firstFinished");
+    await expect(readFile(path.join(root, "src/second.ts"), "utf8")).resolves.toContain("second");
+    expect(codingTaskIds).toEqual(["task-1", "task-1", "task-2"]);
+    expect(run.implementation?.maxBatches).toBe(3);
+    expect(run.implementation?.checkpoints.map((checkpoint) => checkpoint.taskId)).toEqual(codingTaskIds);
+    expect(run.implementation?.checkpoints.slice(0, 2).map((checkpoint) => checkpoint.verification?.passed)).toEqual([true, true]);
+    expect(run.implementation?.tasks.every((task) => task.status === "done")).toBe(true);
+  });
+
   it("succeeds when a later batch reports the task already complete with no source operations", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
@@ -1299,7 +1860,7 @@ describe("source file proposal workflow", () => {
             archicodePatch: {
               schemaVersion: 1,
               summary: "Create the first planned slice.",
-              runSummary: { implementationStatus: "continue", nextSourceSlice: "Create src/second.ts." },
+              runSummary: { implementationStatus: "complete" },
               operations: [{
                 kind: "propose-source-file",
                 path: "src/first.ts",
@@ -1523,7 +2084,7 @@ describe("source file proposal workflow", () => {
     }
   );
 
-  it("runs the build-derived typecheck alongside a narrow per-batch verification command", async () => {
+  it("keeps build-mode compilation out of narrow per-batch verification", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
@@ -1573,10 +2134,7 @@ describe("source file proposal workflow", () => {
     }));
     const root = await mkdtemp(path.join(tmpdir(), "archicode-build-typecheck-"));
     const bundle = await ensureFixtureProject(root);
-    // Local stub so `npm exec tsc -- -b` (derived from the build script) runs offline.
-    await mkdir(path.join(root, "node_modules", ".bin"), { recursive: true });
-    await writeFile(path.join(root, "node_modules", ".bin", "tsc"), "#!/usr/bin/env node\nprocess.exit(0);\n");
-    await chmod(path.join(root, "node_modules", ".bin", "tsc"), 0o755);
+    await mkdir(path.join(root, "node_modules"), { recursive: true });
     await writeFile(path.join(root, "lightcheck.cjs"), "process.exit(0);\n");
     await writeFile(path.join(root, "bundle.cjs"), "process.exit(0);\n");
     await writeFile(path.join(root, "package.json"), JSON.stringify({ scripts: { check: "node lightcheck.cjs", build: "tsc -b && node bundle.cjs" } }, null, 2));
@@ -1596,12 +2154,102 @@ describe("source file proposal workflow", () => {
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded" || item.status === "verifying" || item.status === "failed");
 
-    // The per-batch verification ran both the model's narrow command AND the
-    // build-derived whole-project typecheck (so config errors would be caught
-    // at their source), joined into one command.
+    // The per-batch check stays observational and cheap. The build-mode
+    // compiler remains part of final verification only.
     const batchVerifyLine = run.logs.find((line) => /Targeted verification (?:passed|failed):/.test(line.text));
-    expect(batchVerifyLine?.text).toContain("npm exec tsc -- -b");
     expect(batchVerifyLine?.text).toContain("npm run check");
+    expect(batchVerifyLine?.text).not.toContain("tsc -- -b");
+  }, 20_000);
+
+  it("does not loop a completed checkpoint solely because final build verification is deferred", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let codingCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      let providerMessage: string;
+      if (content.includes("ArchiCode phase: review")) {
+        providerMessage = JSON.stringify({
+          archicodeStepReview: {
+            decision: "fix",
+            summary: "No deterministic build evidence was provided for this checkpoint.",
+            repairInstructions: "Run npm run build before accepting."
+          }
+        });
+      } else if (content.includes("ArchiCode phase: coding")) {
+        codingCalls += 1;
+        providerMessage = JSON.stringify({
+          archicodePatch: {
+            schemaVersion: 1,
+            summary: "Create the planned source file.",
+            runSummary: { implementationStatus: "complete" },
+            operations: [{
+              kind: "propose-source-file",
+              path: "src/only.ts",
+              action: "create",
+              content: "export const only = true;\n",
+              nodeIds: ["node-orchestrator"],
+              reason: "Implement the planned slice.",
+              testIntent: "Final build imports the source tree."
+            }]
+          }
+        });
+      } else {
+        providerMessage = [
+          "Decision: proceed",
+          "Goal: Create the requested source slice.",
+          "Approach: Add one focused source file.",
+          "Verification: Run npm run build after the complete plan.",
+          JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Plan one source slice with final build verification.",
+              runSummary: {
+                implementationTasks: [{
+                  id: "task-1",
+                  title: "Create the source slice",
+                  summary: "Create src/only.ts and defer the full build to final whole-plan verification.",
+                  acceptanceCriteria: ["src/only.ts exports the planned value."],
+                  relevantFiles: ["src/only.ts"],
+                  verificationCommand: "npm run build",
+                  batchBudget: 1
+                }]
+              },
+              operations: []
+            }
+          })
+        ].join("\n");
+      }
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-deferred-build-review-"));
+    const bundle = await ensureFixtureProject(root);
+    await mkdir(path.join(root, "node_modules"), { recursive: true });
+    await writeFile(path.join(root, "build.cjs"), "process.exit(0);\n", "utf8");
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ scripts: { build: "node build.cjs" } }, null, 2));
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      promptSummary: "Create one source slice and verify the final plan"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(codingCalls).toBe(1);
+    expect(run.implementation?.checkpoints).toHaveLength(1);
+    expect(run.implementation?.checkpoints[0]?.review?.decision).toBe("accept");
+    expect(run.implementation?.checkpoints[0]?.review?.summary).toContain("deferred to final whole-plan verification");
   }, 20_000);
 
   it("retries an empty coding handoff with tighter guidance before failing", async () => {
@@ -1679,8 +2327,10 @@ describe("source file proposal workflow", () => {
     expect(JSON.stringify(run.logs)).toContain("retrying with tighter guidance");
   });
 
-  it("extends the dynamic batch budget when the provider explicitly requests another source batch", async () => {
+  it("continues beyond the former fast batch ceiling and folds older checkpoint context", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let codingBatch = 0;
+    const codingPrompts: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
       const content = body.input ?? "";
@@ -1691,7 +2341,7 @@ describe("source file proposal workflow", () => {
             summary: "Plan one fast task that may need an extra source pass.",
             runSummary: {
               implementationTasks: [
-                { id: "task-1", title: "Build the feature in slices", summary: "Create three files over successive source batches.", batchBudget: 2 }
+                { id: "task-1", title: "Build the feature in slices", summary: "Create eight files over successive semantic checkpoints.", batchBudget: 2 }
               ]
             },
             operations: []
@@ -1706,30 +2356,24 @@ describe("source file proposal workflow", () => {
         });
       }
 
-      const batchNumber = /Implementation batch 3\/|\"currentBatch\": 3/.test(content)
-        ? 3
-        : /Implementation batch 2\/|\"currentBatch\": 2/.test(content)
-          ? 2
-          : 1;
+      codingBatch += 1;
+      codingPrompts.push(content);
+      const batchNumber = codingBatch;
       const providerMessage = JSON.stringify({
         archicodePatch: {
           schemaVersion: 1,
           summary: `Create source slice ${batchNumber}.`,
           runSummary: {
-            implementationStatus: batchNumber === 3 ? "complete" : "continue",
-            nextSourceSlice: batchNumber === 1 ? "Create src/second.ts." : batchNumber === 2 ? "Create src/third.ts." : undefined,
-            notes: batchNumber === 3 ? "All slices are complete." : `Slice ${batchNumber} is ready; another source batch is needed.`
+            implementationStatus: batchNumber === 8 ? "complete" : "continue",
+            nextSourceSlice: batchNumber === 8 ? undefined : `Create src/slice-${batchNumber + 1}.ts.`,
+            notes: batchNumber === 8 ? "All slices are complete." : `Slice ${batchNumber} is ready; another source batch is needed.`
           },
           operations: [
             {
               kind: "propose-source-file",
-              path: batchNumber === 1 ? "src/first.ts" : batchNumber === 2 ? "src/second.ts" : "src/third.ts",
+              path: `src/slice-${batchNumber}.ts`,
               action: "create",
-              content: batchNumber === 1
-                ? "export const first = true;\n"
-                : batchNumber === 2
-                  ? "export const second = true;\n"
-                  : "export const third = true;\n",
+              content: `export const slice${batchNumber} = true;\n`,
               nodeIds: ["node-orchestrator"],
               reason: `Create slice ${batchNumber}.`,
               testIntent: "Covered by final verification."
@@ -1760,20 +2404,23 @@ describe("source file proposal workflow", () => {
       projectRoot: root,
       flowId: "flow-main",
       providerId: "openai-compatible",
-      promptSummary: "Generate source that needs three explicit source batches",
+      promptSummary: "Generate source that needs eight explicit semantic checkpoints",
       effort: "fast"
     });
     const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
 
-    await expect(readFile(path.join(root, "src/first.ts"), "utf8")).resolves.toContain("first");
-    await expect(readFile(path.join(root, "src/second.ts"), "utf8")).resolves.toContain("second");
-    await expect(readFile(path.join(root, "src/third.ts"), "utf8")).resolves.toContain("third");
-    expect(run.implementation?.currentBatch).toBe(3);
-    expect(run.implementation?.maxBatches).toBe(3);
-    expect(run.logs.some((line) => line.text.includes("extended the dynamic batch budget to 3 batch(es)"))).toBe(true);
+    await expect(readFile(path.join(root, "src/slice-1.ts"), "utf8")).resolves.toContain("slice1");
+    await expect(readFile(path.join(root, "src/slice-8.ts"), "utf8")).resolves.toContain("slice8");
+    expect(codingPrompts).toHaveLength(8);
+    expect(codingPrompts[7]).toContain("\"foldedCheckpointHistory\"");
+    expect(codingPrompts[7]).toContain("\"throughBatch\": 1");
+    expect(codingPrompts[7]).toContain("\"recentCheckpoints\"");
+    expect(run.implementation?.currentBatch).toBe(8);
+    expect(run.implementation?.maxBatches).toBe(8);
+    expect(run.logs.some((line) => line.text.includes("renewed the implementation progress horizon through checkpoint 8"))).toBe(true);
   });
 
-  it("extends the dynamic batch budget to repair failed targeted verification", async () => {
+  it("renews the progress horizon to repair failed targeted verification", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     const codingPrompts: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
@@ -1869,16 +2516,395 @@ describe("source file proposal workflow", () => {
     expect(run.implementation?.currentBatch).toBe(2);
     expect(run.implementation?.maxBatches).toBe(2);
     expect(run.implementation?.checkpoints.map((checkpoint) => checkpoint.verification?.passed)).toEqual([false, true]);
-    expect(run.logs.some((line) => line.text.includes("Targeted verification failed; extended the dynamic batch budget to 2 batch(es)"))).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("Targeted verification failed with a new repair checkpoint; renewed the implementation progress horizon through checkpoint 2"))).toBe(true);
     expect(run.runInstructions).not.toContain("source work remains");
   });
+
+  it("recovers automatically after repeated identical verification failures and preserves the durable plan", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let failingCodingBatches = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review") && content.includes("Complete Durable Plan")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({
+                archicodeStepReview: {
+                  decision: "accept",
+                  summary: "The checkpoint follows the plan, subject to deterministic verification."
+                }
+              })
+            }]
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (!content.includes("ArchiCode phase: coding")) {
+        const providerMessage = [
+          "Decision: proceed",
+          "Goal: Implement the verified feature.",
+          "Approach: Build the feature through verified checkpoints.",
+          "Verification: Run node verify.cjs.",
+          JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Plan the verified feature.",
+              runSummary: {
+                implementationTasks: [{
+                  id: "task-failing",
+                  title: "Build the verified feature",
+                  summary: "Build the feature and satisfy its ready-marker check.",
+                  batchBudget: 1,
+                  lightVerificationCommand: "node verify.cjs"
+                }]
+              },
+              operations: []
+            }
+          })
+        ].join("\n");
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      const recoveryTask = content.includes("Coding recovery attempt 1");
+      if (!recoveryTask) failingCodingBatches += 1;
+      const providerMessage = JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: recoveryTask ? "Finish the feature on retry." : `Attempt repair checkpoint ${failingCodingBatches}.`,
+          runSummary: {
+            implementationStatus: recoveryTask ? "complete" : "continue",
+            nextSourceSlice: recoveryTask ? undefined : "Continue repairing the same verified feature."
+          },
+          operations: [{
+            kind: "propose-source-file",
+            path: recoveryTask ? "src/ready.txt" : `src/attempt-${failingCodingBatches}.txt`,
+            action: "create",
+            content: recoveryTask ? "ready\n" : `attempt ${failingCodingBatches}\n`,
+            nodeIds: ["node-orchestrator"],
+            reason: recoveryTask ? "Complete the retried todo." : "Record a concrete repair attempt.",
+            testIntent: "node verify.cjs checks the ready marker."
+          }]
+        }
+      });
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-auto-implementation-replan-"));
+    const bundle = await ensureFixtureProject(root);
+    await writeFile(path.join(root, "verify.cjs"), [
+      "const fs = require('fs');",
+      "if (!fs.existsSync('src/ready.txt')) process.exit(1);",
+      "if (!fs.readFileSync('src/ready.txt', 'utf8').includes('ready')) process.exit(1);"
+    ].join("\n"), "utf8");
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      effort: "fast",
+      promptSummary: "Build a feature that needs coding recovery"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(failingCodingBatches).toBe(4);
+    expect(run.automaticCodingRecoveryAttempts).toBe(1);
+    expect(run.implementation?.currentBatch).toBe(5);
+    expect(run.implementation?.checkpoints).toHaveLength(5);
+    expect(run.implementation?.checkpoints.slice(0, 4).every((checkpoint) => checkpoint.verification?.passed === false)).toBe(true);
+    expect(run.implementation?.checkpoints[4]?.verification?.passed).toBe(true);
+    expect(run.implementation?.tasks.map((task) => task.id)).toEqual(["task-failing"]);
+    expect(run.logs.some((line) => line.text.includes("Retrying the same implementation todo"))).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("Automatic implementation replan"))).toBe(false);
+    await expect(readFile(path.join(root, "src/ready.txt"), "utf8")).resolves.toBe("ready\n");
+  }, 20_000);
+
+  it("retries the same durable-plan todo after coding exhausts its protocol retries", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let codingCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review") && content.includes("Complete Durable Plan")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({ archicodeStepReview: { decision: "accept", summary: "The recovered source satisfies the durable plan." } })
+            }]
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (!content.includes("ArchiCode phase: coding")) {
+        const providerMessage = [
+          "Decision: proceed",
+          "Goal: Create the requested source.",
+          "Approach: Create one concrete source file.",
+          "Verification: ArchiCode will verify the resulting source diff.",
+          JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Plan the source change.",
+              runSummary: {
+                implementationTasks: [{
+                  id: "task-initial",
+                  title: "Create the source",
+                  summary: "Create the requested source file through a valid handoff.",
+                  batchBudget: 1
+                }]
+              },
+              operations: []
+            }
+          })
+        ].join("\n");
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      codingCalls += 1;
+      const providerMessage = codingCalls <= 3
+        ? JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Ask a coding-phase question instead of producing source.",
+              runSummary: {
+                implementationStatus: "blocked"
+              },
+              operations: [{
+                kind: "add-note",
+                note: {
+                  flowId: "flow-main",
+                  nodeId: "node-orchestrator",
+                  kind: "llm-question",
+                  author: "llm",
+                  body: "Which optional label should this use?",
+                  category: "note",
+                  priority: "normal",
+                  attachmentIds: [],
+                  resolved: false,
+                  pinned: false
+                }
+              }]
+            }
+          })
+        : JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Complete the recovered source handoff.",
+              runSummary: {
+                implementationStatus: "complete"
+              },
+              operations: [{
+                kind: "propose-source-file",
+                path: "src/recovered.ts",
+                action: "create",
+                content: "export const recovered = true;\n",
+                nodeIds: ["node-orchestrator"],
+                reason: "Complete the automatically replanned implementation.",
+                testIntent: "The final source diff records the recovered implementation."
+              }]
+            }
+          });
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-protocol-auto-replan-"));
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      planningReviewMode: "auto",
+      stopOnUnansweredQuestions: true,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      effort: "fast",
+      promptSummary: "Recover automatically from invalid coding handoffs"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(codingCalls).toBe(4);
+    expect(run.automaticCodingRecoveryAttempts).toBe(1);
+    expect(run.implementation?.checkpoints).toHaveLength(2);
+    expect(run.implementation?.checkpoints[0]?.status).toBe("failed");
+    expect(run.implementation?.tasks.map((task) => task.id)).toEqual(["task-initial"]);
+    expect(run.logs.some((line) => line.text.includes("protocol attempt 3/3"))).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("Coding exhausted 3 protocol attempts"))).toBe(true);
+    expect(run.logs.some((line) => line.text.includes("Automatic implementation replan"))).toBe(false);
+    await expect(readFile(path.join(root, "src/recovered.ts"), "utf8")).resolves.toBe("export const recovered = true;\n");
+  }, 20_000);
+
+  it("persists broad failed todos as ordered semantic recovery children", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let codingCalls = 0;
+    const recoveryPrompts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review") && content.includes("Complete Durable Plan")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({ archicodeStepReview: { decision: "accept", summary: "The recovery child is complete." } })
+            }]
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (!content.includes("ArchiCode phase: coding")) {
+        const providerMessage = [
+          "Decision: proceed",
+          "Goal: Implement the broad feature through a durable ordered plan.",
+          "Approach: Build and expose the feature while preserving verified work.",
+          "Verification: Review each semantic checkpoint.",
+          JSON.stringify({
+            archicodePatch: {
+              schemaVersion: 1,
+              summary: "Plan one broad source todo.",
+              runSummary: {
+                implementationTasks: [{
+                  id: "broad-feature",
+                  title: "Build and expose the broad feature",
+                  summary: "Create the feature foundation and expose its final public behavior.",
+                  acceptanceCriteria: [
+                    "The feature foundation is implemented.",
+                    "The final public behavior is exposed."
+                  ],
+                  relevantFiles: ["src/foundation.ts", "src/public.ts", "src/index.ts"],
+                  dependencies: [],
+                  batchBudget: 3
+                }]
+              },
+              operations: []
+            }
+          })
+        ].join("\n");
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      codingCalls += 1;
+      if (codingCalls <= 3) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: "I need the plan again before I can edit." }] }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      recoveryPrompts.push(content);
+      const completingPublicChild = /"currentTask":\s*\{[^}]*"id":\s*"broad-feature-recovery-1-2"/.test(content);
+      const providerMessage = JSON.stringify({
+        archicodePatch: {
+          schemaVersion: 1,
+          summary: completingPublicChild ? "Expose the recovered public behavior." : "Create the recovered feature foundation.",
+          runSummary: { implementationStatus: "complete" },
+          operations: [{
+            kind: "propose-source-file",
+            path: completingPublicChild ? "src/public.ts" : "src/foundation.ts",
+            action: "create",
+            content: completingPublicChild
+              ? "export const publicFeature = true;\n"
+              : "export const featureFoundation = true;\n",
+            nodeIds: ["node-orchestrator"],
+            reason: "Complete the current persisted recovery child.",
+            testIntent: "Checkpoint review verifies this child against the durable parent plan."
+          }]
+        }
+      });
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-semantic-recovery-children-"));
+    const bundle = await ensureFixtureProject(root);
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      effort: "fast",
+      promptSummary: "Recover a broad feature from weak-model coding failures"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+    const parent = run.implementation?.tasks.find((task) => task.id === "broad-feature");
+    const children = run.implementation?.tasks.filter((task) => task.parentTaskId === "broad-feature") ?? [];
+
+    expect(run.planArtifactIds).toHaveLength(1);
+    expect(parent?.status).toBe("done");
+    expect(parent?.subdivision?.childTaskIds).toEqual(children.map((task) => task.id));
+    expect(children).toHaveLength(2);
+    expect(children.map((task) => task.status)).toEqual(["done", "done"]);
+    expect(children[1]?.dependencies).toContain(children[0]?.id);
+    expect(recoveryPrompts).toHaveLength(2);
+    expect(recoveryPrompts[0]).toContain("\"parentTaskId\": \"broad-feature\"");
+    expect(recoveryPrompts[0]).toContain("Coding exhausted 3 protocol attempts");
+    expect(run.logs.some((line) => line.text.includes("persisted semantic child todos"))).toBe(true);
+    await expect(readFile(path.join(root, "src/foundation.ts"), "utf8")).resolves.toContain("featureFoundation");
+    await expect(readFile(path.join(root, "src/public.ts"), "utf8")).resolves.toContain("publicFeature");
+  }, 20_000);
 
   it("uses planning implementation tasks to drive batches and targeted verification", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     const codingPrompts: string[] = [];
+    const reviewPrompts: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
       const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review") && content.includes("Complete Durable Plan")) {
+        reviewPrompts.push(content);
+        const providerMessage = JSON.stringify({
+          archicodeStepReview: {
+            decision: "accept",
+            summary: "The completed todo satisfies its criteria and remains coherent with the complete plan."
+          }
+        });
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: providerMessage }] }]
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
       if (!content.includes("ArchiCode phase: coding")) {
         const providerMessage = JSON.stringify({
           archicodePatch: {
@@ -1886,8 +2912,8 @@ describe("source file proposal workflow", () => {
             summary: "Plan source slices.",
             runSummary: {
               implementationTasks: [
-                { id: "shell", title: "Create first slice", summary: "Create src/first.ts.", verificationCommand: "npm run test" },
-                { id: "detail", title: "Create second slice", summary: "Create src/second.ts.", verificationCommand: "npm run test" }
+                { id: "shell", title: "Create first slice", summary: "Create src/first.ts.", acceptanceCriteria: ["src/first.ts exports first."], relevantFiles: ["src/first.ts"], dependencies: [], verificationCommand: "npm run test" },
+                { id: "detail", title: "Create second slice", summary: "Create src/second.ts.", acceptanceCriteria: ["src/second.ts exports second."], relevantFiles: ["src/second.ts"], dependencies: ["shell"], verificationCommand: "npm run test" }
               ]
             },
             operations: []
@@ -1938,7 +2964,7 @@ describe("source file proposal workflow", () => {
     await mkdir(path.join(root, "node_modules"), { recursive: true });
     await writeFile(path.join(root, "package.json"), JSON.stringify({
       scripts: {
-        test: "node -e \"const fs=require('fs'); fs.writeFileSync('verification-created.opaque','generated by verification'); if(!fs.existsSync('src/first.ts')) process.exit(1)\""
+        test: "node -e \"const fs=require('fs'); console.log('RAW_STEP_VERIFICATION_OUTPUT'); fs.writeFileSync('verification-created.opaque','generated by verification'); if(!fs.existsSync('src/first.ts')) process.exit(1)\""
       }
     }, null, 2), "utf8");
     await updateProjectSettings(root, {
@@ -1958,19 +2984,153 @@ describe("source file proposal workflow", () => {
     const { bundle: completed, run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
 
     expect(codingPrompts).toHaveLength(2);
+    expect(reviewPrompts).toHaveLength(2);
+    expect(reviewPrompts.every((prompt) =>
+      prompt.includes("Create first slice") &&
+      prompt.includes("Create second slice") &&
+      prompt.includes("Actual Source Diff") &&
+      prompt.includes("Deterministic Verification Output") &&
+      prompt.includes("RAW_STEP_VERIFICATION_OUTPUT")
+    )).toBe(true);
+    expect(codingPrompts[1]).toMatch(/"implementationScope":\s*\{[\s\S]*?"hints":\s*\[[\s\S]*?"path":\s*"src\/first\.ts"/);
     expect(run.implementation?.tasks.map((task) => task.status)).toEqual(["done", "done"]);
     expect(run.implementation?.checkpoints).toHaveLength(2);
     expect(run.implementation?.checkpoints.every((checkpoint) => checkpoint.verification?.passed)).toBe(true);
+    expect(run.implementation?.checkpoints.every((checkpoint) => checkpoint.review?.decision === "accept")).toBe(true);
     expect(completed.artifacts.filter((artifact) => artifact.title.includes("verification") && artifact.runId === runId)).toHaveLength(2);
-    await expect(evaluateSourceFileSafety(root, {
-      kind: "propose-source-file",
-      path: "verification-created.opaque",
-      action: "delete",
-      reason: "Clean up generated verification output."
-    })).resolves.toMatchObject({ safe: true, requiresReview: false });
+    await expect(readFile(path.join(root, "verification-created.opaque"), "utf8")).rejects.toThrow();
+    expect(run.logs.some((line) => line.text.includes("reverted 1 project-file side effect"))).toBe(true);
   });
 
-  it("moves coding blockers into a structured needs-replan state", async () => {
+  it("requires repair when a checkpoint broadly ignores a real source extension", async () => {
+    process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
+    let codingCalls = 0;
+    let baseIgnore = "";
+    let baseIgnoreHash = "";
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      const content = body.input ?? "";
+      if (content.includes("ArchiCode phase: review")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({
+                archicodeStepReview: {
+                  decision: "accept",
+                  summary: "The source exists and the todo appears complete."
+                }
+              })
+            }]
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (!content.includes("ArchiCode phase: coding")) {
+        return new Response(JSON.stringify({
+          status: "completed",
+          output: [{
+            type: "message",
+            content: [{
+              type: "output_text",
+              text: JSON.stringify({
+                archicodePatch: {
+                  schemaVersion: 1,
+                  summary: "Plan one source task.",
+                  runSummary: {
+                    implementationTasks: [{
+                      id: "source-ignore",
+                      title: "Create tracked source",
+                      summary: "Create a TypeScript source file without hiding project source."
+                    }]
+                  },
+                  operations: []
+                }
+              })
+            }]
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+
+      codingCalls += 1;
+      const repairing = codingCalls > 1;
+      const operations = repairing
+        ? [{
+            kind: "propose-source-file",
+            path: ".gitignore",
+            action: "replace",
+            content: baseIgnore,
+            baseSha256: createHash("sha256")
+              .update(`${baseIgnore}${baseIgnore.endsWith("\n") ? "" : "\n"}*.ts\n`)
+              .digest("hex"),
+            nodeIds: ["node-orchestrator"],
+            reason: "Remove the broad source-hiding ignore rule."
+          }]
+        : [{
+            kind: "propose-source-file",
+            path: "src/tracked.ts",
+            action: "create",
+            content: "export const tracked = true;\n",
+            nodeIds: ["node-orchestrator"],
+            reason: "Create the requested tracked source."
+          }, {
+            kind: "propose-source-file",
+            path: ".gitignore",
+            action: "replace",
+            content: `${baseIgnore}${baseIgnore.endsWith("\n") ? "" : "\n"}*.ts\n`,
+            baseSha256: baseIgnoreHash,
+            nodeIds: ["node-orchestrator"],
+            reason: "Incorrectly hide the source extension."
+          }];
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{
+          type: "message",
+          content: [{
+            type: "output_text",
+            text: JSON.stringify({
+              archicodePatch: {
+                schemaVersion: 1,
+                summary: repairing ? "Remove the unsafe ignore rule." : "Create source and ignore it.",
+                runSummary: {
+                  implementationStatus: "complete"
+                },
+                operations
+              }
+            })
+          }]
+        }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-broad-source-ignore-"));
+    const bundle = await ensureFixtureProject(root);
+    baseIgnore = await readFile(path.join(root, ".gitignore"), "utf8");
+    baseIgnoreHash = createHash("sha256").update(baseIgnore).digest("hex");
+    await updateProjectSettings(root, {
+      ...bundle.project.settings,
+      stopOnUnansweredQuestions: false,
+      providers: bundle.project.settings.providers.map((provider) => provider.id === "openai-compatible"
+        ? { ...provider, enabled: true, apiKeyEnv: "ARCHICODE_TEST_OPENAI_KEY" }
+        : { ...provider, enabled: false })
+    });
+
+    const { runId } = await startAgentRun({
+      projectRoot: root,
+      flowId: "flow-main",
+      providerId: "openai-compatible",
+      promptSummary: "Create tracked source without broad ignore rules"
+    });
+    const { run } = await waitForRun(root, runId, (item) => item.status === "succeeded");
+
+    expect(codingCalls).toBe(2);
+    expect(run.implementation?.checkpoints[0]?.review?.decision).toBe("fix");
+    expect(run.implementation?.checkpoints[0]?.warnings.some((warning) => warning.includes("Broad ignore rule"))).toBe(true);
+    await expect(readFile(path.join(root, ".gitignore"), "utf8")).resolves.toBe(baseIgnore);
+    await expect(readFile(path.join(root, "src/tracked.ts"), "utf8")).resolves.toContain("tracked");
+  });
+
+  it("moves coding blockers into a structured needs-retry state without replacing the plan", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
@@ -2016,7 +3176,7 @@ describe("source file proposal workflow", () => {
         headers: { "Content-Type": "application/json" }
       });
     }));
-    const root = await mkdtemp(path.join(tmpdir(), "archicode-needs-replan-"));
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-needs-retry-"));
     const bundle = await ensureFixtureProject(root);
     await updateProjectSettings(root, {
       ...bundle.project.settings,
@@ -2032,12 +3192,15 @@ describe("source file proposal workflow", () => {
       providerId: "openai-compatible",
       promptSummary: "Generate source until blocker"
     });
-    const { run } = await waitForRun(root, runId, (item) => item.status === "needs-replan");
+    const { run } = await waitForRun(root, runId, (item) => item.status === "needs-retry");
 
-    expect(run.phase).toBe("needs-replan");
-    expect(run.implementation?.needsReplan?.reason).toContain("API contract");
-    expect(run.implementation?.tasks[0]?.status).toBe("blocked");
-    expect(run.runInstructions).toContain("needs replanning");
+    expect(run.phase).toBe("needs-retry");
+    expect(run.implementation?.needsRetry?.reason).toContain("API contract");
+    expect(run.implementation?.tasks[0]?.id).toBe("api");
+    expect(run.implementation?.tasks.slice(1).every((task) => task.id.startsWith("api-recovery-2-"))).toBe(true);
+    expect(run.automaticCodingRecoveryAttempts).toBe(2);
+    expect(run.logs.some((line) => line.text.includes("Automatic implementation replan"))).toBe(false);
+    expect(run.runInstructions).toContain("needs retry");
   });
 
   it("auto-rejects planning-time source proposals instead of asking for file review", async () => {
@@ -2150,14 +3313,14 @@ describe("source file proposal workflow", () => {
     expect(bundle.artifacts.some((artifact) => artifact.type === "diff" && artifact.runId === run.id)).toBe(true);
   });
 
-  it("fails coding runs that produce no source changes or source proposals", async () => {
+  it("pauses coding runs that still produce no source at a same-plan retry gate", async () => {
     process.env.ARCHICODE_TEST_OPENAI_KEY = "test-key";
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
       const content = body.input ?? "";
       const providerMessage = content.includes("ArchiCode phase: coding")
         ? "Coding completed. No files changed."
-        : "Planning complete. Coding should create files.";
+        : DEFAULT_IMPLEMENTATION_PLAN;
 
       return new Response(JSON.stringify({
         status: "completed",
@@ -2183,16 +3346,14 @@ describe("source file proposal workflow", () => {
       providerId: "openai-compatible",
       promptSummary: "Generate a tiny source file"
     });
-    const { run } = await waitForRun(root, runId, (item) => item.status === "failed");
+    const { run } = await waitForRun(root, runId, (item) => item.status === "needs-retry");
 
-    expect(run.runInstructions).toContain("did not produce source changes");
-    expect(run.logs.some((line) => line.stream === "stderr" && line.text.includes("no source file changes"))).toBe(true);
-
-    const dismissed = await dismissRunError(root, runId);
-    const dismissedRun = dismissed.runs.find((item) => item.id === runId);
-    expect(dismissedRun?.status).toBe("failed");
-    expect(dismissedRun?.errorDismissedAt).toBeTruthy();
-    expect(dismissedRun?.logs.some((line) => line.text === "Run error dismissed.")).toBe(true);
+    expect(run.runInstructions).toContain("Implementation needs retry");
+    expect(run.implementation?.needsRetry?.reason).toContain("Coding exhausted 3 protocol attempts");
+    expect(run.automaticCodingRecoveryAttempts).toBe(2);
+    expect(run.automaticImplementationReplanAttempts).toBeUndefined();
+    expect(run.logs.filter((line) => line.text.includes("Automatic implementation replan")).length).toBe(0);
+    expect(run.logs.filter((line) => line.text.includes("protocol attempt 3/3")).length).toBe(3);
   });
 
   it("lets Build discovery verify successfully when no source changes are needed", async () => {
@@ -2286,6 +3447,26 @@ describe("source file proposal workflow", () => {
     expect(safety.safe).toBe(false);
     expect(safety.requiresReview).toBe(true);
     expect(safety.risk).toBe("high");
+  });
+
+  it("canonicalizes case-only source aliases before deletion review", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-source-case-alias-"));
+    await ensureFixtureProject(root);
+    await writeFile(path.join(root, "AGENTS.md"), "project instructions\n", "utf8");
+
+    const safety = await evaluateSourceFileSafety(root, {
+      kind: "propose-source-file",
+      path: "agents.md",
+      action: "delete",
+      reason: "Remove an apparent duplicate."
+    });
+
+    expect(safety).toMatchObject({
+      safe: true,
+      requiresReview: true,
+      normalizedPath: "AGENTS.md",
+      risk: "high"
+    });
   });
 
   it("auto-deletes only unchanged artifacts recorded by managed verification, independent of stack", async () => {

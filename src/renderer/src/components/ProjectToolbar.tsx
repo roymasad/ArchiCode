@@ -52,6 +52,7 @@ import { isSubflowIgnored } from "@shared/graph";
 import { providerHasCompletedCapabilityCheck, providerImageInputSupportStatus, providerModelOutputTokenLimit } from "@shared/providerCapabilities";
 import { researchPersonalities, type GlobalResearchPersonality, type GlobalResearchVerbosity } from "@shared/researchPersonality";
 import { runtimeInsight } from "@shared/runtimeInsights";
+import { PROVIDER_DEFAULT_TEMPERATURE_VALUE, temperatureControlForProvider, temperatureValues } from "@shared/temperatureControls";
 import { stripAnsiEscapes } from "@shared/terminalText";
 import type { LocalePreference, LocaleState } from "@shared/i18n/locale";
 import { applyRendererLocale, t } from "../i18n";
@@ -209,6 +210,7 @@ export function ProjectToolbar({
     activeFlowId,
     selectedNodeId,
     selectedNodeIds,
+    runTargetRefreshPendingRunIds,
     reload,
     runAgent,
     runProfile,
@@ -270,6 +272,7 @@ export function ProjectToolbar({
     activeFlowId: state.activeFlowId,
     selectedNodeId: state.selectedNodeId,
     selectedNodeIds: state.selectedNodeIds,
+    runTargetRefreshPendingRunIds: state.runTargetRefreshPendingRunIds,
     reload: state.reload,
     runAgent: state.runAgent,
     runProfile: state.runProfile,
@@ -704,6 +707,7 @@ export function ProjectToolbar({
   const contextBudgetPlan = draft ? deriveContextBudgetPlan(draft) : null;
   const showMacKeychainNote = isMacRuntime();
   const runChangeBlocked = Boolean(bundle?.runs.some(isRunBlockingNewChange));
+  const runTargetsRefreshing = runTargetRefreshPendingRunIds.length > 0;
   const activeFlow = bundle
     ? bundle.flows.find((flow) => flow.id === activeFlowId) ?? bundle.flows.find((flow) => flow.id === bundle.project.activeFlowId) ?? bundle.flows[0] ?? null
     : null;
@@ -817,7 +821,9 @@ export function ProjectToolbar({
     : runCommand
       ? `Run configured app command: ${runCommand}`
       : "Ask AI to detect or create a Run App target.";
-  const aiRunTooltip = runChangeBlocked
+  const aiRunTooltip = runTargetsRefreshing
+    ? `${t("AI Run")} — Finalizing runtime targets from the completed run.`
+    : runChangeBlocked
     ? `${t("AI Run")} — A run is already active or waiting for review.`
     : `${t("AI Run")} — Choose Build or a Run App target.`;
 
@@ -1637,8 +1643,30 @@ export function ProjectToolbar({
     description: string,
     policy: PhaseModelPolicy,
     onChange: (patch: Partial<PhaseModelPolicy>) => void
-  ) => enabledProvider ? (
-    <article key={key} className="provider-card" data-llm-profile={key}>
+  ) => {
+    if (!enabledProvider) return null;
+    const temperatureControl = temperatureControlForProvider(enabledProvider, policy);
+    const configuredTemperature = temperatureControl.mode === "configurable"
+      && policy.temperature !== undefined
+      && policy.temperature >= temperatureControl.min
+      && policy.temperature <= temperatureControl.max
+      ? policy.temperature
+      : undefined;
+    const temperatureOptions = temperatureControl.mode === "configurable"
+      ? [
+          { value: PROVIDER_DEFAULT_TEMPERATURE_VALUE, label: t("Provider default") },
+          ...temperatureValues(temperatureControl).map((value) => ({
+            value: String(value),
+            label: String(value)
+          }))
+        ]
+      : [{
+          value: PROVIDER_DEFAULT_TEMPERATURE_VALUE,
+          label: temperatureControl.mode === "unsupported" ? t("Not supported") : t("Provider default")
+        }];
+
+    return (
+      <article key={key} className="provider-card" data-llm-profile={key}>
       <div className="provider-card-head">
         <span className="llm-profile-card-title">
           <span className="llm-profile-card-heading">
@@ -1653,16 +1681,14 @@ export function ProjectToolbar({
         <Badge tone={policy.reasoningMode === "high" ? "accent" : "neutral"}>{t("{{reasoningMode}} reasoning", { reasoningMode: policy.reasoningMode })}</Badge>
       </div>
       <div className="settings-two-col">
-        <Field label={t("Temperature")}>
-          <TextInput
-            type="number"
-            min={0}
-            max={2}
-            step={0.1}
-            value={policy.temperature ?? ""}
-            onChange={(event) => onChange({
-              temperature: event.target.value === "" ? undefined : Number(event.target.value)
+        <Field label={t("Temperature")} hint={temperatureControl.hint}>
+          <Select
+            value={configuredTemperature === undefined ? PROVIDER_DEFAULT_TEMPERATURE_VALUE : String(configuredTemperature)}
+            disabled={temperatureControl.mode !== "configurable"}
+            onValueChange={(value) => onChange({
+              temperature: value === PROVIDER_DEFAULT_TEMPERATURE_VALUE ? undefined : Number(value)
             })}
+            options={temperatureOptions}
           />
         </Field>
         <Field label={t("Reasoning")}>
@@ -1702,8 +1728,9 @@ export function ProjectToolbar({
           />
         </Field>
       </div>
-    </article>
-  ) : null;
+      </article>
+    );
+  };
 
   const toggleSkill = (skillId: string, enabled: boolean) => {
     if (!draft) return;
@@ -2089,7 +2116,7 @@ export function ProjectToolbar({
                       type="button"
                       size="sm"
                       aria-label={t("AI Run")}
-                      disabled={!bundle || runChangeBlocked}
+                      disabled={!bundle || runChangeBlocked || runTargetsRefreshing}
                     >
                       <Play size={16} />
                       <span>{t("Run")}</span>

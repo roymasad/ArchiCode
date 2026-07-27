@@ -1053,8 +1053,8 @@ async function sendResearchChatMessageTurn(input: SendResearchChatMessageInput &
   const delphiTestingToolEnabled = !delphiSuppressedByActionIntent && (subagentSettings?.delphiTesting ?? true);
   const delphiModelPreflight = effectiveDelphiModelPreflight(provider);
   const subagentTools = researchSubagentTools({ mergeResolutionToolEnabled, graphReconciliationToolEnabled, sherlockResearchToolEnabled, delphiTestingToolEnabled });
-  // Goal state and the decision to leave memory unchanged are host-owned.
-  // The optional memory tool only adds semantic detail the host cannot infer.
+  // Goal state remains host-owned. Semantic conversation memory is captured by
+  // the required update-memory sink in the provider's final response.
   const sinkTools = researchSinkTools();
   const researchMcpTools = [
     ...researchProjectFileTools(),
@@ -1414,7 +1414,7 @@ async function sendResearchChatMessageTurn(input: SendResearchChatMessageInput &
     structuredVerificationDelegationRequired
       ? "EXPLICIT TEST OBJECTIVE: The user asked for executable test or runtime-audit work. Own the investigation and choose useful preliminary actions yourself, but do not finish or claim coverage until you have delegated the executable audit to archicode_spawn_delphi. Put the full requested scope and acceptance criteria in that delegation."
       : "",
-    "Goal progress and Research memory are host-observed state. Do not spend tool calls updating or narrating them.",
+    "Goal progress is host-observed state. Research memory is semantic: in the same final response as your visible answer, call archicode_update_memory exactly once with a concise cumulative plain-text summary and every durable structured item from this turn. Use an empty object only for a truly ephemeral turn. Do not narrate the bookkeeping.",
     "ARCHICODE ACTION VOCABULARY: AI Implement/implementation job means coding work that changes source files. Run App/runtime target means launching a configured app or dev server for the user to interact with. Verification audit means Delphi executes checks and inspects behavior; it is not a substitute for launching Run App. npm run build is a shell command, not a Run App target. If bare 'run' is ambiguous, ask whether the user means Run App, AI Implement, or verification. 'Run it so I can test it' means launch Run App and must not be broadened into a build or Delphi audit unless the user also asks for verification.",
     "PROJECT KNOWLEDGE: Session research memory above keeps this chat coherent. Separately, use archicode_project_remember_note only for small important knowledge that should be available to future chats in this project. Use archicode_chat_create_artifact for large reports, raw research, detailed plans, comparisons, or working journals that belong to this chat. Do not duplicate ordinary conversation into either surface.",
     "GRAPH LAYOUT: For exact planning-graph node positions, sizes, spacing, or collision checks, call archicode_read_graph_layout. It reads the current loaded project graph directly. Do not inspect, list, search, or read persisted .archicode flow JSON files to recover canvas geometry.",
@@ -2066,7 +2066,7 @@ async function sendResearchChatMessageTurn(input: SendResearchChatMessageInput &
     }
     nextSession = researchChatSessionSchema.parse({
       ...nextSession,
-      summary: compactSummary(nextSession.summary, failedPicasso && !changeSet ? undefined : parsed?.summary, assistantMessage.content),
+      summary: compactSummary(nextSession.summary, failedPicasso && !changeSet ? undefined : parsed?.summary),
       memory: nextSession.memory,
       orchestration: changeSet
         ? trackResearchChangeSetTodo(orchestrationForSession, changeSet, assistantMessage.id, assistantCreatedAt)
@@ -2074,13 +2074,18 @@ async function sendResearchChatMessageTurn(input: SendResearchChatMessageInput &
       messages: [...priorMessages, ...supersedeMessages, assistantMessage],
       updatedAt: iso()
     });
-    nextSession = applyResearchTurnMemory(nextSession, capturedMemoryDelta, {
+    const semanticMemoryDelta = capturedMemoryDelta ?? (parsed?.summary?.trim()
+      ? { summary: parsed.summary.trim() }
+      : undefined);
+    nextSession = applyResearchTurnMemory(nextSession, semanticMemoryDelta, {
       userMessage,
       assistantMessage
     });
     nextSession = applyHostObservedResearchMemory(nextSession, {
       userMessage,
       assistantMessage
+    }, {
+      semanticMemoryCaptured: semanticMemoryDelta !== undefined
     });
     if (changeSet && !graphLockRunsAfterTurn.length && shouldAutoApproveResearchChangeSet(bundle.project.settings.researchAutoApproveGraphChanges, changeSet)) {
       try {
@@ -4830,8 +4835,7 @@ function titleFromMessage(content: string): string {
   return cleaned.length > 56 ? `${cleaned.slice(0, 55)}...` : cleaned || "Research chat";
 }
 
-function compactSummary(previous: string, next: string | undefined, answer: string): string {
+function compactSummary(previous: string, next: string | undefined): string {
   if (next?.trim()) return next.trim().slice(0, 5000);
-  const merged = [previous, answer.replace(/\s+/g, " ").slice(0, 600)].filter(Boolean).join("\n");
-  return merged.slice(-5000);
+  return previous.trim().slice(-5000);
 }

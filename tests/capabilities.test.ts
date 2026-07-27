@@ -600,7 +600,7 @@ describe("provider mcp tool loops", () => {
     expect(firstBody.thinking).toEqual({ type: "adaptive", display: "omitted" });
     expect(secondBody.thinking).toBeUndefined();
     expect(secondBody.output_config).toBeUndefined();
-    expect(secondBody.temperature).toBe(0.2);
+    expect(secondBody.temperature).toBeUndefined();
     expect(progress.join("\n")).toContain("Retrying once without Anthropic thinking controls");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });

@@ -39,7 +39,9 @@ import type { QuarantinedPatchOperation } from "../../shared/patchExtraction";
 import { sourceFileProposalNodeIds } from "../../shared/sourceHandoff";
 import { mediaTypeForFile } from "./artifacts";
 import { addNote, deleteNote, updateNoteResolved } from "./notes";
-import { PROJECT_STATE_DIR, exists, id, iso, projectStatePath, readJson, readTextIfExists, safeParseMany, safeParseOne, readJsonDirectory, sha256File, writeJson } from "./persistence";
+import { PROJECT_STATE_DIR, exists, id, iso, projectStatePath, readJson, readTextIfExists, resolveProjectVisiblePath, safeParseMany, safeParseOne, readJsonDirectory, sha256File, writeJson } from "./persistence";
+import { withProjectControlStateRead } from "./projectStateGuard";
+import { isRunScaffoldStagingPath } from "./sourceSnapshot";
 
 export type PatchProposalView = {
   artifact: Artifact;
@@ -67,128 +69,140 @@ export type PersistedPatchProposal = {
   suggestedQuestions?: string[];
   sourceAttribution?: Array<{ path: string; nodeIds: string[] }>;
   implementationEffort?: Exclude<RunEffort, "auto">;
-  implementationTasks?: Array<{ id?: string; title: string; summary?: string; verificationCommand?: string; lightVerificationCommand?: string; batchBudget?: number }>;
+  implementationTasks?: Array<{
+    id?: string;
+    title: string;
+    summary?: string;
+    acceptanceCriteria?: string[];
+    relevantFiles?: string[];
+    dependencies?: string[];
+    verificationCommand?: string;
+    lightVerificationCommand?: string;
+    batchBudget?: number;
+  }>;
   warnings?: string[];
   quarantinedOperations?: QuarantinedPatchOperation[];
   validationError?: string;
 };
 
 export async function listPatchProposals(projectRoot: string): Promise<PatchProposalView[]> {
-  await ensureProject(projectRoot);
-  const artifactFiles = await readdir(projectStatePath(projectRoot, "artifacts"));
-  const proposals: PatchProposalView[] = [];
+  return withProjectControlStateRead(projectRoot, async () => {
+    await ensureProject(projectRoot);
+    const artifactFiles = await readdir(projectStatePath(projectRoot, "artifacts"));
+    const proposals: PatchProposalView[] = [];
 
-  for (const fileName of artifactFiles.filter((file) => file.endsWith(".json")).sort()) {
-    const filePath = projectStatePath(projectRoot, "artifacts", fileName);
-    const raw = await readJson<Record<string, unknown>>(filePath, {});
-    if (!("archicodePatch" in raw)) continue;
+    for (const fileName of artifactFiles.filter((file) => file.endsWith(".json")).sort()) {
+      const filePath = projectStatePath(projectRoot, "artifacts", fileName);
+      const raw = await readJson<Record<string, unknown>>(filePath, {});
+      if (!("archicodePatch" in raw)) continue;
 
-    const artifactResult = artifactSchema.safeParse(raw);
-    const proposalResult = llmPatchProposalSchema.safeParse(raw.archicodePatch);
-    const validationErrors: string[] = [];
+      const artifactResult = artifactSchema.safeParse(raw);
+      const proposalResult = llmPatchProposalSchema.safeParse(raw.archicodePatch);
+      const validationErrors: string[] = [];
 
-    if (!artifactResult.success) {
-      validationErrors.push(...artifactResult.error.issues.map((issue) => `${fileName}: ${issue.path.join(".")} ${issue.message}`));
+      if (!artifactResult.success) {
+        validationErrors.push(...artifactResult.error.issues.map((issue) => `${fileName}: ${issue.path.join(".")} ${issue.message}`));
+      }
+
+      if (!proposalResult.success) {
+        validationErrors.push(...proposalResult.error.issues.map((issue) => `${fileName}: archicodePatch.${issue.path.join(".")} ${issue.message}`));
+      }
+
+      if (artifactResult.success) {
+        proposals.push({
+          artifact: artifactResult.data,
+          proposal: proposalResult.success ? proposalResult.data : raw.archicodePatch,
+          review: await readPatchReviewWithinStableState(projectRoot, artifactResult.data.id),
+          validationErrors
+        });
+      }
     }
 
-    if (!proposalResult.success) {
-      validationErrors.push(...proposalResult.error.issues.map((issue) => `${fileName}: archicodePatch.${issue.path.join(".")} ${issue.message}`));
-    }
-
-    if (artifactResult.success) {
-      proposals.push({
-        artifact: artifactResult.data,
-        proposal: proposalResult.success ? proposalResult.data : raw.archicodePatch,
-        review: await readPatchReview(projectRoot, artifactResult.data.id),
-        validationErrors
-      });
-    }
-  }
-
-  return proposals;
+    return proposals;
+  });
 }
 
 export async function readArtifactText(projectRoot: string, artifactRelativePath: string): Promise<string> {
-  const root = await realpath(projectRoot);
-  const absolutePath = await realpath(path.resolve(projectRoot, artifactRelativePath));
-  if (!absolutePath.startsWith(`${root}${path.sep}`)) {
-    throw new Error("Artifact preview is limited to files inside the project folder.");
-  }
-  const fileStat = await stat(absolutePath);
-  const mediaType = mediaTypeForFile(absolutePath);
-  if (isSupportedTextAttachmentMediaType(mediaType)) {
-    if (fileStat.size > 12_000_000) {
-      return `Preview omitted. Artifact is ${(fileStat.size / 1024 / 1024).toFixed(1)} MB, which is larger than the document extraction limit.`;
+  return withProjectControlStateRead(projectRoot, async () => {
+    const absolutePath = await resolveProjectVisiblePath(projectRoot, artifactRelativePath);
+    const fileStat = await stat(absolutePath);
+    const mediaType = mediaTypeForFile(absolutePath);
+    if (isSupportedTextAttachmentMediaType(mediaType)) {
+      if (fileStat.size > 12_000_000) {
+        return `Preview omitted. Artifact is ${(fileStat.size / 1024 / 1024).toFixed(1)} MB, which is larger than the document extraction limit.`;
+      }
+      if (mediaType.startsWith("text/") && fileStat.size > 250_000) {
+        return `Preview omitted. Artifact is ${(fileStat.size / 1024).toFixed(1)} KB, which is larger than the inline preview limit.`;
+      }
+      const extracted = await extractTextDocument(absolutePath, mediaType);
+      const prefix = extracted.extracted
+        ? [
+            "[text extracted from document attachment]",
+            ...extracted.warnings.slice(0, 3).map((warning) => `[extraction warning] ${warning}`)
+          ].join("\n")
+        : "";
+      if (absolutePath.endsWith(".json")) {
+        try {
+          const parsed = JSON.parse(extracted.text) as Record<string, unknown>;
+          if (parsed.type === "plan") {
+            return [prefix, JSON.stringify(parsed, null, 2)].filter(Boolean).join("\n");
+          }
+          for (const key of ["diff", "patch", "text", "content"]) {
+            if (typeof parsed[key] === "string") return [prefix, parsed[key]].filter(Boolean).join("\n");
+          }
+          return [prefix, JSON.stringify(parsed, null, 2)].filter(Boolean).join("\n");
+        } catch {
+          return [prefix, extracted.text].filter(Boolean).join("\n");
+        }
+      }
+      return [prefix, extracted.text].filter(Boolean).join("\n");
     }
-    if (mediaType.startsWith("text/") && fileStat.size > 250_000) {
+    if (fileStat.size > 250_000) {
       return `Preview omitted. Artifact is ${(fileStat.size / 1024).toFixed(1)} KB, which is larger than the inline preview limit.`;
     }
-    const extracted = await extractTextDocument(absolutePath, mediaType);
-    const prefix = extracted.extracted
-      ? [
-          "[text extracted from document attachment]",
-          ...extracted.warnings.slice(0, 3).map((warning) => `[extraction warning] ${warning}`)
-        ].join("\n")
-      : "";
+    const text = await readFile(absolutePath, "utf8");
     if (absolutePath.endsWith(".json")) {
       try {
-        const parsed = JSON.parse(extracted.text) as Record<string, unknown>;
-        if (parsed.type === "plan") {
-          return [prefix, JSON.stringify(parsed, null, 2)].filter(Boolean).join("\n");
-        }
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed.type === "plan") return JSON.stringify(parsed, null, 2);
         for (const key of ["diff", "patch", "text", "content"]) {
-          if (typeof parsed[key] === "string") return [prefix, parsed[key]].filter(Boolean).join("\n");
+          if (typeof parsed[key] === "string") return parsed[key];
         }
-        return [prefix, JSON.stringify(parsed, null, 2)].filter(Boolean).join("\n");
+        return JSON.stringify(parsed, null, 2);
       } catch {
-        return [prefix, extracted.text].filter(Boolean).join("\n");
+        return text;
       }
     }
-    return [prefix, extracted.text].filter(Boolean).join("\n");
-  }
-  if (fileStat.size > 250_000) {
-    return `Preview omitted. Artifact is ${(fileStat.size / 1024).toFixed(1)} KB, which is larger than the inline preview limit.`;
-  }
-  const text = await readFile(absolutePath, "utf8");
-  if (absolutePath.endsWith(".json")) {
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (parsed.type === "plan") return JSON.stringify(parsed, null, 2);
-      for (const key of ["diff", "patch", "text", "content"]) {
-        if (typeof parsed[key] === "string") return parsed[key];
-      }
-      return JSON.stringify(parsed, null, 2);
-    } catch {
-      return text;
-    }
-  }
-  return text;
+    return text;
+  });
 }
 
 export async function readArtifactDataUrl(projectRoot: string, artifactRelativePath: string): Promise<string> {
-  const root = await realpath(projectRoot);
-  const absolutePath = await realpath(path.resolve(projectRoot, artifactRelativePath));
-  if (!absolutePath.startsWith(`${root}${path.sep}`)) {
-    throw new Error("Artifact preview is limited to files inside the project folder.");
-  }
-  const previewMediaTypes: Record<string, string> = {
-    ".avif": "image/avif",
-    ".bmp": "image/bmp",
-    ".svg": "image/svg+xml"
-  };
-  const mediaType = previewMediaTypes[path.extname(absolutePath).toLowerCase()] ?? mediaTypeForFile(absolutePath);
-  if (!mediaType.startsWith("image/")) {
-    throw new Error("Inline artifact previews are only available for image attachments.");
-  }
-  const fileStat = await stat(absolutePath);
-  if (fileStat.size > 8_000_000) {
-    throw new Error(`Image preview omitted. Artifact is ${(fileStat.size / 1024 / 1024).toFixed(1)} MB.`);
-  }
-  const bytes = await readFile(absolutePath);
-  return `data:${mediaType};base64,${bytes.toString("base64")}`;
+  return withProjectControlStateRead(projectRoot, async () => {
+    const absolutePath = await resolveProjectVisiblePath(projectRoot, artifactRelativePath);
+    const previewMediaTypes: Record<string, string> = {
+      ".avif": "image/avif",
+      ".bmp": "image/bmp",
+      ".svg": "image/svg+xml"
+    };
+    const mediaType = previewMediaTypes[path.extname(absolutePath).toLowerCase()] ?? mediaTypeForFile(absolutePath);
+    if (!mediaType.startsWith("image/")) {
+      throw new Error("Inline artifact previews are only available for image attachments.");
+    }
+    const fileStat = await stat(absolutePath);
+    if (fileStat.size > 8_000_000) {
+      throw new Error(`Image preview omitted. Artifact is ${(fileStat.size / 1024 / 1024).toFixed(1)} MB.`);
+    }
+    const bytes = await readFile(absolutePath);
+    return `data:${mediaType};base64,${bytes.toString("base64")}`;
+  });
 }
 
 export async function readPatchReview(projectRoot: string, artifactId: string): Promise<PatchReviewRecord | null> {
+  return withProjectControlStateRead(projectRoot, () => readPatchReviewWithinStableState(projectRoot, artifactId));
+}
+
+async function readPatchReviewWithinStableState(projectRoot: string, artifactId: string): Promise<PatchReviewRecord | null> {
   const reviewPath = projectStatePath(projectRoot, "reviews", `${artifactId}.json`);
   if (!(await exists(reviewPath))) return null;
   return patchReviewRecordSchema.parse(await readJson(reviewPath, null));
@@ -452,6 +466,13 @@ export async function autoPatchDecision(
     };
   }
   if (operation.kind === "propose-run-profile") {
+    if (isRunScaffoldStagingPath(operation.profile.cwd)) {
+      return {
+        operationIndex,
+        decision: "rejected",
+        reason: "Harness-owned gaia-staging-* directories are temporary scaffold state and cannot become Run targets."
+      };
+    }
     return {
       operationIndex,
       decision: "accepted",
@@ -586,6 +607,9 @@ export async function applyProposedRunProfileOperation(projectRoot: string, oper
     throw new Error("Build targets are locked in Project Settings. AI run-target changes are not allowed.");
   }
   const profile = operation.profile;
+  if (isRunScaffoldStagingPath(profile.cwd)) {
+    throw new Error("Harness-owned gaia-staging-* directories are temporary scaffold state and cannot become Run targets.");
+  }
   const existingProfiles = project.settings.runTargetProfiles;
   const hasProfile = existingProfiles.some((item) => item.id === profile.id);
   if (hasProfile && operation.mode === "create") {
@@ -807,6 +831,43 @@ export async function writeRunCreatedFileProvenance(projectRoot: string, records
   await writeJson(runCreatedFileProvenancePath(projectRoot), records);
 }
 
+function runCreatedProvenanceTarget(projectRoot: string, filePath: string): { path: string; targetPath: string } | null {
+  const normalizedPath = filePath.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+  if (
+    !normalizedPath ||
+    path.posix.isAbsolute(normalizedPath) ||
+    path.win32.isAbsolute(filePath) ||
+    normalizedPath.split("/").some((part) => part === "" || part === "..")
+  ) {
+    return null;
+  }
+  const targetPath = path.resolve(projectRoot, normalizedPath);
+  return isSameOrInside(projectRoot, targetPath) ? { path: normalizedPath, targetPath } : null;
+}
+
+export async function recordRunCreatedFilePaths(
+  projectRoot: string,
+  runId: string,
+  filePaths: readonly string[]
+): Promise<void> {
+  const nextByPath = new Map(
+    (await readRunCreatedFileProvenance(projectRoot)).map((record) => [record.path, record])
+  );
+  for (const filePath of filePaths) {
+    const resolved = runCreatedProvenanceTarget(projectRoot, filePath);
+    if (!resolved) continue;
+    const sha256 = await sha256File(resolved.targetPath).catch(() => null);
+    if (!sha256) continue;
+    nextByPath.set(resolved.path, {
+      path: resolved.path,
+      sha256,
+      runId,
+      recordedAt: iso()
+    });
+  }
+  await writeRunCreatedFileProvenance(projectRoot, [...nextByPath.values()].sort((a, b) => a.path.localeCompare(b.path)));
+}
+
 export async function recordRunCreatedFiles(
   projectRoot: string,
   runId: string,
@@ -818,7 +879,15 @@ export async function recordRunCreatedFiles(
   for (const record of existing) {
     const beforeContent = before.get(record.path);
     const afterContent = after.get(record.path);
-    if (afterContent === undefined) continue;
+    if (afterContent === undefined) {
+      if (beforeContent !== undefined) continue;
+      const resolved = runCreatedProvenanceTarget(projectRoot, record.path);
+      const currentHash = resolved
+        ? await sha256File(resolved.targetPath).catch(() => null)
+        : null;
+      if (currentHash === record.sha256) nextByPath.set(record.path, record);
+      continue;
+    }
     const beforeHash = beforeContent === undefined ? null : sourceContentSha256(beforeContent);
     const afterHash = sourceContentSha256(afterContent);
     if (record.runId === runId && beforeHash === record.sha256) {
@@ -937,20 +1006,54 @@ export async function removeRunCreatedFileProvenance(projectRoot: string, normal
   await writeRunCreatedFileProvenance(projectRoot, records.filter((record) => record.path !== normalizedPath));
 }
 
+async function canonicalProjectRelativePath(root: string, requestedPath: string): Promise<string> {
+  const requestedSegments = requestedPath.split("/").filter(Boolean);
+  const canonicalSegments: string[] = [];
+  let currentDirectory = root;
+  for (let index = 0; index < requestedSegments.length; index += 1) {
+    const requestedSegment = requestedSegments[index]!;
+    const entries = await readdir(currentDirectory, { withFileTypes: true }).catch(() => []);
+    const exact = entries.find((entry) => entry.name === requestedSegment);
+    const folded = entries.filter((entry) => entry.name.toLowerCase() === requestedSegment.toLowerCase());
+    const selected = exact ?? (folded.length === 1 ? folded[0] : undefined);
+    if (!selected) {
+      if (folded.length > 1) {
+        throw new Error(`Path casing is ambiguous at ${[...canonicalSegments, requestedSegment].join("/")}. Use the exact on-disk filename.`);
+      }
+      return [...canonicalSegments, ...requestedSegments.slice(index)].join("/");
+    }
+    canonicalSegments.push(selected.name);
+    currentDirectory = path.join(currentDirectory, selected.name);
+  }
+  return canonicalSegments.join("/");
+}
+
 export async function evaluateSourceFileSafety(
   projectRoot: string,
   operation: SourceFileProposal,
   options: { runId?: string } = {}
 ): Promise<SourceFileSafetyResult> {
-  const normalizedPath = operation.path.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!normalizedPath || normalizedPath.includes("\0")) {
+  const requestedPath = operation.path.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!requestedPath || requestedPath.includes("\0")) {
     return { safe: false, requiresReview: true, reason: "Path is empty or invalid.", risk: "high" };
   }
-  if (normalizedPath.split("/").some((part) => part === "..")) {
-    return { safe: false, requiresReview: true, reason: "Path traversal is not allowed.", normalizedPath, risk: "high" };
+  if (requestedPath.split("/").some((part) => part === "..")) {
+    return { safe: false, requiresReview: true, reason: "Path traversal is not allowed.", normalizedPath: requestedPath, risk: "high" };
   }
 
   const root = await realpath(projectRoot);
+  let normalizedPath: string;
+  try {
+    normalizedPath = await canonicalProjectRelativePath(root, requestedPath);
+  } catch (error) {
+    return {
+      safe: false,
+      requiresReview: true,
+      reason: error instanceof Error ? error.message : String(error),
+      normalizedPath: requestedPath,
+      risk: "high"
+    };
+  }
   const targetPath = path.resolve(root, normalizedPath);
   if (!isSameOrInside(root, targetPath)) {
     return { safe: false, requiresReview: true, reason: "Target path escapes the project root.", normalizedPath, risk: "high" };

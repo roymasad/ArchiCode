@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { protectedProjectControlStateRoot } from "./projectStateGuard";
 
 export const PROJECT_STATE_DIR = ".archicode";
 
@@ -15,7 +16,50 @@ export function iso(): string {
 }
 
 export function projectStatePath(projectRoot: string, ...segments: string[]): string {
-  return path.join(projectRoot, PROJECT_STATE_DIR, ...segments);
+  return path.join(
+    protectedProjectControlStateRoot(projectRoot) ?? path.join(projectRoot, PROJECT_STATE_DIR),
+    ...segments
+  );
+}
+
+function isSameOrInsidePath(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * Resolves a user-visible project-relative path without rejecting the
+ * protected `.archicode` view while a direct-write provider is active.
+ *
+ * The lexical path must always stay inside the project. Only the first
+ * `.archicode` segment may be remapped to the harness-owned live control root;
+ * ordinary project symlinks still cannot escape the project folder.
+ */
+export async function resolveProjectVisiblePath(projectRoot: string, relativePath: string): Promise<string> {
+  if (typeof relativePath !== "string" || relativePath.includes("\0")) {
+    throw new Error("Project path is invalid.");
+  }
+  const root = await realpath(projectRoot);
+  const lexicalCandidate = path.resolve(root, relativePath || ".");
+  if (!isSameOrInsidePath(root, lexicalCandidate)) {
+    throw new Error("Path is outside the project folder.");
+  }
+
+  const projectRelative = path.relative(root, lexicalCandidate);
+  const segments = projectRelative.split(path.sep).filter(Boolean);
+  const protectedControlRoot = protectedProjectControlStateRoot(projectRoot);
+  const usesProtectedControlRoot = segments[0] === PROJECT_STATE_DIR && Boolean(protectedControlRoot);
+  const containmentRoot = usesProtectedControlRoot
+    ? await realpath(protectedControlRoot!)
+    : root;
+  const physicalCandidate = usesProtectedControlRoot
+    ? path.resolve(containmentRoot, ...segments.slice(1))
+    : lexicalCandidate;
+  const resolved = await realpath(physicalCandidate);
+  if (!isSameOrInsidePath(containmentRoot, resolved)) {
+    throw new Error("Path is outside the project folder.");
+  }
+  return resolved;
 }
 
 export function safeParseOptional<S extends z.ZodTypeAny>(schema: S, value: unknown): z.infer<S> | undefined {
@@ -75,12 +119,16 @@ export async function writeJson(filePath: string, value: unknown): Promise<void>
 
 export function isFlowStateFile(filePath: string): boolean {
   const normalized = filePath.split(path.sep).join("/");
-  return normalized.includes(`/${PROJECT_STATE_DIR}/flows/`) && normalized.endsWith(".json");
+  return (
+    normalized.includes(`/${PROJECT_STATE_DIR}/flows/`) ||
+    normalized.includes("/control-live/flows/")
+  ) && normalized.endsWith(".json");
 }
 
 export function isSharedProjectFile(filePath: string): boolean {
   const normalized = filePath.split(path.sep).join("/");
-  return normalized.endsWith(`/${PROJECT_STATE_DIR}/project.json`);
+  return normalized.endsWith(`/${PROJECT_STATE_DIR}/project.json`) ||
+    normalized.endsWith("/control-live/project.json");
 }
 
 export function projectToDisk(value: unknown): unknown {

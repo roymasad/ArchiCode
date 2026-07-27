@@ -6,6 +6,12 @@ import path from "node:path";
 import { runtimeServiceSchema } from "../../shared/schema";
 import type { ProjectSettings, Run, RuntimeService } from "../../shared/schema";
 import { classifyCommandRisk } from "../../shared/execution";
+import {
+  runtimeUrlFromText,
+  runtimeUrlPattern,
+  runtimeUrlsFromText,
+  selectRuntimeServiceUrl
+} from "../../shared/runtimeUrl";
 import { stripAnsiEscapes } from "../../shared/terminalText";
 import { evaluateFilesystemScope, normalizeForCompare } from "./contextBuilder";
 import { loadProject } from "./projectStore";
@@ -17,6 +23,8 @@ type ActiveRuntimeService = {
   child?: ChildProcessWithoutNullStreams;
   initiallyOccupiedPorts?: number[];
   urlObservedFromProcess?: boolean;
+  configuredUrl?: string;
+  diagnosticUrlPatterns?: string[];
 };
 
 export const activeRuntimeServices = new Map<string, ActiveRuntimeService>();
@@ -193,18 +201,11 @@ export async function resolveProfileCwd(projectRoot: string, relativeCwd: string
   return { cwd, relativeCwd: relative === "" ? "" : relative.replace(/\\/g, "/") };
 }
 
-export const runtimeUrlPattern = /(https?:\/\/[^\s"'<>),]+)/g;
-
-export function runtimeUrlFromText(text: string): string | undefined {
-  return Array.from(stripAnsiEscapes(text).matchAll(runtimeUrlPattern), (match) => match[1]?.replace(/[.,;]+$/, ""))
-    .find((url): url is string => Boolean(url));
-}
+export { runtimeUrlFromText, runtimeUrlPattern };
 
 export async function harnessWebContext(enabled: boolean, ...texts: Array<string | undefined>): Promise<string> {
   if (!enabled) return "";
-  const urls = [...new Set(texts.join("\n").match(runtimeUrlPattern)?.map((url) => url.replace(/[.,;]+$/, "")) ?? [])]
-    .filter((url) => url.startsWith("http://") || url.startsWith("https://"))
-    .slice(0, 5);
+  const urls = runtimeUrlsFromText(texts.join("\n")).slice(0, 5);
   if (!urls.length) return "";
   const fetched: string[] = [];
   for (const url of urls) {
@@ -230,13 +231,21 @@ export function nativeWebSearchEnabled(settings: ProjectSettings): boolean {
   return settings.webSearch.enabled && (settings.webSearch.provider ?? "native") === "native";
 }
 
-export function appendRuntimeLog(service: RuntimeService, stream: "system" | "stdout" | "stderr", text: string): RuntimeService {
+export function appendRuntimeLog(
+  service: RuntimeService,
+  stream: "system" | "stdout" | "stderr",
+  text: string,
+  configuredUrl?: string,
+  diagnosticUrlPatterns: string[] = []
+): RuntimeService {
   const at = iso();
   const cleanText = stripAnsiEscapes(text);
-  const discoveredUrl = stream === "system" ? undefined : runtimeUrlFromText(cleanText);
+  const discoveredUrl = stream === "system"
+    ? undefined
+    : runtimeUrlFromText(cleanText, configuredUrl ?? service.url, diagnosticUrlPatterns);
   return runtimeServiceSchema.parse({
     ...service,
-    url: discoveredUrl ?? service.url,
+    url: selectRuntimeServiceUrl(service.url, discoveredUrl, configuredUrl, diagnosticUrlPatterns),
     lastOutputAt: at,
     logs: [...service.logs, { at, stream, text: cleanText }].slice(-500)
   });
@@ -410,7 +419,14 @@ export async function waitForRuntimeServiceReady(
       .map((entry) => entry.text)
       .join("\n");
     const activeEntry = activeRuntimeServices.get(serviceId);
-    const observedProcessUrl = Boolean(activeEntry?.urlObservedFromProcess || runtimeUrlFromText(processOutput));
+    const observedProcessUrl = Boolean(
+      activeEntry?.urlObservedFromProcess
+      || runtimeUrlFromText(
+        processOutput,
+        activeEntry?.configuredUrl ?? profile?.url,
+        activeEntry?.diagnosticUrlPatterns ?? profile?.diagnosticUrlPatterns
+      )
+    );
     let serviceUrlPort: number | undefined;
     if (service.url) {
       try {
@@ -597,13 +613,32 @@ export async function startRuntimeService(input: {
         : [])
     ]
   });
-  activeRuntimeServices.set(serviceId, { service, initiallyOccupiedPorts, urlObservedFromProcess: false });
+  activeRuntimeServices.set(serviceId, {
+    service,
+    initiallyOccupiedPorts,
+    urlObservedFromProcess: false,
+    configuredUrl: profile?.url,
+    diagnosticUrlPatterns: profile?.diagnosticUrlPatterns ?? []
+  });
 
   const update = (stream: "system" | "stdout" | "stderr", text: string): void => {
     const current = activeRuntimeServices.get(serviceId);
     if (!current) return;
-    if (stream !== "system" && runtimeUrlFromText(text)) current.urlObservedFromProcess = true;
-    current.service = appendRuntimeLog(current.service, stream, text);
+    const observedUrl = stream === "system"
+      ? undefined
+      : runtimeUrlFromText(
+        text,
+        current.configuredUrl ?? current.service.url,
+        current.diagnosticUrlPatterns
+      );
+    if (observedUrl) current.urlObservedFromProcess = true;
+    current.service = appendRuntimeLog(
+      current.service,
+      stream,
+      text,
+      current.configuredUrl,
+      current.diagnosticUrlPatterns
+    );
     activeRuntimeServices.set(serviceId, current);
   };
   const system = (text: string): void => update("system", text);

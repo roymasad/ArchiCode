@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildFileDependencyGraph } from "../src/main/importer/fileGraph";
 import { refreshProjectGraphEvidence } from "../src/main/importer/evidenceRefresh";
-import { buildCodeKnowledgeSnapshot, codeKnowledgeSnapshotNeedsRefresh, readCodeKnowledgeSnapshot, writeCodeKnowledgeSnapshot } from "../src/main/importer/knowledgeSnapshot";
+import {
+  buildCodeKnowledgeSnapshot,
+  codeKnowledgeFileFreshness,
+  codeKnowledgeSnapshotNeedsRefresh,
+  readCodeKnowledgeSnapshot,
+  writeCodeKnowledgeSnapshot
+} from "../src/main/importer/knowledgeSnapshot";
 import { parseFiles } from "../src/main/importer/parsers";
 import { scanRepository } from "../src/main/importer/scanner";
 import { ensureFixtureProject } from "../src/main/storage/projectStore";
@@ -46,7 +52,17 @@ describe("local code knowledge snapshot", () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "archicode-code-knowledge-"));
     roots.push(root);
     await writeCodeKnowledgeSnapshot(root, snapshot);
-    expect(await readCodeKnowledgeSnapshot(root)).toEqual(snapshot);
+    const stored = await readCodeKnowledgeSnapshot(root);
+    expect(stored).toMatchObject({
+      version: snapshot.version,
+      generatedAt: snapshot.generatedAt,
+      source: snapshot.source,
+      stats: snapshot.stats,
+      communities: snapshot.communities
+    });
+    expect(stored?.nodes).toHaveLength(snapshot.nodes.length);
+    expect(stored?.edges).toHaveLength(snapshot.edges.length);
+    expect(stored?.fileHashes).toEqual({});
   }, 30_000);
 
   it("enforces the local rendering/storage node cap", () => {
@@ -82,6 +98,25 @@ describe("local code knowledge snapshot", () => {
     const changedAt = new Date(generatedAtMs + 5000);
     await utimes(path.join(root, "src/a.ts"), changedAt, changedAt);
     expect(await codeKnowledgeSnapshotNeedsRefresh(root, snapshot)).toBe(true);
+  });
+
+  it("binds reusable file knowledge to current content hashes", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "archicode-code-hashes-"));
+    roots.push(root);
+    await mkdir(path.join(root, "src"), { recursive: true });
+    await writeFile(path.join(root, "src/a.ts"), "export const a = 1;\n", "utf8");
+    const snapshot = buildCodeKnowledgeSnapshot({
+      scan: { files: [{ relPath: "src/a.ts", ext: ".ts", sizeBytes: 20, language: "typescript" }], truncated: false, stats: { totalFiles: 1, byLanguage: { typescript: 1 } } },
+      parsed: [],
+      fileGraph: { edges: [], externalsByFile: new Map(), unresolved: [], resolutionRate: 1 },
+      source: "evidence-refresh"
+    });
+    await writeCodeKnowledgeSnapshot(root, snapshot);
+    const stored = (await readCodeKnowledgeSnapshot(root))!;
+
+    expect((await codeKnowledgeFileFreshness(root, stored, ["src/a.ts"]))[0]?.status).toBe("current");
+    await writeFile(path.join(root, "src/a.ts"), "export const a = 2;\n", "utf8");
+    expect((await codeKnowledgeFileFreshness(root, stored, ["src/a.ts"]))[0]?.status).toBe("changed");
   });
 
   it("refreshes Code Knowledge without rewriting architecture flows", async () => {

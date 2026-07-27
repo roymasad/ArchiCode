@@ -20,6 +20,7 @@ import { addNote, attachNodeReferences, deleteNote, purgeResolvedNotes, purgeSys
 import { mediaTypeForFile } from "./storage/artifacts";
 import { applyPatchProposal, listPatchProposals, readArtifactDataUrl, readArtifactText } from "./storage/patches";
 import { applyPresentationPatch, archicodeGitAttributesStatus, checkGlobalProvider, createProject, deleteProjectState, enableArchicodeGitAttributes, ensureEmptyCodebaseProject, ensureProject, loadProject, repairProject, saveFlow, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateNode, updateProjectDetails, updateProjectSettings } from "./storage/projectStore";
+import { recoverInterruptedProjectStateProtection } from "./storage/projectStateGuard";
 import { approveRun, cancelRun, dismissRunError, rejectRun, removeRunFromQueue, reportBug, retryRun, runAgent, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun, updateBugIncident } from "./storage/runEngine";
 import { generateRunReport, readRunReport } from "./storage/runReport";
 import { setRunUpdatePublisher } from "./storage/runLogs";
@@ -131,7 +132,7 @@ import { buildBriefingCuratorRealtimePrompt, buildResearchRealtimePrompt } from 
 import { deriveResearchChatContextPlanForModel } from "../shared/contextBudget";
 import { cancelRealtimeResearchTask, getRealtimeResearchTask, startRealtimeResearchTask, type RealtimeResearchTaskEvent, type StartRealtimeResearchTaskInput } from "./research/realtimeTasks";
 import { shutdownLocalProviderProcesses } from "./providers/localCli";
-import { projectStatePath, readJson, safeFileName, sha256File, writeJson } from "./storage/persistence";
+import { projectStatePath, readJson, resolveProjectVisiblePath, safeFileName, sha256File, writeJson } from "./storage/persistence";
 import { setDelphiToolCacheRoot } from "./testing/toolCache";
 import {
   mergeProjectMaintenanceChanges,
@@ -933,7 +934,19 @@ async function openProjectRoot(projectRoot: string): Promise<{ bundle: ProjectBu
     await forgetProjectRoot(normalizedRoot);
     throw new Error("Project folder was not found.");
   }
+  await recoverInterruptedProjectStateProtection(normalizedRoot);
   const hadProjectMetadata = existsSync(path.join(normalizedRoot, ".archicode", "project.json"));
+  if (!hadProjectMetadata) {
+    const state = await readAppState();
+    const knownProjectRoots = [state.lastProjectRoot, ...(state.recentProjectRoots ?? [])]
+      .filter((candidate): candidate is string => Boolean(candidate))
+      .map((candidate) => path.resolve(candidate));
+    if (knownProjectRoots.includes(normalizedRoot)) {
+      throw new Error(
+        "ArchiCode metadata is missing from a known project. The project was not reinitialized; recover .archicode or explicitly import it as a new project."
+      );
+    }
+  }
   const codebaseHints = detectCodebaseHints(normalizedRoot);
   const bundle = await syncBundleExternalMcpHost(syncBundleSleepBlocker(
     hadProjectMetadata ? await ensureProject(normalizedRoot) : await ensureEmptyCodebaseProject(normalizedRoot)
@@ -1231,18 +1244,9 @@ async function resolveProjectLocalPath(projectRoot: string, relativePath: string
   if (!projectRoot || !existsSync(projectRoot)) {
     throw new Error("Project folder was not found.");
   }
-  if (typeof relativePath !== "string" || relativePath.includes("\0")) {
-    throw new Error("Project path is invalid.");
-  }
-  const root = await realpath(projectRoot);
-  const candidate = path.resolve(root, relativePath || ".");
-  const candidateRealPath = await realpath(candidate);
-  const projectRelative = path.relative(root, candidateRealPath);
-  if (projectRelative.startsWith("..") || path.isAbsolute(projectRelative)) {
-    throw new Error("Path is outside the project folder.");
-  }
-  const entryStat = await stat(candidateRealPath);
-  return { absolutePath: candidateRealPath, isDirectory: entryStat.isDirectory() };
+  const absolutePath = await resolveProjectVisiblePath(projectRoot, relativePath);
+  const entryStat = await stat(absolutePath);
+  return { absolutePath, isDirectory: entryStat.isDirectory() };
 }
 
 function clipboardImageExtension(mediaType: string): string {

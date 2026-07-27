@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { researchChatSessionSchema, researchMemoryDeltaSchema, researchMemorySchema, researchOrchestrationSchema } from "../src/shared/schema";
+import { researchChatMessageSchema, researchChatSessionSchema, researchMemoryDeltaSchema, researchMemorySchema, researchOrchestrationSchema } from "../src/shared/schema";
 import {
   applyResearchMemoryDelta,
   checkpointResearchGoal,
   formatResearchOrchestrationForPrompt,
+  hostObservedResearchMemoryDelta,
   startResearchGoal,
   supersedePriorUnreviewedChangeSets,
   trackResearchChangeSetTodo
@@ -81,6 +82,78 @@ describe("durable research goals", () => {
     expect(names).not.toContain("archicode_start_goal");
     expect(names).not.toContain("archicode_checkpoint_goal");
     expect(names).not.toContain("archicode_leave_memory_unchanged");
+  });
+
+  it("organizes an omitted semantic sink into a clean turn summary and typed references", () => {
+    const createdAt = "2026-07-27T04:21:47.188Z";
+    const userMessage = researchChatMessageSchema.parse({
+      id: "user-project-question",
+      role: "user",
+      content: "what is this project?",
+      createdAt
+    });
+    const assistantMessage = researchChatMessageSchema.parse({
+      id: "assistant-project-answer",
+      role: "assistant",
+      content: [
+        "Based on [pixel-hat.com](https://pixel-hat.com/), **Pixel Hat** is a software product studio.",
+        "",
+        "The [New Website](archicode://project) uses [package.json](archicode://project-file/package.json),",
+        "[Website Plan](archicode://flow/flow-main), and [Product Goal](archicode://node/flow-main/node-project)."
+      ].join("\n"),
+      createdAt,
+      mcpToolCalls: [{
+        serverId: "archicode-internal-tools",
+        serverLabel: "ArchiCode Tools",
+        toolName: "web_open_url",
+        argumentsJson: "{\"url\":\"https://pixel-hat.com/\"}",
+        status: "succeeded",
+        createdAt
+      }]
+    });
+
+    const delta = hostObservedResearchMemoryDelta({ userMessage, assistantMessage });
+
+    expect(delta.summary).toBe([
+      "User asked: what is this project?",
+      "Archi answered: Based on pixel-hat.com, Pixel Hat is a software product studio."
+    ].join("\n"));
+    expect(delta.summary).not.toMatch(/[*#`]/);
+    expect(delta.facts).toEqual([
+      expect.objectContaining({ text: "Based on pixel-hat.com, Pixel Hat is a software product studio." })
+    ]);
+    expect(delta.links).toEqual([
+      expect.objectContaining({ url: "https://pixel-hat.com/", title: "pixel-hat.com" })
+    ]);
+    expect(delta.graphRefs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "project", title: "New Website" }),
+      expect.objectContaining({ kind: "flow", flowId: "flow-main", title: "Website Plan" }),
+      expect.objectContaining({ kind: "node", flowId: "flow-main", nodeId: "node-project", title: "Product Goal" })
+    ]));
+    expect(delta.fileRefs).toEqual([
+      expect.objectContaining({ path: "package.json", title: "package.json" })
+    ]);
+  });
+
+  it("does not turn a greeting into durable Research memory", () => {
+    const createdAt = "2026-07-27T04:18:35.609Z";
+    const delta = hostObservedResearchMemoryDelta({
+      userMessage: researchChatMessageSchema.parse({
+        id: "user-greeting",
+        role: "user",
+        content: "hi",
+        createdAt
+      }),
+      assistantMessage: researchChatMessageSchema.parse({
+        id: "assistant-greeting",
+        role: "assistant",
+        content: "Hello! I can help with this project.",
+        createdAt
+      })
+    });
+
+    expect(delta.summary).toBeUndefined();
+    expect(delta.facts).toEqual([]);
   });
 
   it("supersedes stale durable facts when conclusive evidence replaces them", () => {

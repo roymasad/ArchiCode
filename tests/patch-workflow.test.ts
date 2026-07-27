@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { applyPatchProposal, listPatchProposals } from "../src/main/storage/patches";
 import { ensureFixtureProject, loadProject, updateProjectSettings } from "../src/main/storage/projectStore";
 import { persistAndMaybeApplyPatchProposal } from "../src/main/storage/runEngine";
+import { withProtectedProjectControlState } from "../src/main/storage/projectStateGuard";
 
 async function createProjectWithProposal(kind: "unlocked" | "locked") {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-patch-test-"));
@@ -47,6 +48,21 @@ async function createProjectWithProposal(kind: "unlocked" | "locked") {
 }
 
 describe("patch proposal workflow", () => {
+  it("keeps proposal listing stable across protected control-state restoration", async () => {
+    const { projectRoot, artifact } = await createProjectWithProposal("unlocked");
+    let pendingProposals: ReturnType<typeof listPatchProposals> | undefined;
+
+    await withProtectedProjectControlState(projectRoot, async () => {
+      pendingProposals = listPatchProposals(projectRoot);
+    });
+
+    await expect(pendingProposals).resolves.toEqual([
+      expect.objectContaining({
+        artifact: expect.objectContaining({ id: artifact.id })
+      })
+    ]);
+  });
+
   it("preserves unusable provider handoffs as recoverable proposal artifacts", async () => {
     const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-invalid-handoff-test-"));
     await ensureFixtureProject(projectRoot);
@@ -575,6 +591,45 @@ describe("patch proposal workflow", () => {
 
     expect(persisted?.autoApplied).toBe(true);
     expect(bundle.project.settings.runTargetProfiles.find((profile) => profile.id === "docs-local-browser")?.label).toBe("Docs Browser");
+  });
+
+  it("rejects runtime profile proposals for harness scaffold staging directories", async () => {
+    const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-staging-profile-proposal-test-"));
+    await ensureFixtureProject(projectRoot);
+    const output = JSON.stringify({
+      archicodePatch: {
+        schemaVersion: 1,
+        summary: "Incorrectly expose temporary scaffold state.",
+        operations: [{
+          kind: "propose-run-profile",
+          mode: "create",
+          profile: {
+            id: "gaia-staging-a6d07d6536f7",
+            label: "Temporary Website",
+            kind: "web",
+            cwd: "gaia-staging-a6d07d6536f7",
+            runCommand: "npm run dev",
+            inferred: true,
+            targetRequired: false,
+            diagnosticCommands: [],
+            recoveryCommands: [],
+            retryAfterRecovery: true,
+            timeoutSeconds: 120
+          }
+        }]
+      }
+    });
+
+    const persisted = await persistAndMaybeApplyPatchProposal(projectRoot, "run-staging-profile-proposal", output);
+    const bundle = await loadProject(projectRoot);
+    const proposal = (await listPatchProposals(projectRoot))[0];
+
+    expect(persisted?.autoApplied).toBe(true);
+    expect(proposal?.artifact.status).toBe("rejected");
+    expect(proposal?.review?.results[0]?.status).toBe("rejected");
+    expect(bundle.project.settings.runTargetProfiles.some((profile) =>
+      profile.cwd === "gaia-staging-a6d07d6536f7"
+    )).toBe(false);
   });
 
   it("lists and applies accepted patch operations", async () => {

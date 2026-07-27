@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSubprocessEnv, classifyCommandRisk, commandAllowedBySettings, embeddedClassifyCommandRiskSource, embeddedSubprocessEnvSource, findReusableShellPolicy, isKnownBinary, isSensitiveEnvName } from "../src/shared/execution";
+import { buildSubprocessEnv, classifyCommandRisk, classifyCommandRiskForPlatform, commandAllowedBySettings, embeddedClassifyCommandRiskSource, embeddedSubprocessEnvSource, findReusableShellPolicy, isKnownBinary, isSensitiveEnvName } from "../src/shared/execution";
 import { createSeedProject } from "../src/shared/fixtures";
 
 describe("subprocess env scrub", () => {
@@ -77,9 +77,22 @@ describe("execution policy helpers", () => {
     expect(classifyCommandRisk("npm install view")).toBe("medium");
   });
 
+  it("requires explicit approval for destructive scaffolding over the project root", () => {
+    const incidentCommand = "npm exec --yes -- create-vite@latest . --template vue-ts --overwrite";
+    expect(classifyCommandRisk(incidentCommand)).toBe("high");
+    expect(classifyCommandRisk("npx create-vite@latest . --template vue-ts --force")).toBe("high");
+    expect(classifyCommandRisk("pnpm dlx create-vite ./scaffold --force")).toBe("medium");
+
+    const classify = new Function(`${embeddedClassifyCommandRiskSource("classify")}\nreturn classify;`)() as (command: string) => string;
+    expect(classify(incidentCommand)).toBe("high");
+  });
+
   it("classifies compound commands by their riskiest segment", () => {
     expect(classifyCommandRisk("npm view typescript versions --json | tail -n 20")).toBe("low");
     expect(classifyCommandRisk("npm view typescript version && npm view vue-tsc peerDependencies")).toBe("low");
+    expect(classifyCommandRisk("ls -la && cat .gitignore 2>/dev/null | head -40")).toBe("low");
+    expect(classifyCommandRisk("cat .gitignore 2>&1 | head -40")).toBe("low");
+    expect(classifyCommandRiskForPlatform("dir 2>NUL", "win32")).toBe("low");
     expect(classifyCommandRisk("npm install && npm test")).toBe("medium");
     expect(classifyCommandRisk("echo ok; rm -rf /")).toBe("high");
     // Piping into an interpreter executes the stream, so it stays high.
@@ -89,6 +102,8 @@ describe("execution policy helpers", () => {
     // destructive shell behavior remains high.
     expect(classifyCommandRisk("npm view typescript > versions.txt")).toBe("medium");
     expect(classifyCommandRisk("printf 'lorem ipsum\\n' > test.txt")).toBe("medium");
+    expect(classifyCommandRisk("cat .gitignore 2>errors.log | head -40")).toBe("high");
+    expect(classifyCommandRiskForPlatform("echo ok 2>NUL", "linux")).toBe("medium");
     expect(classifyCommandRisk("rm -rf / > removal.log")).toBe("high");
     expect(classifyCommandRisk("printf x > \"$(rm -rf /)\"")).toBe("high");
     expect(classifyCommandRisk("printf x > test.txt; rm -rf /")).toBe("high");
@@ -102,12 +117,15 @@ describe("execution policy helpers", () => {
   it("treats compound commands as known only when every segment is known", () => {
     expect(isKnownBinary("npm install && npm test")).toBe(true);
     expect(isKnownBinary("npm view typescript | tail -n 5")).toBe(true);
+    expect(isKnownBinary("ls -la && cat .gitignore 2>/dev/null | head -40")).toBe(true);
     expect(isKnownBinary("npm install && ./mystery-tool")).toBe(false);
     expect(isKnownBinary("printf 'ok' > test.txt")).toBe(true);
   });
 
   it("keeps the generated local-provider classifier aligned", () => {
     const classify = new Function(`${embeddedClassifyCommandRiskSource("classify")}\nreturn classify;`)() as (command: string) => string;
+    expect(classify("ls -la && cat .gitignore 2>/dev/null | head -40")).toBe("low");
+    expect(classify("cat .gitignore 2>&1 | head -40")).toBe("low");
     expect(classify("printf 'lorem ipsum\\n' > test.txt")).toBe("medium");
     expect(classify("printf x > \"$(rm -rf /)\"")).toBe("high");
   });

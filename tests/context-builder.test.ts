@@ -3,8 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildContext } from "../src/main/storage/contextBuilder";
+import { captureImplementationSourceBaseline } from "../src/main/storage/implementationSourceBaseline";
 import { addNote, attachNodeReferences } from "../src/main/storage/notes";
 import { createProject, ensureFixtureProject, loadProject, saveFlow, updateNode, updateProjectSettings } from "../src/main/storage/projectStore";
+import { writeRun } from "../src/main/storage/runLogs";
+import { runSchema } from "../src/shared/schema";
 
 describe("context builder controls", () => {
   it("omits disabled context sections", async () => {
@@ -39,6 +42,158 @@ describe("context builder controls", () => {
     expect(parsed.semanticRetrieval.authority).toBe("discovery-candidate");
     expect(parsed.semanticRetrieval.evidenceOrder).toContain("Implementation Scope is stronger structural orientation");
     expect(parsed.semanticRetrieval.guidance).toContain("never treat a match as permission");
+  });
+
+  it("keeps recent-run continuity without replaying raw historical transcripts", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-context-run-history-"));
+    await ensureFixtureProject(root);
+    const createdAt = new Date().toISOString();
+    const run = runSchema.parse({
+      id: "run-context-history",
+      flowId: "flow-main",
+      providerId: "codex-local",
+      status: "failed",
+      phase: "complete",
+      effort: "fast",
+      promptSummary: "Build the account settings experience.",
+      permission: { decision: "allowed" },
+      logs: [
+        { at: createdAt, stream: "system", text: `RAW_PROVIDER_TRANSCRIPT_${"x".repeat(20_000)}` },
+        { at: createdAt, stream: "stderr", text: "Verification failed because the route export was missing." }
+      ],
+      runMemory: {
+        summary: "The settings shell was created before verification failed.",
+        goal: "Build account settings.",
+        completedWork: ["Created the settings layout."],
+        failedAttempts: ["Route export remained missing."],
+        verification: ["npm run typecheck: exit 2"],
+        artifactIds: ["artifact-plan", "artifact-diff"],
+        todos: []
+      },
+      lastVerification: { command: "npm run typecheck", exitCode: 2, at: createdAt },
+      planArtifactIds: ["artifact-plan"],
+      sourceDiffArtifactIds: ["artifact-diff"],
+      createdAt,
+      completedAt: createdAt
+    });
+    await writeRun(root, run);
+
+    const context = await buildContext(root, "flow-main", undefined, "codex-local", undefined, { persistArtifacts: false });
+    const parsed = JSON.parse(context.text) as {
+      runHistoryPolicy: { format: string };
+      recentRuns: Array<Record<string, unknown> & {
+        lastError?: { text?: string };
+        runMemory?: { summary?: string };
+      }>;
+    };
+    const historicalRun = parsed.recentRuns.find((item) => item.id === run.id);
+
+    expect(parsed.runHistoryPolicy.format).toBe("compact continuity summaries");
+    expect(historicalRun).toBeDefined();
+    expect(historicalRun).not.toHaveProperty("logs");
+    expect(historicalRun).not.toHaveProperty("contextSummary");
+    expect(historicalRun?.lastError?.text).toContain("route export was missing");
+    expect(historicalRun?.runMemory?.summary).toContain("settings shell");
+    expect(JSON.stringify(historicalRun).length).toBeLessThan(8_000);
+    expect(context.text).not.toContain("RAW_PROVIDER_TRANSCRIPT_");
+  });
+
+  it("does not recursively feed context-manifest artifacts into later prompts", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-context-manifest-history-"));
+    await ensureFixtureProject(root);
+
+    await buildContext(root, "flow-main", undefined, "codex-local");
+    const nextContext = await buildContext(root, "flow-main", undefined, "codex-local", undefined, { persistArtifacts: false });
+    const parsed = JSON.parse(nextContext.text) as { artifacts: Array<{ type: string }> };
+
+    expect(parsed.artifacts.some((artifact) => artifact.type === "context-manifest")).toBe(false);
+  });
+
+  it("compacts completed-run artifacts to the durable plan and report", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-context-artifact-history-"));
+    await ensureFixtureProject(root);
+    const createdAt = "2026-07-26T12:00:00.000Z";
+    const completedAt = "2026-07-26T12:10:00.000Z";
+    const run = runSchema.parse({
+      id: "run-artifact-history",
+      flowId: "flow-main",
+      providerId: "codex-local",
+      status: "succeeded",
+      phase: "complete",
+      effort: "fast",
+      promptSummary: "Build the initial site.",
+      permission: { decision: "allowed" },
+      planArtifactIds: ["plan-artifact-history"],
+      sourceDiffArtifactIds: ["diff-artifact-history"],
+      reportArtifactId: "report-artifact-history",
+      createdAt,
+      completedAt
+    });
+    await writeRun(root, run);
+    const artifactDirectory = path.join(root, ".archicode", "artifacts");
+    const artifacts = [
+      {
+        id: "plan-artifact-history",
+        type: "plan",
+        title: "Durable implementation plan",
+        path: ".archicode/artifacts/plan-artifact-history.json",
+        runId: run.id,
+        createdAt
+      },
+      {
+        id: "batch-artifact-history",
+        type: "generated-file",
+        title: "Implementation batch 1",
+        path: ".archicode/artifacts/batch-artifact-history.json",
+        runId: run.id,
+        createdAt: "2026-07-26T12:04:00.000Z"
+      },
+      {
+        id: "review-artifact-history",
+        type: "generated-file",
+        title: "Implementation batch 1 plan review",
+        path: ".archicode/artifacts/review-artifact-history.json",
+        runId: run.id,
+        createdAt: "2026-07-26T12:05:00.000Z"
+      },
+      {
+        id: "diff-artifact-history",
+        type: "diff",
+        title: "Source diff",
+        path: ".archicode/artifacts/diff-artifact-history.json",
+        runId: run.id,
+        createdAt: "2026-07-26T12:06:00.000Z"
+      },
+      {
+        id: "verification-artifact-history",
+        type: "log",
+        title: "Implementation verification",
+        path: ".archicode/artifacts/verification-artifact-history.json",
+        runId: run.id,
+        createdAt: "2026-07-26T12:07:00.000Z"
+      },
+      {
+        id: "report-artifact-history",
+        type: "run-report",
+        title: "Job report",
+        path: ".archicode/artifacts/report-artifact-history.json",
+        runId: run.id,
+        createdAt: completedAt
+      }
+    ] as const;
+    await Promise.all(artifacts.map((artifact) =>
+      writeFile(path.join(artifactDirectory, `${artifact.id}.json`), JSON.stringify(artifact), "utf8")
+    ));
+
+    const context = await buildContext(root, "flow-main", undefined, "codex-local", undefined, { persistArtifacts: false });
+    const parsed = JSON.parse(context.text) as {
+      artifacts: Array<{ id: string; type: string }>;
+      contextManifest: { includedArtifactIds: string[] };
+    };
+    const includedIds = parsed.artifacts.map((artifact) => artifact.id);
+
+    expect(includedIds).toEqual(["plan-artifact-history", "report-artifact-history"]);
+    expect(parsed.contextManifest.includedArtifactIds).toEqual(includedIds);
   });
 
   it("adds fresh Git repository state to each agent context", async () => {
@@ -264,6 +419,12 @@ describe("context builder controls", () => {
     const parsed = JSON.parse(context.text) as {
       implementationScopePolicy: { authority: string; deterministicMeaning: string; guidance: string };
       selectedNode: { implementationScope?: { checkedAt?: string; claims: Array<{ relation: string; path: string }> } };
+      adaptivePlanning: {
+        mode: string;
+        sourceOfTruth: string;
+        initialScope: { nodeIds: string[]; files: Array<{ path: string; freshness: string; reasons: string[] }> };
+        expansionPolicy: string[];
+      };
     };
 
     expect(parsed.implementationScopePolicy.authority).toBe("advisory-best-effort");
@@ -276,22 +437,50 @@ describe("context builder controls", () => {
       expect.objectContaining({ relation: "own", path: "src/main/storage.ts" }),
       expect.objectContaining({ relation: "share", path: "src/main/storage.ts" })
     ]));
+    expect(parsed.adaptivePlanning.sourceOfTruth).toContain("current filesystem is authoritative");
+    expect(parsed.adaptivePlanning.initialScope.nodeIds).toContain(node.id);
+    expect(parsed.adaptivePlanning.initialScope.files).toContainEqual(expect.objectContaining({
+      path: "src/main/storage.ts",
+      freshness: "missing"
+    }));
+    expect(parsed.adaptivePlanning.expansionPolicy.join(" ")).toContain("without an arbitrary file ceiling");
   });
 
   it("adds no-scope AI Implement directives without selecting graph nodes", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "archicode-context-no-scope-"));
     const bundle = await ensureFixtureProject(root);
     const flow = bundle.flows[0]!;
+    await updateNode(root, flow.id, {
+      id: flow.nodes[0]!.id,
+      description: "Unrelated pending graph change."
+    }, "user");
+    await writeFile(path.join(root, "footer.ts"), "export const copyright = 'Old copy';\n", "utf8");
+    await writeFile(path.join(root, "unrelated.ts"), "export const unrelated = 1;\n", "utf8");
+    await captureImplementationSourceBaseline(root, { id: "run-before-chat-edit", flowId: flow.id });
+    await writeFile(path.join(root, "footer.ts"), "export const copyright = 'Current external copy';\n", "utf8");
+    await writeFile(path.join(root, "unrelated.ts"), "export const unrelated = 2;\n", "utf8");
 
     const context = await buildContext(root, flow.id, undefined, "offline-manual", {
       kind: "no-scope",
       flowId: flow.id,
       nodeIds: [],
       label: "No scope"
+    }, {
+      intentText: "Correct the typo in the footer copyright."
     });
     const parsed = JSON.parse(context.text) as {
       contextManifest: { selectedNodeIds: string[] };
       runScope: { kind: string; nodeIds: string[]; directive: string };
+      detailedNodes: unknown[];
+      pendingGraphChanges: unknown[];
+      adaptivePlanning: {
+        mode: string;
+        intent: string;
+        changeFrontier: { graphRecordCount: number };
+        sourceFreshness: { changedFileCount: number };
+        initialScope: { files: Array<{ path: string }> };
+        expansionPolicy: string[];
+      };
     };
 
     expect(parsed.runScope.kind).toBe("no-scope");
@@ -299,6 +488,16 @@ describe("context builder controls", () => {
     expect(parsed.runScope.directive).toContain("no-scope tactical edit");
     expect(parsed.runScope.directive).toContain("graph must be updated or approved first");
     expect(parsed.contextManifest.selectedNodeIds).toEqual([]);
+    expect(parsed.detailedNodes).toEqual([]);
+    expect(parsed.pendingGraphChanges).toEqual([]);
+    expect(parsed.adaptivePlanning.mode).toBe("tactical");
+    expect(parsed.adaptivePlanning.intent).toBe("Correct the typo in the footer copyright.");
+    expect(parsed.adaptivePlanning.changeFrontier.graphRecordCount).toBe(0);
+    expect(parsed.adaptivePlanning.sourceFreshness.changedFileCount).toBe(2);
+    expect(parsed.adaptivePlanning.initialScope.files).toContainEqual(expect.objectContaining({ path: "footer.ts" }));
+    expect(parsed.adaptivePlanning.initialScope.files).not.toContainEqual(expect.objectContaining({ path: "unrelated.ts" }));
+    expect(parsed.adaptivePlanning.expansionPolicy[0]).toContain("run intent");
+    expect(parsed.adaptivePlanning.expansionPolicy.join(" ")).toContain("not permission to inspect or edit unrelated files");
   });
 
   it("keeps unresolved and pinned notes in context while filtering other resolved notes", async () => {
@@ -431,24 +630,103 @@ describe("context builder controls", () => {
       id: "node-project",
       description: "User tightened the project model contract."
     }, "user");
+    await updateNode(root, "flow-main", {
+      id: "node-project",
+      description: "User finalized the current project model contract."
+    }, "user");
     const context = await buildContext(root, "flow-main", undefined, "offline-manual");
     const parsed = JSON.parse(context.text) as {
       detailedNodes: { id: string }[];
       graphChangeHistory: { includedPendingLimit: number; fullLedgerPath: string; note: string };
-      pendingGraphChanges: { kind: string; nodeIds: string[]; fieldPaths: string[]; snippets: { path: string; before?: string; after?: string }[] }[];
+      pendingGraphChanges: { kind: string; nodeIds: string[]; fieldPaths: string[]; recordCount: number; snippets: { path: string; before?: string; after?: string }[] }[];
     };
 
     expect(updated.graphChanges.some((change) => change.kind === "node-updated" && change.nodeIds.includes("node-project"))).toBe(true);
     expect(parsed.graphChangeHistory.includedPendingLimit).toBe(128);
     expect(parsed.graphChangeHistory.fullLedgerPath).toBe(".archicode/graph-changes.jsonl");
-    expect(parsed.graphChangeHistory.note).toContain("all historical graph change detail");
+    expect(parsed.graphChangeHistory.note).toContain("full append-only audit");
     expect(parsed.detailedNodes.some((node) => node.id === "node-project")).toBe(true);
+    expect(parsed.pendingGraphChanges).toHaveLength(1);
     expect(parsed.pendingGraphChanges[0]).toMatchObject({
       kind: "node-updated",
       nodeIds: ["node-project"],
-      fieldPaths: ["description"]
+      fieldPaths: ["description"],
+      recordCount: 2
     });
-    expect(parsed.pendingGraphChanges[0]?.snippets[0]?.after).toContain("User tightened");
+    expect(parsed.pendingGraphChanges[0]?.snippets[0]?.after).toContain("User finalized");
+  });
+
+  it("does not replay pending graph history older than the latest successful implementation", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-context-graph-frontier-"));
+    await ensureFixtureProject(root);
+    await updateNode(root, "flow-main", {
+      id: "node-project",
+      description: "Historical change already covered by a successful implementation."
+    }, "user");
+    const completedAt = new Date(Date.now() + 1_000).toISOString();
+    await writeRun(root, runSchema.parse({
+      id: "run-successful-frontier",
+      flowId: "flow-main",
+      providerId: "offline-manual",
+      status: "succeeded",
+      phase: "complete",
+      effort: "fast",
+      promptSummary: "Implement the current graph.",
+      permission: { decision: "allowed" },
+      logs: [],
+      createdAt: completedAt,
+      completedAt
+    }));
+
+    const context = await buildContext(root, "flow-main", undefined, "offline-manual", undefined, { persistArtifacts: false });
+    const parsed = JSON.parse(context.text) as {
+      pendingGraphChanges: unknown[];
+      adaptivePlanning: { changeFrontier: { graphRecordCount: number } };
+    };
+
+    expect(parsed.pendingGraphChanges).toEqual([]);
+    expect(parsed.adaptivePlanning.changeFrontier.graphRecordCount).toBe(0);
+  });
+
+  it("keeps unrelated pending graph changes outside a successful scoped run", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-context-scoped-frontier-"));
+    await ensureFixtureProject(root);
+    await updateNode(root, "flow-main", {
+      id: "node-project",
+      description: "Covered scoped change."
+    }, "user");
+    await updateNode(root, "flow-main", {
+      id: "node-canvas",
+      description: "Still-pending unrelated change."
+    }, "user");
+    const completedAt = new Date(Date.now() + 1_000).toISOString();
+    await writeRun(root, runSchema.parse({
+      id: "run-successful-node-frontier",
+      flowId: "flow-main",
+      nodeId: "node-project",
+      providerId: "offline-manual",
+      status: "succeeded",
+      phase: "complete",
+      purpose: "implement",
+      effort: "fast",
+      promptSummary: "Implement only Project Workspace.",
+      permission: { decision: "allowed" },
+      scope: { kind: "nodes", flowId: "flow-main", nodeIds: ["node-project"], label: "Project Workspace" },
+      affectedNodeIds: ["node-project"],
+      logs: [],
+      createdAt: completedAt,
+      completedAt
+    }));
+
+    const context = await buildContext(root, "flow-main", undefined, "offline-manual", undefined, { persistArtifacts: false });
+    const parsed = JSON.parse(context.text) as {
+      pendingGraphChanges: Array<{ nodeIds: string[] }>;
+      adaptivePlanning: { changeFrontier: { nodeIds: string[] } };
+    };
+
+    expect(parsed.pendingGraphChanges.some((change) => change.nodeIds.includes("node-project"))).toBe(false);
+    expect(parsed.pendingGraphChanges.some((change) => change.nodeIds.includes("node-canvas"))).toBe(true);
+    expect(parsed.adaptivePlanning.changeFrontier.nodeIds).toContain("node-canvas");
   });
 
   it("retires pending graph changes whose node was deleted, keeping surviving ones pending", async () => {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { COPYFILE_EXCL } from "node:constants";
 import { lookup } from "node:dns/promises";
-import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -31,6 +32,7 @@ const BRAVE_WEB_SEARCH_API_URL = "https://api.search.brave.com/res/v1/web/search
 const BRAVE_WEB_SEARCH_API_KEY_ENV = "ARCHICODE_BRAVE_SEARCH_API_KEY";
 const requireFromInternalTools = createRequire(import.meta.url);
 const IGNORED_DIRS = new Set([
+  ".archicode",
   "node_modules",
   ".git",
   "dist",
@@ -44,6 +46,195 @@ const IGNORED_DIRS = new Set([
   ".vite",
   ".turbo"
 ]);
+const SCAFFOLD_MERGE_EXCLUSIONS = new Set([
+  ".archicode",
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".cache",
+  ".vite",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  "target"
+]);
+
+function literalShellPath(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let unquoted = trimmed;
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith("\"") && trimmed.endsWith("\""))) {
+    unquoted = trimmed.slice(1, -1);
+  } else if (!/^[a-zA-Z0-9._@+/\-\\]+$/.test(trimmed)) {
+    return null;
+  }
+  if (!unquoted || /[\0$`*?[\]{}()<>|&;:]/.test(unquoted)) return null;
+  return unquoted;
+}
+
+/**
+ * Recognizes a deliberately narrow, non-interpolating file write:
+ *
+ *   cat > relative/path << 'LITERAL_DELIMITER'
+ *   ...literal content...
+ *   LITERAL_DELIMITER
+ *
+ * The quoted delimiter is mandatory, so the shell cannot execute substitutions
+ * from model-authored file content. Other shell commands remain on the normal
+ * risk/approval path.
+ */
+function quotedHereDocWrite(command: string): { target: string; content: string } | null {
+  const lines = command.replace(/\r\n?/g, "\n").split("\n");
+  while (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length < 3) return null;
+  const header = lines[0]!.trim();
+  const delimiterMatch = header.match(/<<\s*(['"])([a-zA-Z_][a-zA-Z0-9_]*)\1/);
+  if (!delimiterMatch || delimiterMatch.index === undefined) return null;
+  const withoutDelimiter = `${header.slice(0, delimiterMatch.index)} ${header.slice(delimiterMatch.index + delimiterMatch[0].length)}`.trim();
+  const writeMatch = withoutDelimiter.match(/^cat\s*>\s*(.+)$/);
+  if (!writeMatch) return null;
+  const delimiter = delimiterMatch[2]!;
+  if (lines[lines.length - 1] !== delimiter) return null;
+  const target = literalShellPath(writeMatch[1]!);
+  if (!target) return null;
+  return {
+    target,
+    content: `${lines.slice(1, -1).join("\n")}\n`
+  };
+}
+
+function normalizedProjectRelativePath(value: string): string | null {
+  const normalized = value.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+  if (!normalized || normalized.startsWith("/") || normalized.startsWith("~") || /^[a-zA-Z]:/.test(normalized)) return null;
+  const segments = normalized.split("/");
+  if (segments.some((segment) => !segment || segment === ".." || segment.toLowerCase() === ".archicode")) return null;
+  return segments.filter((segment) => segment !== ".").join("/");
+}
+
+export function runOwnedStagingWriteTarget(
+  command: string,
+  relativeCwd: string,
+  scaffoldStagingDirectory: string
+): string | null {
+  return runOwnedStagingWrite(command, relativeCwd, scaffoldStagingDirectory)?.targetPath ?? null;
+}
+
+export function runOwnedStagingWrite(
+  command: string,
+  relativeCwd: string,
+  scaffoldStagingDirectory: string
+): { targetPath: string; content: string } | null {
+  const write = quotedHereDocWrite(command);
+  const staging = normalizedProjectRelativePath(scaffoldStagingDirectory);
+  const cwd = relativeCwd === "." ? "" : normalizedProjectRelativePath(relativeCwd);
+  if (!write || !staging || (relativeCwd !== "." && !cwd)) return null;
+  const combined = normalizedProjectRelativePath([cwd, write.target].filter(Boolean).join("/"));
+  if (!combined || combined === staging || !combined.startsWith(`${staging}/`)) return null;
+  return { targetPath: combined, content: write.content };
+}
+
+export async function validateRunOwnedStagingWrite(
+  projectRoot: string,
+  targetRelativePath: string,
+  scaffoldStagingDirectory: string,
+  scaffoldBaselineDirectories?: readonly string[]
+): Promise<boolean> {
+  const staging = normalizedProjectRelativePath(scaffoldStagingDirectory);
+  const target = normalizedProjectRelativePath(targetRelativePath);
+  if (!staging || !target || target === staging || !target.startsWith(`${staging}/`)) return false;
+  if (scaffoldBaselineDirectories?.some((entry) => entry.toLowerCase() === staging.toLowerCase())) return false;
+
+  const root = path.resolve(projectRoot);
+  const stagingPath = path.resolve(root, ...staging.split("/"));
+  const targetPath = path.resolve(root, ...target.split("/"));
+  const stagingStat = await lstat(stagingPath).catch(() => null);
+  if (!stagingStat?.isDirectory() || stagingStat.isSymbolicLink()) return false;
+
+  const [realRoot, realStaging] = await Promise.all([
+    realpath(root).catch(() => root),
+    realpath(stagingPath).catch(() => null)
+  ]);
+  if (!realStaging) return false;
+  const stagingFromRoot = path.relative(realRoot, realStaging);
+  if (stagingFromRoot.startsWith("..") || path.isAbsolute(stagingFromRoot)) return false;
+
+  let cursor = stagingPath;
+  for (const segment of target.slice(staging.length + 1).split("/")) {
+    cursor = path.join(cursor, segment);
+    const entry = await lstat(cursor).catch(() => null);
+    if (!entry) continue;
+    if (entry.isSymbolicLink()) return false;
+    if (cursor !== targetPath && !entry.isDirectory()) return false;
+    if (cursor === targetPath && !entry.isFile()) return false;
+  }
+  return true;
+}
+
+export async function writeRunOwnedStagingFile(
+  projectRoot: string,
+  write: { targetPath: string; content: string },
+  scaffoldStagingDirectory: string,
+  scaffoldBaselineDirectories?: readonly string[]
+): Promise<boolean> {
+  if (!await validateRunOwnedStagingWrite(
+    projectRoot,
+    write.targetPath,
+    scaffoldStagingDirectory,
+    scaffoldBaselineDirectories
+  )) return false;
+  await writeFile(path.resolve(projectRoot, ...write.targetPath.split("/")), write.content, "utf8");
+  return true;
+}
+
+function embeddedRunOwnedStagingWriteSource(): string {
+  return [
+    literalShellPath.toString(),
+    quotedHereDocWrite.toString(),
+    normalizedProjectRelativePath.toString(),
+    runOwnedStagingWrite.toString(),
+    runOwnedStagingWriteTarget.toString(),
+    `async function validateRunOwnedStagingWrite(projectRoot, targetRelativePath, scaffoldStagingDirectory, scaffoldBaselineDirectories) {
+  const staging = normalizedProjectRelativePath(scaffoldStagingDirectory);
+  const target = normalizedProjectRelativePath(targetRelativePath);
+  if (!staging || !target || target === staging || !target.startsWith(staging + "/")) return false;
+  if (scaffoldBaselineDirectories?.some((entry) => entry.toLowerCase() === staging.toLowerCase())) return false;
+
+  const root = path.resolve(projectRoot);
+  const stagingPath = path.resolve(root, ...staging.split("/"));
+  const targetPath = path.resolve(root, ...target.split("/"));
+  const stagingStat = await lstat(stagingPath).catch(() => null);
+  if (!stagingStat?.isDirectory() || stagingStat.isSymbolicLink()) return false;
+
+  const [realRoot, realStaging] = await Promise.all([
+    realpath(root).catch(() => root),
+    realpath(stagingPath).catch(() => null)
+  ]);
+  if (!realStaging) return false;
+  const stagingFromRoot = path.relative(realRoot, realStaging);
+  if (stagingFromRoot.startsWith("..") || path.isAbsolute(stagingFromRoot)) return false;
+
+  let cursor = stagingPath;
+  for (const segment of target.slice(staging.length + 1).split("/")) {
+    cursor = path.join(cursor, segment);
+    const entry = await lstat(cursor).catch(() => null);
+    if (!entry) continue;
+    if (entry.isSymbolicLink()) return false;
+    if (cursor !== targetPath && !entry.isDirectory()) return false;
+    if (cursor === targetPath && !entry.isFile()) return false;
+  }
+  return true;
+}`,
+    `async function writeRunOwnedStagingFile(projectRoot, write, scaffoldStagingDirectory, scaffoldBaselineDirectories) {
+  if (!await validateRunOwnedStagingWrite(projectRoot, write.targetPath, scaffoldStagingDirectory, scaffoldBaselineDirectories)) return false;
+  await writeFile(path.resolve(projectRoot, ...write.targetPath.split("/")), write.content, "utf8");
+  return true;
+}`
+  ].join("\n\n");
+}
 
 type ProjectFile = { path: string; size: number; binary: boolean };
 type FileInventory = { rootPath: string; files: ProjectFile[]; omittedFiles: number };
@@ -69,13 +260,21 @@ export type InternalConsoleCommandResult = {
   stdout?: string;
   stderr?: string;
   message?: string;
+  authorization?: "run-owned-staging-write";
+  writtenPath?: string;
 };
 
 export type InternalToolEnvironment = {
   projectRoot: string;
+  /** Owning run id, used to make destructive staging cleanup replay-safe. */
+  runId?: string;
   settings: ProjectSettings;
   loadProject: () => Promise<ProjectBundle>;
   readArtifactText: (artifactRelativePath: string) => Promise<string>;
+  /** Real top-level directories present before this run began. */
+  scaffoldBaselineDirectories?: readonly string[];
+  /** Exact top-level staging envelope allocated by the owning run. */
+  scaffoldStagingDirectory?: string;
   runConsoleCommand?: (args: Record<string, unknown>) => Promise<InternalConsoleCommandResult>;
   resolveWebSearchApiKey?: () => Promise<string | undefined>;
   /** Research-only mutation capability. It is intentionally absent from the generated internal MCP server. */
@@ -133,6 +332,15 @@ export function archicodeInternalTools(settings: ProjectSettings): ProviderMcpTo
           startLine: { type: "integer", minimum: 1, description: "Optional 1-based first line to read." },
           endLine: { type: "integer", minimum: 1, description: "Optional 1-based last line to read." },
           maxChars: { type: "integer", minimum: 1, maximum: TOOL_MAX_READ_CHARS, description: "Maximum characters to return." }
+        }
+      }),
+      tool("archicode_project_merge_scaffold", "merge_scaffold", "Safely merge a generated scaffold directory created inside the exact top-level staging envelope allocated by this run. The generated project may be nested below that envelope, but providers never choose or rename its top-level location. Existing files are never overwritten: identical files are skipped and bounded text conflicts are returned for focused source edits. Harness state, dependencies, VCS data, build output, and symlinks are never copied. After a successful merge, the harness removes the allocated staging envelope itself; do not copy, move, or delete it with shell commands.", {
+        type: "object",
+        additionalProperties: false,
+        required: ["sourceDirectory"],
+        properties: {
+          sourceDirectory: { type: "string", minLength: 1, description: "Project-relative generated project root inside the exact staging envelope supplied in the run context. Nested paths are supported." },
+          cleanup: { type: "boolean", description: "Let the harness remove the allocated top-level staging envelope after a safe merge. Defaults to true." }
         }
       }),
       tool("archicode_project_query_code_graph", "query_code_graph", "Query the local structural code graph without loading it into context. Supports bounded file/symbol search, neighbors, shortest paths, and reverse impact.", {
@@ -236,16 +444,20 @@ function archicodeRulesReadTool(): ProviderMcpTool {
       additionalProperties: false,
       required: ["action"],
       properties: {
-        action: { type: "string", enum: ["list", "get", "list_violations"], description: "Read rule definitions or evaluated violations. No action mutates project state." },
-        ruleId: { type: "string", minLength: 1, description: "Required for get; optional violation filter." },
-        flowId: { type: "string", minLength: 1, description: "Optional filter. A violation matches when its source or target belongs to this flow." },
-        nodeId: { type: "string", minLength: 1, description: "Optional filter. Requires flowId." },
-        status: { type: "string", enum: ["active", "disabled", "superseded"], description: "Optional rule list filter." },
-        kind: { type: "string", enum: ["guidance", "decision", "policy"], description: "Optional rule list filter." },
-        severity: { type: "string", enum: ["info", "warning", "error"], description: "Optional violation filter." },
-        enforcement: { type: "string", enum: ["advisory", "enforced"], description: "Optional violation filter." },
-        includeUnassigned: { type: "boolean", description: "Include violations not mapped to a graph flow. Defaults to true." },
-        maxResults: { type: "integer", minimum: 1, maximum: 500, description: "Maximum returned violations. Group counts cover all matches. Defaults to 100." }
+        action: {
+          type: "string",
+          enum: ["list", "get", "list_violations"],
+          description: "Use list_violations during planning; list returns definitions; get requires ruleId."
+        },
+        ruleId: { type: "string", minLength: 1, description: "Required for get; optional exact policy filter for list_violations." },
+        flowId: { type: "string", minLength: 1, description: "Optional list or violation flow filter." },
+        nodeId: { type: "string", minLength: 1, description: "Optional list or violation node filter. Requires flowId." },
+        status: { type: "string", enum: ["active", "disabled", "superseded"], description: "Optional list filter." },
+        kind: { type: "string", enum: ["guidance", "decision", "policy"], description: "Optional list filter." },
+        severity: { type: "string", enum: ["info", "warning", "error"], description: "Optional list_violations filter." },
+        enforcement: { type: "string", enum: ["advisory", "enforced"], description: "Optional list_violations filter." },
+        includeUnassigned: { type: "boolean", description: "For list_violations, include findings not mapped to a graph flow. Defaults to true." },
+        maxResults: { type: "integer", minimum: 1, maximum: 500, description: "For list_violations, maximum returned findings. Group counts cover all matches. Defaults to 100." }
       }
     }
   );
@@ -487,6 +699,15 @@ export async function callArchicodeInternalTool(env: InternalToolEnvironment, in
   if (input.providerToolName === "archicode_project_list_files") result = await listFiles(env.projectRoot, args);
   else if (input.providerToolName === "archicode_project_search_files") result = await searchFiles(env.projectRoot, args);
   else if (input.providerToolName === "archicode_project_read_file") result = await readProjectFile(env.projectRoot, args);
+  else if (input.providerToolName === "archicode_project_merge_scaffold") {
+    result = await mergeScaffold(
+      env.projectRoot,
+      args,
+      env.scaffoldBaselineDirectories,
+      env.runId,
+      env.scaffoldStagingDirectory
+    );
+  }
   else if (input.providerToolName === "archicode_project_query_code_graph") result = await queryCodeGraph(env.projectRoot, args);
   else if (input.providerToolName === "archicode_project_list_runs") result = await listRuns(env, args);
   else if (input.providerToolName === "archicode_project_read_run") result = await readRun(env, args);
@@ -610,9 +831,13 @@ function violationNodeIds(violation: PolicyViolation): string[] {
 function listRuleViolations(bundle: ProjectBundle, args: Record<string, unknown>): Record<string, unknown> {
   const rules = bundle.project.settings.nodeRules ?? [];
   const activePolicyCount = rules.filter((rule) => (rule.status ?? "active") === "active" && Boolean(rule.constraint)).length;
-  const flowId = typeof args.flowId === "string" ? args.flowId.trim() : "";
-  const nodeId = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
-  const ruleId = typeof args.ruleId === "string" ? args.ruleId.trim() : "";
+  const optionalIdFilter = (value: unknown): string => {
+    const selected = typeof value === "string" ? value.trim() : "";
+    return /^(?:unused|__unused__|noop|none|all|\*|x)$/i.test(selected) ? "" : selected;
+  };
+  const flowId = optionalIdFilter(args.flowId);
+  const nodeId = optionalIdFilter(args.nodeId);
+  const ruleId = optionalIdFilter(args.ruleId);
   const severity = typeof args.severity === "string" ? args.severity.trim() : "";
   const enforcement = typeof args.enforcement === "string" ? args.enforcement.trim() : "";
   const includeUnassigned = args.includeUnassigned !== false;
@@ -864,11 +1089,32 @@ async function queryCodeGraph(projectRoot: string, args: Record<string, unknown>
   };
 }
 
-export async function createArchicodeInternalMcpServer(projectRoot: string, settings: ProjectSettings, outputDir?: string): Promise<ProjectSettings["mcp"]["servers"][number]> {
+export async function projectTopLevelDirectories(projectRoot: string): Promise<string[]> {
+  const entries = await readdir(projectRoot, { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+    .map((entry) => entry.name)
+    .sort((left, right) => left.localeCompare(right));
+}
+
+export async function createArchicodeInternalMcpServer(
+  projectRoot: string,
+  settings: ProjectSettings,
+  outputDir?: string,
+  exposedTools: ProviderMcpTool[] = archicodeInternalTools(settings),
+  scaffoldBaselineDirectories?: readonly string[],
+  runId?: string,
+  scaffoldStagingDirectory?: string
+): Promise<ProjectSettings["mcp"]["servers"][number]> {
   const dir = outputDir ?? await mkdtemp(path.join(tmpdir(), "archicode-tools-"));
   await mkdir(dir, { recursive: true });
   const scriptPath = path.join(dir, "archicode-internal-tools.mjs");
-  await writeFile(scriptPath, internalMcpServerSource(projectRoot, settings), "utf8");
+  const scaffoldBaseline = scaffoldBaselineDirectories ?? await projectTopLevelDirectories(projectRoot);
+  await writeFile(
+    scriptPath,
+    internalMcpServerSource(projectRoot, settings, exposedTools, scaffoldBaseline, runId, scaffoldStagingDirectory),
+    "utf8"
+  );
   const braveApiKey = internalSearchEnabled(settings)
     ? await (webSearchSecretResolver?.().then((value) => value?.trim() || undefined) ?? Promise.resolve(undefined))
     : undefined;
@@ -886,7 +1132,7 @@ export async function createArchicodeInternalMcpServer(projectRoot: string, sett
     enabled: true,
     trusted: true,
     source: "project",
-    tools: archicodeInternalTools(settings).map((item) => ({
+    tools: exposedTools.map((item) => ({
       name: item.providerToolName,
       description: item.description,
       inputSchema: item.inputSchema
@@ -1026,22 +1272,27 @@ async function resolveReadableProjectFile(projectRoot: string, requestedPath: un
   aliasUsed: boolean;
 }> {
   const target = safeRelativePath(projectRoot, requestedPath);
-  const fileStat = await stat(target.absolutePath).catch(() => null);
-  if (fileStat?.isFile()) {
+  const inventory = await collectFiles(projectRoot);
+  const caseMatches = inventory.files.filter((file) => file.path.toLowerCase() === target.relativePath.toLowerCase());
+  const canonical = caseMatches.find((file) => file.path === target.relativePath) ?? (caseMatches.length === 1 ? caseMatches[0] : undefined);
+  if (canonical) {
+    const canonicalAbsolutePath = path.join(inventory.rootPath, canonical.path);
+    const canonicalStat = await stat(canonicalAbsolutePath).catch(() => null);
+    if (!canonicalStat?.isFile()) throw new Error(`${target.relativePath} is not a readable file.`);
     return {
       target,
-      resolvedPath: target.relativePath,
-      fileStat,
+      resolvedPath: canonical.path,
+      fileStat: canonicalStat,
       requestedPath: target.relativePath,
-      aliasUsed: false
+      aliasUsed: canonical.path !== target.relativePath
     };
   }
+  if (caseMatches.length > 1) throw new Error(`${target.relativePath} is ambiguous on this filesystem; use the exact filename casing.`);
 
   const requestedNormalized = target.relativePath.toLowerCase();
   const requestedDir = path.posix.dirname(requestedNormalized);
   const requestedExt = path.posix.extname(requestedNormalized);
   const requestedBase = path.posix.basename(requestedNormalized, requestedExt);
-  const inventory = await collectFiles(projectRoot);
   const candidate = inventory.files
     .filter((file) => {
       const normalized = file.path.toLowerCase();
@@ -1142,6 +1393,173 @@ async function readProjectFile(projectRoot: string, args: Record<string, unknown
     truncated: selectedText.length > maxChars,
     redacted: redacted.redacted
   };
+}
+
+async function mergeScaffold(
+  projectRoot: string,
+  args: Record<string, unknown>,
+  scaffoldBaselineDirectories?: readonly string[],
+  runId?: string,
+  scaffoldStagingDirectory?: string
+): Promise<unknown> {
+  const source = safeRelativePath(projectRoot, args.sourceDirectory);
+  if (source.relativePath === ".") throw new Error("sourceDirectory must identify a generated project inside a fresh staging directory.");
+  const sourceParts = source.relativePath.split("/").filter(Boolean);
+  const stagingAncestor = sourceParts[0]!;
+  if (scaffoldStagingDirectory && stagingAncestor.toLowerCase() !== scaffoldStagingDirectory.toLowerCase()) {
+    throw new Error(`sourceDirectory must be inside the harness-allocated staging directory "${scaffoldStagingDirectory}" for this run; providers cannot choose another staging location.`);
+  }
+  if (sourceParts.some((part) => SCAFFOLD_MERGE_EXCLUSIONS.has(part.toLowerCase()))) {
+    throw new Error(`${source.relativePath} crosses a protected directory and cannot be used as a scaffold source.`);
+  }
+  if (!scaffoldBaselineDirectories) {
+    throw new Error("Scaffold merge requires a run-start directory baseline; provenance is unavailable.");
+  }
+  if (scaffoldBaselineDirectories.some((entry) => entry.toLowerCase() === stagingAncestor.toLowerCase())) {
+    throw new Error(`${stagingAncestor} existed before this run and cannot be merged or removed as run-owned staging.`);
+  }
+  const receiptPath = runId
+    ? path.join(source.root, ".archicode", "runtime", "scaffold-merges", `${createHash("sha256").update(`${runId}\0${source.relativePath}`).digest("hex")}.json`)
+    : undefined;
+  const sourceExists = Boolean(await lstat(source.absolutePath).catch(() => null));
+  if (!sourceExists && receiptPath) {
+    const receipt = await readFile(receiptPath, "utf8")
+      .then((text) => JSON.parse(text) as Record<string, unknown>)
+      .catch(() => null);
+    if (receipt?.sourceDirectory === source.relativePath && receipt?.stagingDirectory === stagingAncestor) {
+      return {
+        ...receipt,
+        replayed: true,
+        message: `${typeof receipt.message === "string" ? receipt.message : "Scaffold merge succeeded."} Replayed the durable result; no filesystem work was repeated.`
+      };
+    }
+  }
+  let currentDirectory = source.root;
+  for (const part of sourceParts) {
+    currentDirectory = path.join(currentDirectory, part);
+    const currentStat = await lstat(currentDirectory).catch(() => null);
+    if (!currentStat?.isDirectory() || currentStat.isSymbolicLink()) {
+      throw new Error(`${source.relativePath} must be reached only through real directories; ${part} is missing, not a directory, or a symlink.`);
+    }
+  }
+  const cleanupDirectory = path.join(source.root, stagingAncestor);
+
+  const files: Array<{ source: string; destination: string; relativePath: string; size: number }> = [];
+  const skippedDirectories: string[] = [];
+  let totalBytes = 0;
+  const visit = async (directory: string): Promise<void> => {
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      const absolutePath = path.join(directory, entry.name);
+      const relativePath = path.relative(source.absolutePath, absolutePath).split(path.sep).join("/");
+      if (entry.isSymbolicLink()) throw new Error(`Scaffold merge refuses symlink: ${relativePath}`);
+      if (entry.isDirectory()) {
+        if (SCAFFOLD_MERGE_EXCLUSIONS.has(entry.name.toLowerCase())) {
+          skippedDirectories.push(relativePath);
+          continue;
+        }
+        await visit(absolutePath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const fileStat = await stat(absolutePath);
+      totalBytes += fileStat.size;
+      if (files.length >= 2_000 || totalBytes > 50_000_000) {
+        throw new Error("Scaffold merge exceeds the bounded limit of 2,000 files or 50 MB.");
+      }
+      files.push({
+        source: absolutePath,
+        destination: path.join(source.root, relativePath),
+        relativePath,
+        size: fileStat.size
+      });
+    }
+  };
+  await visit(source.absolutePath);
+
+  const conflicts: Array<{
+    path: string;
+    stagedSha256: string;
+    existingSha256: string;
+    stagedContent?: string;
+    contentPreserved: boolean;
+  }> = [];
+  const identical: string[] = [];
+  const pending: typeof files = [];
+  let preservedConflictBytes = 0;
+  for (const file of files) {
+    const destinationStat = await lstat(file.destination).catch(() => null);
+    if (!destinationStat) {
+      pending.push(file);
+      continue;
+    }
+    if (!destinationStat.isFile() || destinationStat.isSymbolicLink()) {
+      conflicts.push({
+        path: file.relativePath,
+        stagedSha256: "",
+        existingSha256: "",
+        contentPreserved: false
+      });
+      continue;
+    }
+    const [left, right] = await Promise.all([readFile(file.source), readFile(file.destination)]);
+    if (left.equals(right)) identical.push(file.relativePath);
+    else {
+      const canPreserveContent = !left.includes(0) && left.length <= 40_000 && preservedConflictBytes + left.length <= 120_000;
+      if (canPreserveContent) preservedConflictBytes += left.length;
+      conflicts.push({
+        path: file.relativePath,
+        stagedSha256: createHash("sha256").update(left).digest("hex"),
+        existingSha256: createHash("sha256").update(right).digest("hex"),
+        stagedContent: canPreserveContent ? left.toString("utf8") : undefined,
+        contentPreserved: canPreserveContent
+      });
+    }
+  }
+
+  const copiedDestinations: string[] = [];
+  try {
+    for (const file of pending) {
+      await mkdir(path.dirname(file.destination), { recursive: true });
+      await copyFile(file.source, file.destination, COPYFILE_EXCL);
+      copiedDestinations.push(file.destination);
+    }
+  } catch (error) {
+    const rollbackFailures: string[] = [];
+    for (const destination of copiedDestinations.reverse()) {
+      await rm(destination, { force: true }).catch(() => rollbackFailures.push(path.relative(source.root, destination).split(path.sep).join("/")));
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Scaffold merge copy failed and newly copied files were rolled back${rollbackFailures.length ? ` except: ${rollbackFailures.join(", ")}` : ""}. ${detail}`);
+  }
+  const cleanupRequested = args.cleanup !== false;
+  const cleanedUp = cleanupRequested && conflicts.every((conflict) => conflict.contentPreserved);
+  const result = {
+    status: conflicts.length ? "merged-with-conflicts" : "succeeded",
+    sourceDirectory: source.relativePath,
+    stagingDirectory: stagingAncestor,
+    copied: pending.map((file) => file.relativePath),
+    identical,
+    conflicts,
+    skippedDirectories,
+    cleanedUp,
+    message: conflicts.length
+      ? cleanedUp
+        ? "Non-conflicting scaffold files were copied, existing files were left untouched, and complete staged text for every conflict was returned for focused source edits. The harness removed the fresh top-level staging directory."
+        : "Non-conflicting scaffold files were copied and existing files were left untouched. At least one conflict was too large, binary, or non-file to preserve in the result, so the harness left the staging directory for inspection."
+      : `Merged ${pending.length} scaffold file(s) without overwriting project files${cleanedUp ? " and removed the fresh top-level staging directory" : ""}.`
+  };
+  if (cleanedUp && receiptPath) {
+    await mkdir(path.dirname(receiptPath), { recursive: true });
+    const receiptExists = Boolean(await lstat(receiptPath).catch(() => null));
+    if (!receiptExists) {
+      const temporaryReceiptPath = `${receiptPath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(temporaryReceiptPath, JSON.stringify(result), "utf8");
+      await rename(temporaryReceiptPath, receiptPath);
+    }
+  }
+  if (cleanedUp) await rm(cleanupDirectory, { recursive: true, force: true });
+  return result;
 }
 
 async function searchFiles(projectRoot: string, args: Record<string, unknown>): Promise<unknown> {
@@ -1405,11 +1823,21 @@ function stripHtml(text: string): string {
     .trim();
 }
 
-function internalMcpServerSource(projectRoot: string, settings: ProjectSettings): string {
+function internalMcpServerSource(
+  projectRoot: string,
+  settings: ProjectSettings,
+  exposedTools: ProviderMcpTool[],
+  scaffoldBaselineDirectories: readonly string[],
+  runId?: string,
+  scaffoldStagingDirectory?: string
+): string {
   const config = {
     projectRoot,
     settings,
-    tools: archicodeInternalTools(settings)
+    tools: exposedTools,
+    scaffoldBaselineDirectories,
+    runId,
+    scaffoldStagingDirectory
   };
   const sdkServerUrl = pathToFileURL(requireFromInternalTools.resolve("@modelcontextprotocol/sdk/server/index.js")).href;
   const sdkStdioUrl = pathToFileURL(requireFromInternalTools.resolve("@modelcontextprotocol/sdk/server/stdio.js")).href;
@@ -1418,13 +1846,15 @@ function internalMcpServerSource(projectRoot: string, settings: ProjectSettings)
 import { StdioServerTransport } from ${JSON.stringify(sdkStdioUrl)};
 import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(sdkTypesUrl)};
 import { spawn } from "node:child_process";
+import { COPYFILE_EXCL } from "node:constants";
 import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const CONFIG = ${JSON.stringify(config)};
 const IGNORED_DIRS = new Set(${JSON.stringify([...IGNORED_DIRS])});
+const SCAFFOLD_MERGE_EXCLUSIONS = new Set(${JSON.stringify([...SCAFFOLD_MERGE_EXCLUSIONS])});
 const MAX_FILES = ${TOOL_MAX_FILES};
 const MAX_RESULTS = ${TOOL_MAX_RESULTS};
 const MAX_READ = ${TOOL_MAX_READ_CHARS};
@@ -1457,6 +1887,8 @@ function standaloneHelpersSource(): string {
 ${embeddedClassifyCommandRiskSource("classify")}
 
 ${embeddedSubprocessEnvSource()}
+
+${embeddedRunOwnedStagingWriteSource()}
 
 ${embeddedNetworkGuardSource()}
 
@@ -1536,13 +1968,20 @@ function levenshteinDistance(left, right) {
 }
 async function resolveReadableProjectFile(requested) {
   const target = safeRelativePath(requested);
-  const fileStat = await stat(target.absolutePath).catch(() => null);
-  if (fileStat?.isFile()) return { target, resolvedPath: target.relativePath, fileStat, requestedPath: target.relativePath, aliasUsed: false };
+  const inventory = await collectFiles();
+  const caseMatches = inventory.files.filter((file) => file.path.toLowerCase() === target.relativePath.toLowerCase());
+  const canonical = caseMatches.find((file) => file.path === target.relativePath) || (caseMatches.length === 1 ? caseMatches[0] : undefined);
+  if (canonical) {
+    const canonicalAbsolutePath = path.join(inventory.rootPath, canonical.path);
+    const canonicalStat = await stat(canonicalAbsolutePath).catch(() => null);
+    if (!canonicalStat?.isFile()) throw new Error(target.relativePath + " is not a readable file.");
+    return { target, resolvedPath: canonical.path, fileStat: canonicalStat, requestedPath: target.relativePath, aliasUsed: canonical.path !== target.relativePath };
+  }
+  if (caseMatches.length > 1) throw new Error(target.relativePath + " is ambiguous on this filesystem; use the exact filename casing.");
   const requestedNormalized = target.relativePath.toLowerCase();
   const requestedDir = path.posix.dirname(requestedNormalized);
   const requestedExt = path.posix.extname(requestedNormalized);
   const requestedBase = path.posix.basename(requestedNormalized, requestedExt);
-  const inventory = await collectFiles();
   const candidate = inventory.files
     .filter((file) => {
       const normalized = file.path.toLowerCase();
@@ -1605,6 +2044,135 @@ async function readProjectFile(args) {
   const endLine = hasRange && startLine !== undefined ? clampInteger(args.endLine, startLine, startLine, Math.max(startLine, lines.length)) : undefined;
   const selectedText = hasRange && startLine !== undefined && endLine !== undefined ? lines.slice(startLine - 1, endLine).join("\n") : text;
   return { path: resolved.resolvedPath, requestedPath: resolved.requestedPath, aliasUsed: resolved.aliasUsed, size: resolved.fileStat.size, binary: false, text: selectedText.slice(0, maxChars), startLine, endLine, totalLines: lines.length, truncated: selectedText.length > maxChars };
+}
+async function mergeScaffold(args) {
+  const source = safeRelativePath(args.sourceDirectory);
+  if (source.relativePath === ".") throw new Error("sourceDirectory must identify a generated project inside a fresh staging directory.");
+  const sourceParts = source.relativePath.split("/").filter(Boolean);
+  const stagingAncestor = sourceParts[0];
+  if (CONFIG.scaffoldStagingDirectory && stagingAncestor.toLowerCase() !== String(CONFIG.scaffoldStagingDirectory).toLowerCase()) {
+    throw new Error("sourceDirectory must be inside the harness-allocated staging directory \"" + CONFIG.scaffoldStagingDirectory + "\" for this run; providers cannot choose another staging location.");
+  }
+  if (sourceParts.some((part) => SCAFFOLD_MERGE_EXCLUSIONS.has(part.toLowerCase()))) {
+    throw new Error(source.relativePath + " crosses a protected directory and cannot be used as a scaffold source.");
+  }
+  if (!Array.isArray(CONFIG.scaffoldBaselineDirectories)) throw new Error("Scaffold merge requires a run-start directory baseline; provenance is unavailable.");
+  if (CONFIG.scaffoldBaselineDirectories.some((entry) => String(entry).toLowerCase() === stagingAncestor.toLowerCase())) {
+    throw new Error(stagingAncestor + " existed before this run and cannot be merged or removed as run-owned staging.");
+  }
+  const receiptPath = CONFIG.runId
+    ? path.join(source.root, ".archicode", "runtime", "scaffold-merges", createHash("sha256").update(String(CONFIG.runId) + "\0" + source.relativePath).digest("hex") + ".json")
+    : undefined;
+  const sourceExists = Boolean(await lstat(source.absolutePath).catch(() => null));
+  if (!sourceExists && receiptPath) {
+    const receipt = await readFile(receiptPath, "utf8").then((text) => JSON.parse(text)).catch(() => null);
+    if (receipt?.sourceDirectory === source.relativePath && receipt?.stagingDirectory === stagingAncestor) {
+      return {
+        ...receipt,
+        replayed: true,
+        message: (typeof receipt.message === "string" ? receipt.message : "Scaffold merge succeeded.") + " Replayed the durable result; no filesystem work was repeated."
+      };
+    }
+  }
+  let currentDirectory = source.root;
+  for (const part of sourceParts) {
+    currentDirectory = path.join(currentDirectory, part);
+    const currentStat = await lstat(currentDirectory).catch(() => null);
+    if (!currentStat?.isDirectory() || currentStat.isSymbolicLink()) {
+      throw new Error(source.relativePath + " must be reached only through real directories; " + part + " is missing, not a directory, or a symlink.");
+    }
+  }
+  const cleanupDirectory = path.join(source.root, stagingAncestor);
+  const files = [];
+  const skippedDirectories = [];
+  let totalBytes = 0;
+  async function visit(directory) {
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      const absolutePath = path.join(directory, entry.name);
+      const relativePath = path.relative(source.absolutePath, absolutePath).split(path.sep).join("/");
+      if (entry.isSymbolicLink()) throw new Error("Scaffold merge refuses symlink: " + relativePath);
+      if (entry.isDirectory()) {
+        if (SCAFFOLD_MERGE_EXCLUSIONS.has(entry.name.toLowerCase())) { skippedDirectories.push(relativePath); continue; }
+        await visit(absolutePath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const fileStat = await stat(absolutePath);
+      totalBytes += fileStat.size;
+      if (files.length >= 2000 || totalBytes > 50000000) throw new Error("Scaffold merge exceeds the bounded limit of 2,000 files or 50 MB.");
+      files.push({ source: absolutePath, destination: path.join(source.root, relativePath), relativePath });
+    }
+  }
+  await visit(source.absolutePath);
+  const conflicts = [];
+  const identical = [];
+  const pending = [];
+  let preservedConflictBytes = 0;
+  for (const file of files) {
+    const destinationStat = await lstat(file.destination).catch(() => null);
+    if (!destinationStat) { pending.push(file); continue; }
+    if (!destinationStat.isFile() || destinationStat.isSymbolicLink()) {
+      conflicts.push({ path: file.relativePath, stagedSha256: "", existingSha256: "", contentPreserved: false });
+      continue;
+    }
+    const [left, right] = await Promise.all([readFile(file.source), readFile(file.destination)]);
+    if (left.equals(right)) identical.push(file.relativePath);
+    else {
+      const canPreserveContent = !left.includes(0) && left.length <= 40000 && preservedConflictBytes + left.length <= 120000;
+      if (canPreserveContent) preservedConflictBytes += left.length;
+      conflicts.push({
+        path: file.relativePath,
+        stagedSha256: createHash("sha256").update(left).digest("hex"),
+        existingSha256: createHash("sha256").update(right).digest("hex"),
+        stagedContent: canPreserveContent ? left.toString("utf8") : undefined,
+        contentPreserved: canPreserveContent
+      });
+    }
+  }
+  const copiedDestinations = [];
+  try {
+    for (const file of pending) {
+      await mkdir(path.dirname(file.destination), { recursive: true });
+      await copyFile(file.source, file.destination, COPYFILE_EXCL);
+      copiedDestinations.push(file.destination);
+    }
+  } catch (error) {
+    const rollbackFailures = [];
+    for (const destination of copiedDestinations.reverse()) {
+      await rm(destination, { force: true }).catch(() => rollbackFailures.push(path.relative(source.root, destination).split(path.sep).join("/")));
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error("Scaffold merge copy failed and newly copied files were rolled back" + (rollbackFailures.length ? " except: " + rollbackFailures.join(", ") : "") + ". " + detail);
+  }
+  const cleanupRequested = args.cleanup !== false;
+  const cleanedUp = cleanupRequested && conflicts.every((conflict) => conflict.contentPreserved);
+  const result = {
+    status: conflicts.length ? "merged-with-conflicts" : "succeeded",
+    sourceDirectory: source.relativePath,
+    stagingDirectory: stagingAncestor,
+    copied: pending.map((file) => file.relativePath),
+    identical,
+    conflicts,
+    skippedDirectories,
+    cleanedUp,
+    message: conflicts.length
+      ? cleanedUp
+        ? "Non-conflicting scaffold files were copied, existing files were left untouched, and complete staged text for every conflict was returned for focused source edits. The harness removed the fresh top-level staging directory."
+        : "Non-conflicting scaffold files were copied and existing files were left untouched. At least one conflict was too large, binary, or non-file to preserve in the result, so the harness left the staging directory for inspection."
+      : "Merged " + pending.length + " scaffold file(s) without overwriting project files" + (cleanedUp ? " and removed the fresh top-level staging directory." : ".")
+  };
+  if (cleanedUp && receiptPath) {
+    await mkdir(path.dirname(receiptPath), { recursive: true });
+    const receiptExists = Boolean(await lstat(receiptPath).catch(() => null));
+    if (!receiptExists) {
+      const temporaryReceiptPath = receiptPath + "." + process.pid + "." + Date.now() + ".tmp";
+      await writeFile(temporaryReceiptPath, JSON.stringify(result), "utf8");
+      await rename(temporaryReceiptPath, receiptPath);
+    }
+  }
+  if (cleanedUp) await rm(cleanupDirectory, { recursive: true, force: true });
+  return result;
 }
 async function searchFiles(args) {
   const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -1699,9 +2267,13 @@ async function manageRules(args) {
   if (!["list", "get", "list_violations"].includes(action)) throw new Error("Run agents have read-only rule access. Use list, get, or list_violations.");
   const bundle = await loadProject();
   const rules = bundle.project.settings?.nodeRules || [];
-  const flowId = typeof args.flowId === "string" ? args.flowId.trim() : "";
-  const nodeId = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
-  const ruleId = typeof args.ruleId === "string" ? args.ruleId.trim() : "";
+  const optionalIdFilter = (value) => {
+    const selected = typeof value === "string" ? value.trim() : "";
+    return /^(?:unused|__unused__|noop|none|all|\*|x)$/i.test(selected) ? "" : selected;
+  };
+  const flowId = optionalIdFilter(args.flowId);
+  const nodeId = optionalIdFilter(args.nodeId);
+  const ruleId = optionalIdFilter(args.ruleId);
   if (nodeId && !flowId) throw new Error("flowId is required when nodeId is provided.");
   const flow = flowId ? bundle.flows.find((item) => item.id === flowId) : undefined;
   if (flowId && !flow) throw new Error("Flow " + flowId + " was not found.");
@@ -1858,8 +2430,55 @@ async function runCommand(args) {
   const cwdInfo = safeRelativePath(args.cwd);
   const risk = classify(command);
   if (runtimeCommand(command)) return { command, cwd: cwdInfo.relativePath, risk, status: "rejected", message: "Runtime/watch commands must be launched with Run App, not the console tool." };
-  const allowed = risk === "low" || CONFIG.settings.allowedShellCommands?.includes(command) || CONFIG.settings.shellPolicies?.some((policy) => policy.reusable && policy.command === command);
+  const stagingWrite = CONFIG.scaffoldStagingDirectory
+    ? runOwnedStagingWrite(command, cwdInfo.relativePath, String(CONFIG.scaffoldStagingDirectory))
+    : null;
+  const stagingWriteAllowed = stagingWrite
+    ? await validateRunOwnedStagingWrite(
+        CONFIG.projectRoot,
+        stagingWrite.targetPath,
+        String(CONFIG.scaffoldStagingDirectory),
+        CONFIG.scaffoldBaselineDirectories
+      )
+    : false;
+  const allowed = risk === "low" || stagingWriteAllowed || CONFIG.settings.allowedShellCommands?.includes(command) || CONFIG.settings.shellPolicies?.some((policy) => policy.reusable && policy.command === command);
   if (!allowed) return { command, cwd: cwdInfo.relativePath, risk, status: "approval-required", message: "Medium/high risk command requires approval or a reusable shell policy." };
+  if (stagingWriteAllowed && stagingWrite) {
+    try {
+      const written = await writeRunOwnedStagingFile(
+        CONFIG.projectRoot,
+        stagingWrite,
+        String(CONFIG.scaffoldStagingDirectory),
+        CONFIG.scaffoldBaselineDirectories
+      );
+      if (!written) {
+        return { command, cwd: cwdInfo.relativePath, risk, status: "approval-required", message: "The run-owned staging write became unsafe before it could be applied." };
+      }
+      return {
+        command,
+        cwd: cwdInfo.relativePath,
+        risk,
+        status: "succeeded",
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        authorization: "run-owned-staging-write",
+        writtenPath: stagingWrite.targetPath
+      };
+    } catch (error) {
+      return {
+        command,
+        cwd: cwdInfo.relativePath,
+        risk,
+        status: "failed",
+        exitCode: null,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        authorization: "run-owned-staging-write",
+        writtenPath: stagingWrite.targetPath
+      };
+    }
+  }
   const timeoutMs = clampInteger(args.timeoutMs, 60000, 1000, 60000);
   return new Promise((resolve) => {
     const child = spawn(command, { cwd: cwdInfo.absolutePath, shell: true, env: buildSubprocessEnv(process.env, { CI: "true" }) });
@@ -1868,7 +2487,7 @@ async function runCommand(args) {
     const timeout = setTimeout(() => { stderr += "\nCommand timed out."; child.kill("SIGTERM"); }, timeoutMs);
     child.stdout.on("data", (chunk) => { stdout += chunk.toString(); if (stdout.length > 30000) stdout = stdout.slice(-30000); });
     child.stderr.on("data", (chunk) => { stderr += chunk.toString(); if (stderr.length > 30000) stderr = stderr.slice(-30000); });
-    child.on("close", (exitCode) => { clearTimeout(timeout); resolve({ command, cwd: cwdInfo.relativePath, risk, status: exitCode === 0 ? "succeeded" : "failed", exitCode, stdout, stderr }); });
+    child.on("close", (exitCode) => { clearTimeout(timeout); resolve({ command, cwd: cwdInfo.relativePath, risk, status: exitCode === 0 ? "succeeded" : "failed", exitCode, stdout, stderr, authorization: stagingWriteAllowed ? "run-owned-staging-write" : undefined }); });
     child.on("error", (error) => { clearTimeout(timeout); resolve({ command, cwd: cwdInfo.relativePath, risk, status: "failed", stderr: error.message }); });
   });
 }
@@ -1949,6 +2568,7 @@ async function callTool(name, args) {
   if (name === "archicode_project_list_files") return listFiles(args);
   if (name === "archicode_project_search_files") return searchFiles(args);
   if (name === "archicode_project_read_file") return readProjectFile(args);
+  if (name === "archicode_project_merge_scaffold") return mergeScaffold(args);
   if (name === "archicode_project_query_code_graph") return queryCodeGraph(args);
   if (name === "archicode_project_list_runs") return listRuns(args);
   if (name === "archicode_project_read_run") return readRun(args);

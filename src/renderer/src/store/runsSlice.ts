@@ -88,7 +88,12 @@ export const createRunsSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeSta
     const shouldRefreshArtifacts = Boolean(window.archicode) && nextArtifactIds.some((artifactId) =>
       !knownArtifactIds.has(artifactId) || !previousArtifactIds.has(artifactId)
     );
-    const shouldRefreshProject = shouldRefreshArtifacts || (Boolean(window.archicode) && shouldRefreshQuestionsForRun(previous, payload.run));
+    const reachedTerminalStatus = ["succeeded", "failed", "cancelled"].includes(payload.run.status) &&
+      previous?.status !== payload.run.status;
+    const shouldRefreshRunTargets = Boolean(window.archicode) && reachedTerminalStatus;
+    const shouldRefreshProject = shouldRefreshArtifacts ||
+      shouldRefreshRunTargets ||
+      (Boolean(window.archicode) && shouldRefreshQuestionsForRun(previous, payload.run));
     if (
       (payload.run.status === "awaiting-plan-review" || payload.run.status === "awaiting-code-review") &&
       previous?.status !== payload.run.status
@@ -105,7 +110,10 @@ export const createRunsSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeSta
           ...state.bundle,
           runs
         },
-        selectedRunId: state.selectedRunId ?? payload.run.id
+        selectedRunId: state.selectedRunId ?? payload.run.id,
+        runTargetRefreshPendingRunIds: shouldRefreshRunTargets
+          ? [...new Set([...(state.runTargetRefreshPendingRunIds ?? []), payload.run.id])]
+          : (state.runTargetRefreshPendingRunIds ?? [])
       };
     });
     if (shouldRefreshProject) {
@@ -131,6 +139,14 @@ export const createRunsSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeSta
       })().catch((error: unknown) => {
         set((state) => state.rootPath === payload.projectRoot
           ? { error: error instanceof Error ? error.message : String(error) }
+          : state);
+      }).finally(() => {
+        if (!shouldRefreshRunTargets) return;
+        set((state) => state.rootPath === payload.projectRoot
+          ? {
+              runTargetRefreshPendingRunIds: (state.runTargetRefreshPendingRunIds ?? [])
+                .filter((runId) => runId !== payload.run.id)
+            }
           : state);
       });
     }
