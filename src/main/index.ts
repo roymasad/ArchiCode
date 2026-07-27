@@ -48,6 +48,7 @@ import {
   type SemanticNodeContext
 } from "./semanticIndex";
 import { roleForFile, scanRepository } from "./importer/scanner";
+import { detectCodebaseHints } from "./importer/stackHints";
 import { parseFiles } from "./importer/parsers";
 import { languageForSemanticSource } from "./importer/sourceLanguages";
 import type { ParsedFile, RepoScan } from "./importer/types";
@@ -135,6 +136,7 @@ import { shutdownLocalProviderProcesses } from "./providers/localCli";
 import { projectStatePath, readJson, resolveProjectVisiblePath, safeFileName, sha256File, writeJson } from "./storage/persistence";
 import { setDelphiToolCacheRoot } from "./testing/toolCache";
 import {
+  isInitialCodebaseOnboardingWorkspace,
   mergeProjectMaintenanceChanges,
   projectMaintenanceChangesBetweenHashes,
   type ProjectMaintenanceChangedFile,
@@ -386,28 +388,6 @@ type RecentProjectEntry = {
 };
 
 const MAX_RECENT_PROJECTS = 8;
-
-function detectCodebaseHints(projectRoot: string): string[] {
-  const checks: Array<[string, string]> = [
-    ["package.json", "JavaScript/TypeScript package"],
-    ["vite.config.ts", "Vite"],
-    ["vite.config.js", "Vite"],
-    ["next.config.js", "Next.js"],
-    ["next.config.mjs", "Next.js"],
-    ["tsconfig.json", "TypeScript"],
-    ["pubspec.yaml", "Flutter/Dart"],
-    ["Cargo.toml", "Rust"],
-    ["go.mod", "Go"],
-    ["pom.xml", "Maven/Java"],
-    ["build.gradle", "Gradle/JVM"],
-    ["build.gradle.kts", "Gradle/JVM"],
-    ["prisma/schema.prisma", "Prisma"],
-    ["src", "source directory"],
-    ["app", "app directory"]
-  ];
-  const hints = checks.filter(([relativePath]) => existsSync(path.join(projectRoot, relativePath))).map(([, label]) => label);
-  return Array.from(new Set(hints));
-}
 
 type ConsoleOutputPayload = {
   sessionId: string;
@@ -947,7 +927,7 @@ async function openProjectRoot(projectRoot: string): Promise<{ bundle: ProjectBu
       );
     }
   }
-  const codebaseHints = detectCodebaseHints(normalizedRoot);
+  const codebaseHints = await detectCodebaseHints(normalizedRoot);
   const bundle = await syncBundleExternalMcpHost(syncBundleSleepBlocker(
     hadProjectMetadata ? await ensureProject(normalizedRoot) : await ensureEmptyCodebaseProject(normalizedRoot)
   ));
@@ -1999,6 +1979,11 @@ function scheduleStaleGraphEvidenceRefresh(bundle: ProjectBundle, snapshotStale 
 }
 
 function scheduleCodeKnowledgeSnapshotRefresh(bundle: ProjectBundle): void {
+  // A newly imported folder opens directly into the mapping wizard. Do not
+  // start the same expensive local analysis invisibly behind that modal; the
+  // importer owns the work, progress UI, and cancellation path if the user
+  // chooses to generate a map.
+  if (isInitialCodebaseOnboardingWorkspace(bundle)) return;
   void initializeProjectMaintenance(bundle).then(async () => {
     const snapshot = await readCodeKnowledgeSnapshot(bundle.rootPath);
     const snapshotStale = snapshot ? await codeKnowledgeSnapshotNeedsRefresh(bundle.rootPath, snapshot) : true;

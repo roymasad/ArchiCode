@@ -204,10 +204,10 @@ export function CodebaseOnboardingWizard() {
     openProjectSettings: state.openProjectSettings,
     checkProvider: state.checkProvider
   })));
-  const [levels, setLevels] = useState<CodebaseOnboardingLevel>("3");
+  const [levels, setLevels] = useState<CodebaseOnboardingLevel>("2");
   const [detail, setDetail] = useState<CodebaseOnboardingDetail>("balanced");
   const [reviewEffort, setReviewEffort] = useState<CodebaseOnboardingReviewEffort>("balanced");
-  const [granularity, setGranularity] = useState<CodebaseOnboardingGranularity>("component");
+  const [granularity, setGranularity] = useState<CodebaseOnboardingGranularity>("module");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoCheckedProviderId = useRef<string | null>(null);
   const enabledProvider = bundle?.project.settings.providers.find((provider) => provider.enabled);

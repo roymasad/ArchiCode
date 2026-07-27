@@ -69,7 +69,13 @@ export function roleForFile(relPath: string): FileRole {
 
 export async function scanRepository(
   projectRoot: string,
-  options: { onProgress?: (scanned: number) => void; deadlineMs?: number; shouldCancel?: () => boolean } = {}
+  options: {
+    onProgress?: (scanned: number) => void;
+    deadlineMs?: number;
+    shouldCancel?: () => boolean;
+    maxFiles?: number;
+    includeSizes?: boolean;
+  } = {}
 ): Promise<RepoScan> {
   const limit = pLimit(16);
   const files: ScannedFile[] = [];
@@ -77,6 +83,10 @@ export async function scanRepository(
 
   async function walk(dirRelPath: string, layers: IgnoreLayer[]): Promise<void> {
     if (options.shouldCancel?.()) throw new CodebaseImportCancelledError();
+    if (options.maxFiles && files.length >= options.maxFiles) {
+      truncated = true;
+      return;
+    }
     if (options.deadlineMs && Date.now() > options.deadlineMs) {
       truncated = true;
       return;
@@ -98,6 +108,10 @@ export async function scanRepository(
       }
       if (!entry.isFile()) continue;
       if (isIgnoredPath(activeLayers, relPath, false)) continue;
+      if (options.maxFiles && files.length >= options.maxFiles) {
+        truncated = true;
+        break;
+      }
       const language = languageForFile(relPath);
       files.push({
         relPath,
@@ -117,9 +131,11 @@ export async function scanRepository(
 
   // Real sizes let downstream ranking (key files, descriptions) work for languages we
   // cannot parse for line counts.
-  await Promise.all(files.map((file) => limit(async () => {
-    file.sizeBytes = (await stat(path.join(projectRoot, file.relPath)).catch(() => null))?.size ?? 0;
-  })));
+  if (options.includeSizes !== false) {
+    await Promise.all(files.map((file) => limit(async () => {
+      file.sizeBytes = (await stat(path.join(projectRoot, file.relPath)).catch(() => null))?.size ?? 0;
+    })));
+  }
 
   const byLanguage: Record<string, number> = {};
   const byDetectedLanguage: Record<string, number> = {};

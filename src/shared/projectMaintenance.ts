@@ -19,6 +19,30 @@ export type ProjectMaintenanceStatus = {
   error?: string;
 };
 
+type ProjectMaintenanceGraph = {
+  flows: Array<{
+    id: string;
+    name: string;
+    description: string;
+    nodes: unknown[];
+    edges: unknown[];
+    subflows: unknown[];
+    groups: unknown[];
+  }>;
+};
+
+export function isInitialCodebaseOnboardingWorkspace(bundle: ProjectMaintenanceGraph): boolean {
+  if (bundle.flows.length !== 1) return false;
+  const [flow] = bundle.flows;
+  return flow.id === "flow-main"
+    && flow.name === "Codebase Map"
+    && flow.description === "Empty map for an existing codebase."
+    && flow.nodes.length === 0
+    && flow.edges.length === 0
+    && flow.subflows.length === 0
+    && flow.groups.length === 0;
+}
+
 export function projectMaintenanceChangesBetweenHashes(
   baseline: ReadonlyMap<string, string>,
   current: ReadonlyMap<string, string>,

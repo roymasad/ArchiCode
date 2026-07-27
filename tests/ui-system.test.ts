@@ -249,6 +249,15 @@ describe("renderer UI system", () => {
     expect(toolbar).toContain("Initial import report");
   });
 
+  it("starts codebase imports with the recommended mapping defaults", () => {
+    const wizard = readFileSync(resolve(repoRoot, "src/renderer/src/components/CodebaseOnboardingWizard.tsx"), "utf8");
+
+    expect(wizard).toContain('useState<CodebaseOnboardingLevel>("2")');
+    expect(wizard).toContain('useState<CodebaseOnboardingDetail>("balanced")');
+    expect(wizard).toContain('useState<CodebaseOnboardingReviewEffort>("balanced")');
+    expect(wizard).toContain('useState<CodebaseOnboardingGranularity>("module")');
+  });
+
   it("shows local semantic cache context in the node Advanced tab", () => {
     const inspector = readNodeInspectorSource();
     const preload = readFileSync(resolve(repoRoot, "src/preload/index.ts"), "utf8");
@@ -261,10 +270,11 @@ describe("renderer UI system", () => {
     expect(inspector).toContain("never saved into the graph or committed to Git");
     expect(preload).toContain("getNodeSemanticContext");
     expect(main).toContain('archicode:get-node-semantic-context');
-    // Semantic indexing must NOT auto-start when a project opens; it runs inside the
-    // codebase import (with progress + cancel) and on explicit model changes only.
+    // A new empty codebase must not auto-index behind the onboarding modal; the
+    // importer owns progress and cancellation if the user starts the work.
     expect(main).not.toContain("scheduleSemanticIndexWarmup(bundle);");
     expect(main).toContain("scheduleSemanticIndexWarmup(bundle, true)");
+    expect(main).toContain("if (isInitialCodebaseOnboardingWorkspace(bundle)) return;");
     expect(main).toContain("archicode:cancel-codebase-mapping");
     expect(main).toContain("semanticIndexNeedsWarmup(status)");
     expect(toolbar).toContain("Code coverage");

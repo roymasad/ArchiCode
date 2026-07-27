@@ -10,6 +10,8 @@ import {
   getSemanticNodeContext,
   getSemanticIndexStatus,
   indexSemanticDocuments,
+  SEMANTIC_EMBEDDING_BATCH_SIZE,
+  SEMANTIC_INFERENCE_SESSION_OPTIONS,
   searchSemanticIndex,
   semanticIndexNeedsWarmup,
   semanticDocumentsForCode,
@@ -24,6 +26,15 @@ import { createSeedProject } from "../src/shared/fixtures";
 import type { ProjectBundle } from "../src/shared/schema";
 
 describe("local semantic index", () => {
+  it("bounds local inference so indexing cannot monopolize the UI process", () => {
+    expect(SEMANTIC_INFERENCE_SESSION_OPTIONS).toMatchObject({
+      intraOpNumThreads: 1,
+      interOpNumThreads: 1,
+      executionMode: "sequential"
+    });
+    expect(SEMANTIC_EMBEDDING_BATCH_SIZE).toBe(1);
+  });
+
   it("auto-warms only enabled empty or stale local caches", () => {
     const status = (state: "empty" | "stale" | "graph-only" | "ready", enabled = true) => ({ state, enabled } as Parameters<typeof semanticIndexNeedsWarmup>[0]);
     expect(semanticIndexNeedsWarmup(status("empty"))).toBe(true);

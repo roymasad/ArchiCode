@@ -8,6 +8,15 @@ import { languageForSemanticSource } from "./importer/sourceLanguages";
 
 export const SEMANTIC_VECTOR_DIMENSIONS = 384;
 export const SEMANTIC_MEMORY_PROFILE_MB = 512;
+export const SEMANTIC_EMBEDDING_BATCH_SIZE = 1;
+export const SEMANTIC_INFERENCE_SESSION_OPTIONS = {
+  // Semantic indexing shares the Electron main process with IPC and window
+  // lifecycle work. Keep inference on one CPU thread so background indexing
+  // cannot consume every performance core and starve the renderer.
+  intraOpNumThreads: 1,
+  interOpNumThreads: 1,
+  executionMode: "sequential"
+} as const;
 
 export type SemanticModelPreferenceId = "bge-small-en-v1.5" | "minilm-l6-v2";
 export const DEFAULT_SEMANTIC_MODEL_PREFERENCE: SemanticModelPreferenceId = "bge-small-en-v1.5";
@@ -336,7 +345,10 @@ async function loadPipeline(): Promise<Awaited<ReturnType<typeof pipeline<"featu
       env.localModelPath = modelRoot;
       env.allowLocalModels = true;
       env.allowRemoteModels = false;
-      return pipeline("feature-extraction", currentModel().modelId, { dtype: "q8" });
+      return pipeline("feature-extraction", currentModel().modelId, {
+        dtype: "q8",
+        session_options: SEMANTIC_INFERENCE_SESSION_OPTIONS
+      });
     })();
     featurePipeline.catch(() => {
       featurePipeline = null;
@@ -572,7 +584,7 @@ export async function indexSemanticDocuments(
       };
     };
     if (changed.length) options.onProgress?.({ phase: "loading-model", completed: 0, total: changed.length, message: "Loading bundled semantic model", reused, documentTotal: uniqueDocuments.length });
-    const batchSize = 4;
+    const batchSize = SEMANTIC_EMBEDDING_BATCH_SIZE;
     for (let start = 0; start < changed.length; start += batchSize) {
       if (options.cancelled?.()) {
         await saveIndex(projectRoot, assembleIndex(false));

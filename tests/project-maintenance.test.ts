@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  isInitialCodebaseOnboardingWorkspace,
   mergeProjectMaintenanceChanges,
   projectMaintenanceChangesBetweenHashes
 } from "../src/shared/projectMaintenance";
+import { createEmptyCodebaseProject } from "../src/main/storage/projectStore";
 
 describe("project maintenance drift facts", () => {
+  it("does not start hidden background analysis behind initial codebase onboarding", () => {
+    const { flow } = createEmptyCodebaseProject("/tmp/archicode-onboarding-project");
+    const workspace = { flows: [flow] };
+
+    expect(isInitialCodebaseOnboardingWorkspace(workspace)).toBe(true);
+    expect(isInitialCodebaseOnboardingWorkspace({
+      flows: [{ ...workspace.flows[0], nodes: [{}] }]
+    })).toBe(false);
+  });
+
   it("classifies exact added, modified, and deleted source paths", () => {
     const baseline = new Map([
       ["src/deleted.ts", "old-delete"],
