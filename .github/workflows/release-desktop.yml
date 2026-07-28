@@ -6,11 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       build_windows:
-        description: "Build Windows exe (nsis + zip)"
+        description: "Build Windows installers (nsis + zip + appx)"
         type: boolean
         default: true
       build_mac:
         description: "Build macOS dmg (signed + notarized)"
+        type: boolean
+        default: true
+      build_linux:
+        description: "Build Linux AppImage + deb"
         type: boolean
         default: true
 
@@ -19,7 +23,8 @@ permissions:
 
 jobs:
   # --------------------------------------------------------------------------
-  # Windows — unsigned nsis installer + zip. No secrets needed.
+  # Windows — unsigned nsis installer, zip, and Store-ready AppX. No secrets
+  # needed; Microsoft signs the AppX after Partner Center certification.
   # Uploads results as a transient CI artifact (not to a release yet).
   # --------------------------------------------------------------------------
   build-windows:
@@ -34,7 +39,12 @@ jobs:
       - run: npm ci
         # Unsigned build: stop electron-builder auto-discovering a cert in the
         # runner store (signtool). --publish never: don't let it self-publish.
-      - run: npm run dist:win -- --publish never
+      - name: Build Windows installer and portable archive
+        run: npm run dist:win -- --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Build Microsoft Store AppX
+        run: npm run dist:store -- --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
       - uses: actions/upload-artifact@v4
@@ -43,6 +53,7 @@ jobs:
           path: |
             release/*.exe
             release/*.zip
+            release/*.appx
             release/*.blockmap
           retention-days: 1
           if-no-files-found: error
@@ -81,12 +92,71 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
+  # Linux — x64 AppImage for broad compatibility + deb for Debian derivatives.
+  # The packaged AppImage must stay running under a virtual display before
+  # either Linux artifact is uploaded.
+  # --------------------------------------------------------------------------
+  build-linux:
+    if: ${{ inputs.build_linux }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build Linux packages
+        run: npm run dist:linux -- --publish never
+      - name: Install smoke-test display
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes xvfb
+      - name: Smoke test packaged AppImage
+        shell: bash
+        run: |
+          shopt -s nullglob
+          appimages=(release/*.AppImage)
+          debs=(release/*.deb)
+          if (( ${#appimages[@]} != 1 )); then
+            echo "Expected exactly one AppImage, found ${#appimages[@]}."
+            exit 1
+          fi
+          if (( ${#debs[@]} != 1 )); then
+            echo "Expected exactly one deb package, found ${#debs[@]}."
+            exit 1
+          fi
+
+          chmod +x "${appimages[0]}"
+          "${appimages[0]}" --appimage-extract >/dev/null
+
+          set +e
+          timeout --signal=TERM --kill-after=5s 15s \
+            xvfb-run --auto-servernum ./squashfs-root/AppRun --no-sandbox
+          status=$?
+          set -e
+
+          if [[ $status -ne 124 ]]; then
+            echo "Packaged AppImage exited before the 15-second smoke-test window (status $status)."
+            exit 1
+          fi
+          echo "Packaged AppImage remained running for the smoke-test window."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-build
+          path: |
+            release/*.AppImage
+            release/*.deb
+          retention-days: 1
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
   # Collect all build artifacts and publish ONE release with them attached.
   # Runs if at least one build succeeded; never creates an empty release.
   # --------------------------------------------------------------------------
   release:
-    needs: [build-windows, build-mac]
-    if: ${{ always() && (needs.build-windows.result == 'success' || needs.build-mac.result == 'success') }}
+    needs: [build-windows, build-mac, build-linux]
+    if: ${{ always() && (needs.build-windows.result == 'success' || needs.build-mac.result == 'success' || needs.build-linux.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

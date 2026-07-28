@@ -19,7 +19,7 @@ import { checkProjectProvider, createProjectSkill, importProjectMcpServers, inst
 import { addNote, attachNodeReferences, deleteNote, purgeResolvedNotes, purgeSystemNotes, updateNotePinned, updateNoteResolved } from "./storage/notes";
 import { mediaTypeForFile } from "./storage/artifacts";
 import { applyPatchProposal, listPatchProposals, readArtifactDataUrl, readArtifactText } from "./storage/patches";
-import { applyPresentationPatch, archicodeGitAttributesStatus, checkGlobalProvider, createProject, deleteProjectState, enableArchicodeGitAttributes, ensureEmptyCodebaseProject, ensureProject, loadProject, repairProject, saveFlow, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateNode, updateProjectDetails, updateProjectSettings } from "./storage/projectStore";
+import { applyPresentationPatch, archicodeGitAttributesStatus, checkGlobalProvider, createProject, deleteProjectState, enableArchicodeGitAttributes, ensureEmptyCodebaseProject, ensureProject, loadProject, migrateInitialArchitectureImportDefault, repairProject, saveFlow, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateNode, updateProjectDetails, updateProjectSettings } from "./storage/projectStore";
 import { recoverInterruptedProjectStateProtection } from "./storage/projectStateGuard";
 import { approveRun, cancelRun, dismissRunError, rejectRun, removeRunFromQueue, reportBug, retryRun, runAgent, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun, updateBugIncident } from "./storage/runEngine";
 import { generateRunReport, readRunReport } from "./storage/runReport";
@@ -523,15 +523,21 @@ function applyPlatformCodexLocalDefaults(providers: ProjectSettings["providers"]
 }
 
 async function migrateAppState(state: AppState): Promise<AppState> {
-  const migrationKey = "codex-local-platform-sandbox-default-v2";
+  const sandboxMigrationKey = "codex-local-platform-sandbox-default-v2";
+  const importReasoningMigrationKey = "architecture-import-medium-48k-default-v2";
   const normalizedPersonality = parseGlobalResearchPersonality(state.globalResearchPersonality);
   const normalizedVerbosity = parseGlobalResearchVerbosity(state.globalResearchVerbosity);
-  const alreadyMigrated = Boolean(state.migrations?.[migrationKey]);
+  const sandboxAlreadyMigrated = Boolean(state.migrations?.[sandboxMigrationKey]);
+  const importReasoningAlreadyMigrated = Boolean(state.migrations?.[importReasoningMigrationKey]);
   let changed = normalizedPersonality !== state.globalResearchPersonality || normalizedVerbosity !== state.globalResearchVerbosity;
-  if (alreadyMigrated && !changed) return state;
-  const globalProviders = state.globalProviders
-    ? applyPlatformCodexLocalDefaults(state.globalProviders)
-    : undefined;
+  if (sandboxAlreadyMigrated && importReasoningAlreadyMigrated && !changed) return state;
+  let globalProviders = state.globalProviders;
+  if (globalProviders && !sandboxAlreadyMigrated) {
+    globalProviders = applyPlatformCodexLocalDefaults(globalProviders);
+  }
+  if (globalProviders && !importReasoningAlreadyMigrated) {
+    globalProviders = migrateInitialArchitectureImportDefault(globalProviders);
+  }
   changed = changed || JSON.stringify(globalProviders) !== JSON.stringify(state.globalProviders);
   const nextState = {
     ...state,
@@ -540,10 +546,11 @@ async function migrateAppState(state: AppState): Promise<AppState> {
     globalResearchVerbosity: normalizedVerbosity,
     migrations: {
       ...(state.migrations ?? {}),
-      [migrationKey]: true
+      [sandboxMigrationKey]: true,
+      [importReasoningMigrationKey]: true
     }
   };
-  if (changed) await writeAppState(nextState);
+  await writeAppState(nextState);
   return nextState;
 }
 
@@ -2822,7 +2829,7 @@ function registerIpc(): void {
     };
     const result = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
     if (result.canceled || !result.filePath) return false;
-    await exportProjectDocument(bundle, selectedFlowIds, format, result.filePath);
+    await exportProjectDocument(bundle, selectedFlowIds, format, result.filePath, app.getVersion());
     return true;
   });
   ipcMain.handle("archicode:repair-project", async (_event, projectRoot) =>

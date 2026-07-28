@@ -66,6 +66,7 @@ import {
 import type { ComposerMention, ComposerSegment, QueuedResearchMessage, ShellPrompt, AgentRunInput, RunGuidanceInput, BuildQuestionCheck, NodeClipboard, CodebaseOnboardingLevel, CodebaseOnboardingDetail, CodebaseOnboardingGranularity, ProjectSettingsTab, WorkbenchView, GitOperationName, CanvasViewport, UiScale, GraphNavigationRequest, FilePreviewRequest, GraphNavigationTarget, CodebaseOnboarding, ProjectSettingsRequest, RunProfileInput, PatchProposalView, AppNotice, ResearchStreamState, LiveSubagentActivity, LiveResearchActivity, ArchicodeState, StoreSet, StoreGet } from "./types";
 import { uid, uniqueNodeIds, selectedNodeIdsFor, appendEdgeLabelHistory, directUndoNotice, offerGitAttributesSetup, now, runInputKey, isSameRunRequest, runArtifactIds, runHasQuestionRefreshSignal, shouldRefreshQuestionsForRun, hasActiveRun, editingLockedMessage, notifyJobFinished, notifyReviewRequired, createOptimisticRun, defaultNodeHalfSize, getInitialTheme, getInitialUiScale, projectUiKey, projectScopedUiKey, readStoredWorkbenchView, readProjectFileBrowserState, isFiniteNumber, readStoredViewport, isVisualQaPreview, createFallbackBundle, createVisualQaResearchSessions, projectScopedResetState, clearProjectStateForBranchChange, reloadProjectStateAfterBranchChange, isBuildLikeAgentRun, getActiveFlow, getSelectedNode, getSelectedEdge, defaultResearchScope, normalizeComposerSegments, addResearchBusySession, removeResearchBusySession, selectedResearchSessionOrFallback, nextGraphNavigationRequestId, nextFilePreviewRequestId } from "./helpers";
 import { readStoredGraphLocation, resolveGraphLocation } from "./graphLocation";
+import { restoreCodebaseOnboarding, skipCodebaseOnboardingForSession } from "./codebaseOnboardingState";
 
 export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeState, "load" | "reload" | "openProjectFolder" | "cloneGitRepository" | "openRecentProject" | "revealProjectFolder" | "openProjectInCodeIde" | "createProjectFromTemplate" | "handleExternalProjectUpdated" | "setShellPrompt" | "dismissCodebaseOnboarding" | "openInitialCodebaseImportReport" | "openProjectSettings" | "clearProjectSettingsRequest" | "startCodebaseOnboardingRun" | "cancelCodebaseOnboardingRun" | "importFlow" | "importDrawioFlow" | "exportActiveFlow" | "exportActiveDrawioFlow" | "exportProjectBundle" | "exportProjectDocument" | "repairProject" | "deleteProjectState" | "updateSettings" | "updateProjectDetails"> => ({
   load: async () => {
@@ -180,7 +181,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         });
         return;
       }
-      const bundle = await window.archicode.loadProject(rootPath);
+      // Use the project-opening path on renderer restoration so an unfinished
+      // initial import gets the same freshly detected stack markers as its
+      // first open, rather than rebuilding the dialog with an empty hint list.
+      const restoredProject = await window.archicode.openRecentProject(rootPath);
+      const { bundle } = restoredProject;
       const gitAttributesNotice = await offerGitAttributesSetup(rootPath);
       const patchProposals = await window.archicode.listPatchProposals(rootPath);
       const researchSessions = await window.archicode.listResearchChats(rootPath);
@@ -212,6 +217,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         workbenchView: readStoredWorkbenchView(rootPath),
         canvasViewport: readStoredViewport(rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
         canvasViewportCenter: null,
+        codebaseOnboarding: restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints),
         appNotice: gitAttributesNotice,
         loading: false
       }));
@@ -242,7 +248,8 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       return;
     }
     if (!rootPath) return get().load();
-    const bundle = await window.archicode.loadProject(rootPath);
+    const restoredProject = await window.archicode.openRecentProject(rootPath);
+    const { bundle } = restoredProject;
     const gitAttributesNotice = await offerGitAttributesSetup(rootPath);
     const recentProjects = await window.archicode.listRecentProjects();
     const patchProposals = await window.archicode.listPatchProposals(rootPath);
@@ -268,6 +275,9 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       projectSkills,
       mcpServers,
       gitStatus,
+      codebaseOnboarding: current.codebaseOnboarding?.mapping
+        ? current.codebaseOnboarding
+        : restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints),
       fileBrowser,
       activeFlowId,
       activeSubflowId,
@@ -324,9 +334,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       activeSubflowId: graphLocation.activeSubflowId,
       canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
       canvasViewportCenter: null,
-      codebaseOnboarding: result.initializedMetadata
-        ? { rootPath: bundle.rootPath, codebaseHints: result.codebaseHints, mapping: null }
-        : null,
+      codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
       appNotice: gitAttributesNotice,
       error: null
     });
@@ -366,9 +374,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         activeSubflowId: graphLocation.activeSubflowId,
         canvasViewport: null,
         canvasViewportCenter: null,
-        codebaseOnboarding: result.initializedMetadata
-          ? { rootPath: bundle.rootPath, codebaseHints: result.codebaseHints, mapping: null }
-          : null,
+        codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
         appNotice: gitAttributesNotice,
         error: null
       });
@@ -423,9 +429,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         activeSubflowId: graphLocation.activeSubflowId,
         canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
         canvasViewportCenter: null,
-        codebaseOnboarding: result.initializedMetadata
-          ? { rootPath: bundle.rootPath, codebaseHints: result.codebaseHints, mapping: null }
-          : null,
+        codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
         appNotice: gitAttributesNotice,
         error: null
       });
@@ -563,7 +567,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     });
   },
   setShellPrompt: (shellPrompt) => set({ shellPrompt }),
-  dismissCodebaseOnboarding: () => set({ codebaseOnboarding: null }),
+  dismissCodebaseOnboarding: () => {
+    const rootPath = get().codebaseOnboarding?.rootPath;
+    if (rootPath) skipCodebaseOnboardingForSession(rootPath);
+    set({ codebaseOnboarding: null });
+  },
   openInitialCodebaseImportReport: async () => {
     const rootPath = get().rootPath;
     if (!window.archicode?.getInitialCodebaseImportReport || !rootPath) return;

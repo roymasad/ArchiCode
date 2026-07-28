@@ -124,6 +124,14 @@ export type FileEdge = {
 export type FileDependencyGraph = {
   edges: FileEdge[];
   externalsByFile: Map<string, string[]>;
+  /** Source-located external imports retained for architecture-boundary evidence. */
+  externalImports?: Array<{
+    file: string;
+    packageName: string;
+    specifier: string;
+    line?: number;
+    kind: FileImportKind;
+  }>;
   unresolved: Array<{ from: string; specifier: string }>;
   resolutionRate: number;
   relationsAttempted?: number;
@@ -191,8 +199,57 @@ export type ArchitectureLensId =
   | "runtime"
   | "data"
   | "infrastructure"
+  | "execution-traces"
   | "code"
   | "dependency-health";
+
+export type ArchitectureEvidenceLocation = {
+  path: string;
+  line?: number;
+  fact?: string;
+};
+
+export type ArchitectureEvidenceSubjectKind =
+  | "external-system"
+  | "data-store"
+  | "message-broker"
+  | "message-channel"
+  | "runtime-entrypoint"
+  | "public-interface"
+  | "actor"
+  | "architecture-finding";
+
+/**
+ * Observed architecture subjects that are not implementation clusters. Keeping
+ * these in one normalized model lets every lens reuse the same evidence instead
+ * of growing its own technology-specific node format.
+ */
+export type ArchitectureEvidenceSubject = {
+  id: string;
+  kind: ArchitectureEvidenceSubjectKind;
+  title: string;
+  description: string;
+  evidence: ArchitectureEvidenceLocation[];
+  relatedClusterIds: string[];
+  confidence: number;
+  properties?: Record<string, string>;
+};
+
+export type ArchitectureEvidenceRelationship = {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  relationKinds: string[];
+  evidence: ArchitectureEvidenceLocation[];
+  confidence: number;
+  origin: "extracted" | "resolved" | "inferred";
+};
+
+export type ArchitectureEvidenceModel = {
+  subjects: ArchitectureEvidenceSubject[];
+  relationships: ArchitectureEvidenceRelationship[];
+};
 
 export type GraphProjection = {
   id: ArchitectureLensId;
@@ -207,6 +264,9 @@ export type GraphProjection = {
   /** Per-subject inclusion rationale shown in generated perspective flows. */
   subjectEvidence?: Array<{ clusterId: string; signals: string[] }>;
   edgePairs: Array<{ source: string; target: string }>;
+  /** Non-code subjects and relationships selected from ModuleGraph.architectureEvidence. */
+  evidenceSubjectIds?: string[];
+  evidenceRelationshipIds?: string[];
   /** Bounded source-observed product rules used to enforce capability and journey coverage. */
   behavioralContracts?: Array<{
     file: string;
@@ -262,6 +322,7 @@ export type ModuleGraph = {
   entrypoints: string[];
   projections?: GraphProjection[];
   insights?: ModuleGraphInsights;
+  architectureEvidence?: ArchitectureEvidenceModel;
   semanticLinks?: Array<{ source: string; target: string; score: number }>;
   behavioralContracts?: NonNullable<GraphProjection["behavioralContracts"]>;
 };
@@ -330,6 +391,12 @@ export type CodebaseImportInput = {
     id: string;
     kind: string;
     model?: string;
+    /** Capability-aware limit actually sent to the provider for import calls. */
+    effectiveMaxOutputTokens?: number;
+    /** Context window used to size the immutable repository-evidence payload. */
+    contextWindowTokens?: number;
+    /** Whether the context window was configured, detected, or defaulted. */
+    contextWindowSource?: import("../../shared/providerCapabilities").ProviderContextWindowSource;
   };
   onProgress?: (progress: CodebaseImportProgress) => void;
   callProvider?: (prompt: string, options?: CodebaseImportProviderCallOptions) => Promise<string>;
@@ -392,7 +459,14 @@ export type CodebaseImportOutcome = {
       startedAt: string;
       completedAt: string;
       durationMs: number;
-      provider?: { id: string; kind: string; model?: string };
+      provider?: {
+        id: string;
+        kind: string;
+        model?: string;
+        effectiveMaxOutputTokens?: number;
+        contextWindowTokens?: number;
+        contextWindowSource?: import("../../shared/providerCapabilities").ProviderContextWindowSource;
+      };
       settings: {
         levels: CodebaseImportLevels;
         detail: CodebaseImportDetail;
@@ -403,9 +477,10 @@ export type CodebaseImportOutcome = {
       };
     };
     architectureProvider?: {
+      synthesisStatus: import("./mapper").ArchitectureSynthesisStatus | "not-requested";
       calls: Array<{
         sequence: number;
-        purpose: "architecture-generation" | "architecture-repair" | "lens-repair" | "deep-node-refinement" | "final-edge-labeling";
+        purpose: "architecture-generation" | "lens-repair" | "deep-node-refinement" | "final-edge-labeling";
         startedAt: string;
         completedAt: string;
         durationMs: number;

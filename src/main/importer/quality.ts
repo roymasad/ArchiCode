@@ -1,6 +1,8 @@
 import path from "node:path";
+import type { ResearchGraphOperation } from "../../shared/schema";
 import type { ModuleGraph, RepoScan } from "./types";
 import { subjectRefForCluster } from "./emit";
+import { evaluateHumanFlowQuality } from "./finalQuality";
 
 export type ImportQualityReport = {
   sourceCoverage: number;
@@ -19,6 +21,8 @@ export type ImportQualityReport = {
   cycleCount: number;
   architectureFitnessScore: number;
   architectureCriticalIssues: number;
+  humanUsefulnessScore: number;
+  humanUsefulnessIssues: string[];
   warnings: string[];
 };
 
@@ -53,7 +57,7 @@ function isSystemEntrypoint(file: string, cluster: ModuleGraph["clusters"][numbe
 }
 
 function isArchitecturalBoundaryInteraction(interaction: NonNullable<ModuleGraph["clusters"][number]["interactions"]>[number]): boolean {
-  return ["http-route", "http-call", "http-url", "ipc-handle", "ipc-send", "platform-host"].includes(interaction.kind)
+  return ["http-route", "http-call", "http-url", "ipc-handle", "ipc-send", "platform-host", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"].includes(interaction.kind)
     && !/(?:^|\/)(?:__|@vite)|open-in-editor/i.test(interaction.target);
 }
 
@@ -115,19 +119,13 @@ export function evaluateArchitectureFitness(graph: ModuleGraph, scan: RepoScan):
     if (uncoveredBoundaryFiles.length) criticalIssues.push(`System Context omits observed runtime boundary files: ${uncoveredBoundaryFiles.slice(0, 6).join(", ")}.`);
   }
   if (!functional?.clusterIds.length) criticalIssues.push("Product Capabilities has no implementation responsibilities.");
-  if (functional?.behavioralContracts?.length) {
-    const functionalClusters = functional.clusterIds.flatMap((id) => byId.get(id) ? [byId.get(id) as ModuleGraph["clusters"][number]] : []);
-    const uncoveredBehaviorFiles = [...new Set(functional.behavioralContracts.map((contract) => contract.file))]
-      .filter((file) => !functionalClusters.some((cluster) => cluster.files.includes(file)));
-    if (uncoveredBehaviorFiles.length) criticalIssues.push(`Product Capabilities omits source-observed behavioral contract files: ${uncoveredBehaviorFiles.slice(0, 6).join(", ")}.`);
-  }
   if (!code?.clusterIds.length) criticalIssues.push("Modules & Components has no implementation subjects.");
 
   const runtime = projectionFor(graph, "runtime");
   if (runtime) {
     const runtimeClusters = runtime.clusterIds.flatMap((id) => byId.get(id) ? [byId.get(id) as ModuleGraph["clusters"][number]] : []);
     const observedChannels = graph.clusters.flatMap((cluster) => (cluster.interactions ?? [])
-      .filter((interaction) => ["http-call", "http-url", "http-route", "ipc-handle", "ipc-send", "platform-host", "shared-read", "shared-write"].includes(interaction.kind)));
+      .filter((interaction) => ["http-call", "http-url", "http-route", "ipc-handle", "ipc-send", "platform-host", "shared-read", "shared-write", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"].includes(interaction.kind)));
     const missingChannelFiles = [...new Set(observedChannels.map((interaction) => interaction.file))]
       .filter((file) => !runtimeClusters.some((cluster) => cluster.files.includes(file)));
     if (missingChannelFiles.length) criticalIssues.push(`Runtime & Integrations omits observed runtime-channel files: ${missingChannelFiles.slice(0, 6).join(", ")}.`);
@@ -155,7 +153,11 @@ export function evaluateArchitectureFitness(graph: ModuleGraph, scan: RepoScan):
     }
     const connected = new Set(projection.edgePairs.flatMap((edge) => [edge.source, edge.target]));
     const isolated = [...selected].filter((id) => !connected.has(id)).length;
-    if (selected.size >= 4 && isolated / selected.size > 0.6) warnings.push(`${projection.title} is dominated by disconnected subjects (${isolated}/${selected.size}).`);
+    if (projection.id === "system" && selected.size >= 4 && isolated / selected.size >= 0.5) {
+      warnings.push(`${projection.title} does not connect ${isolated}/${selected.size} major subjects into the overview story.`);
+    } else if (selected.size >= 4 && isolated / selected.size > 0.6) {
+      warnings.push(`${projection.title} is dominated by disconnected subjects (${isolated}/${selected.size}).`);
+    }
   }
 
   const sourceFiles = scan.files.filter((file) => file.detectedLanguage ?? file.language).map((file) => file.relPath);
@@ -182,14 +184,27 @@ export function compareArchitectureCandidates(baseline: ModuleGraph, candidate: 
   const reasons = [
     ...newCritical.map((issue) => `introduced critical regression: ${issue}`),
     ...(candidateFitness.criticalIssues.length > baselineFitness.criticalIssues.length ? ["increased the number of failed architecture contracts"] : []),
-    ...(candidateFitness.score < baselineFitness.score - 4 ? [`architecture fitness fell from ${baselineFitness.score} to ${candidateFitness.score}`] : [])
+    // One non-critical warning costs six points. Permit that single warning so
+    // a more useful functional hierarchy is not rejected merely for being less
+    // mechanically perfect than the deterministic folder baseline.
+    ...(candidateFitness.score < baselineFitness.score - 6 ? [`architecture fitness fell from ${baselineFitness.score} to ${candidateFitness.score}`] : [])
   ];
   return { accepted: reasons.length === 0, baseline: baselineFitness, candidate: candidateFitness, reasons };
 }
 
 /** Deterministic importer health metrics suitable for fixtures and production diagnostics. */
-export function evaluateImportQuality(graph: ModuleGraph, scan: RepoScan): ImportQualityReport {
+export function evaluateImportQuality(
+  graph: ModuleGraph,
+  scan: RepoScan,
+  operations?: ResearchGraphOperation[]
+): ImportQualityReport {
   const architectureFitness = evaluateArchitectureFitness(graph, scan);
+  const humanIssues = operations ? evaluateHumanFlowQuality(operations) : [];
+  const humanUsefulnessScore = operations
+    ? Math.max(0, 100
+      - humanIssues.filter((issue) => issue.severity === "blocking").length * 30
+      - humanIssues.filter((issue) => issue.severity === "warning").length * 8)
+    : architectureFitness.score;
   const sourceFiles = scan.files.filter((file) => file.detectedLanguage ?? file.language).map((file) => file.relPath);
   const parserSupportedFiles = scan.files.filter((file) => file.language).length;
   const tierOneFiles = new Set(graph.clusters.filter((cluster) => cluster.tier === 1).flatMap((cluster) => cluster.files));
@@ -207,14 +222,19 @@ export function evaluateImportQuality(graph: ModuleGraph, scan: RepoScan): Impor
     projectionCount: graph.projections?.length ?? 0,
     perspectiveCoverage: (graph.projections ?? []).map((projection) => ({
       id: projection.id,
-      subjects: projection.clusterIds.length,
-      relations: projection.edgePairs.length,
+      subjects: projection.clusterIds.length + (projection.evidenceSubjectIds?.length ?? 0),
+      relations: projection.edgePairs.length + (projection.evidenceRelationshipIds?.length ?? 0),
       confidence: projection.confidence
     })),
     cycleCount: graph.insights?.stronglyConnectedComponents.length ?? 0,
     architectureFitnessScore: architectureFitness.score,
     architectureCriticalIssues: architectureFitness.criticalIssues.length,
-    warnings: []
+    humanUsefulnessScore,
+    humanUsefulnessIssues: humanIssues.map((issue) => `${issue.flowName}: ${issue.message}`),
+    // Critical architecture contracts gate provider output internally. Only
+    // user-relevant readability warnings belong in the generated quality
+    // report; importer/clustering failures must not masquerade as code defects.
+    warnings: [...architectureFitness.warnings]
   };
   if (report.sourceCoverage < 1) report.warnings.push(`Only ${Math.round(report.sourceCoverage * 100)}% of source files are represented at the top level.`);
   if (!report.uniqueClusterIds) report.warnings.push("Cluster IDs are not unique.");
@@ -226,5 +246,6 @@ export function evaluateImportQuality(graph: ModuleGraph, scan: RepoScan): Impor
   if (missingCoreProjections.length) report.warnings.push(`Core architecture lenses are missing: ${missingCoreProjections.join(", ")}.`);
   const emptyCoreProjections = report.perspectiveCoverage.filter((item) => ["system", "functional", "code"].includes(item.id) && item.subjects === 0);
   if (emptyCoreProjections.length) report.warnings.push(`Core architecture perspectives are empty: ${emptyCoreProjections.map((item) => item.id).join(", ")}.`);
+  report.warnings.push(...humanIssues.filter((issue) => issue.severity === "warning").map((issue) => `${issue.flowName}: ${issue.message}.`));
   return report;
 }

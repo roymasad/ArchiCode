@@ -713,6 +713,7 @@ export const architecturePerspectiveKindSchema = z.enum([
   "product-capabilities",
   "user-journeys",
   "runtime-integrations",
+  "execution-traces",
   "data-persistence",
   "cloud-infrastructure",
   "modules-components",
@@ -782,6 +783,7 @@ export const llmPhaseSchema = z.enum([
   "review",
   "verifying",
   "summarizing",
+  "importing",
   "brainstorming"
 ]);
 
@@ -802,6 +804,7 @@ export const phaseModelPoliciesSchema = z.object({
   review: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 12000 }),
   verifying: phaseModelPolicySchema.default({ reasoningMode: "low", maxOutputTokens: 4000 }),
   summarizing: phaseModelPolicySchema.default({ reasoningMode: "low", maxOutputTokens: 8000 }),
+  importing: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 48000 }),
   brainstorming: phaseModelPolicySchema.default({ reasoningMode: "medium", maxOutputTokens: 24000 })
 });
 

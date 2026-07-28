@@ -66,6 +66,24 @@ describe("high-confidence importer runtime edges", () => {
     expect(graph.edges).toEqual([]);
   });
 
+  it("joins explicitly named message producers and consumers", () => {
+    const graph: FileDependencyGraph = { edges: [], externalsByFile: new Map(), unresolved: [], resolutionRate: 1 };
+    const inventory: ContentInventory = {
+      catalogs: [], routes: [], entrypoints: [],
+      interactions: [
+        { file: "orders.ts", kind: "message-publish", target: "order.created", line: 12, confidence: 0.95 },
+        { file: "worker.ts", kind: "message-consume", target: "order.created", line: 7, confidence: 0.94 }
+      ]
+    };
+    expect(addHighConfidenceRuntimeEdges(graph, inventory)).toBe(1);
+    expect(graph.edges[0]).toEqual(expect.objectContaining({
+      from: "orders.ts",
+      to: "worker.ts",
+      relationKinds: ["event"],
+      evidence: [expect.objectContaining({ specifier: "event:order.created" })]
+    }));
+  });
+
   it("recognizes worker-style pathname dispatch for Flutter-to-worker flows", async () => {
     const root = await makeRepo({
       "lib/report.dart": "Future<void> send() => http.post(Uri.parse('${apiBase}/v1/report'));",

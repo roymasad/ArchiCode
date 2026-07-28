@@ -14,8 +14,7 @@ import {
   graphHasDurablePersistenceEvidence,
   normalizeProjectionSemanticScope,
   normalizeSemanticLensClaim,
-  normalizeTransientDataEdgeLabel,
-  semanticTerms
+  normalizeTransientDataEdgeLabel
 } from "./semanticTruth";
 import type { ArchitectureLensPlan, GraphProjection, ModuleCluster, ModuleGraph } from "./types";
 
@@ -54,7 +53,7 @@ export type LensCompilationDiagnostics = {
   normalizedTypes: Array<{ nodeId: string; supplied: string; canonical: string }>;
   issues: string[];
   repairAttempted?: boolean;
-  fallbackUsed: boolean;
+  publicationBlocked: boolean;
 };
 
 export type LensCompilationResult = {
@@ -127,90 +126,6 @@ function edgeLabelIsUseful(value: string): boolean {
     // Lens labels are rendered between source and target, so directional phrases
     // such as "deploys to" and "is persisted by" are complete and useful here.
     && !/\b(?:and|or)$/i.test(label);
-}
-
-function distinctBehavioralContracts(contracts: NonNullable<GraphProjection["behavioralContracts"]>, limit: number): NonNullable<GraphProjection["behavioralContracts"]> {
-  const genericTerms = new Set(["ask", "user", "users", "order", "reply", "show", "share", "tell", "write", "when", "after", "before", "confirm", "confirmed", "confirmation"]);
-  const selected: NonNullable<GraphProjection["behavioralContracts"]> = [];
-  for (const contract of contracts) {
-    const terms = new Set(contract.terms.filter((term) => !genericTerms.has(term)));
-    const overlaps = selected.some((candidate) => {
-      const other = new Set(candidate.terms.filter((term) => !genericTerms.has(term)));
-      const intersection = [...terms].filter((term) => other.has(term)).length;
-      return intersection >= 2 && intersection / Math.max(1, Math.min(terms.size, other.size)) >= 0.5;
-    });
-    if (!overlaps) selected.push(contract);
-    if (selected.length >= limit) break;
-  }
-  return selected;
-}
-
-function contractCovered(contract: NonNullable<GraphProjection["behavioralContracts"]>[number], nodes: Array<{ title: string; description: string }>): boolean {
-  const terms = semanticTerms(contract.text);
-  return nodes.some((node) => {
-    const nodeTerms = semanticTerms(`${node.title} ${node.description}`);
-    const overlap = [...terms].filter((term) => nodeTerms.has(term)).length;
-    return overlap >= Math.min(2, Math.max(1, terms.size));
-  });
-}
-
-/** Evidence-bounded fallback for weak/no-provider Product and Journey plans. */
-export function deterministicContractLensPlan(projection: GraphProjection, lensId: ArchitectureLensPlan["id"]): ArchitectureLensPlan | null {
-  const contracts = projection.behavioralContracts ?? [];
-  if (lensId === "functional") {
-    const productContracts = contracts.filter((contract) => contract.kind !== "journey-step" && contract.kind !== "decision");
-    const selected = distinctBehavioralContracts(productContracts.length >= 2 ? productContracts : contracts, 8);
-    if (selected.length < 2) return null;
-    return {
-      id: "functional",
-      nodes: selected.map((contract, index) => ({
-        id: `observed-capability-${index + 1}-${slug(contract.title)}`,
-        title: contract.title,
-        type: "capability",
-        description: `Repository-declared product behavior: ${contract.text}`,
-        evidenceMembers: [contract.file],
-        groupName: "Observed Product Behavior"
-      })),
-      edges: []
-    };
-  }
-  if (lensId !== "user-journey") return null;
-  const byFile = new Map<string, typeof contracts>();
-  const journeyContracts = contracts.filter((contract) => contract.kind === "journey-step" || contract.kind === "decision");
-  for (const contract of journeyContracts.length >= 3 ? journeyContracts : contracts) {
-    const list = byFile.get(contract.file) ?? [];
-    list.push(contract);
-    byFile.set(contract.file, list);
-  }
-  const sequence = [...byFile.values()]
-    .sort((left, right) => right.length - left.length)[0]
-    ?.sort((left, right) => left.sequence - right.sequence);
-  if (!sequence || sequence.length < 3) return null;
-  const steps = distinctBehavioralContracts(sequence, 12).sort((left, right) => left.sequence - right.sequence);
-  if (steps.length < 3) return null;
-  const nodes: ArchitectureLensPlan["nodes"] = [{
-    id: "observed-user",
-    title: "User",
-    type: "actor",
-    description: "The user participating in ordered behavior declared by repository prompts, policies, or workflow evidence.",
-    evidenceMembers: [],
-    contextOnly: true
-  }, ...steps.map((contract, index) => ({
-    id: `observed-step-${index + 1}-${slug(contract.title)}`,
-    title: contract.title,
-    type: index === 0 ? "trigger" : index === steps.length - 1 ? "outcome" : contract.kind === "decision" ? "decision" : "journey-step",
-    description: `Repository-declared journey behavior: ${contract.text}`,
-    evidenceMembers: [contract.file]
-  }))];
-  return {
-    id: "user-journey",
-    nodes,
-    edges: nodes.slice(1).map((target, index) => ({
-      source: nodes[index].id,
-      target: target.id,
-      label: index === 0 ? `initiates ${target.title.toLowerCase()}` : `then advances to ${target.title.toLowerCase()}`
-    }))
-  };
 }
 
 /**
@@ -303,7 +218,7 @@ function compiledLensIssues(plan: ArchitectureLensPlan, nodes: ArchicodeNode[], 
 }
 
 export function compileLensPlan(input: {
-  fallbackFlow: Flow;
+  baseFlow: Flow;
   projection: GraphProjection;
   plan: ArchitectureLensPlan;
   graph: ModuleGraph;
@@ -322,14 +237,14 @@ export function compileLensPlan(input: {
     droppedEdges: [],
     normalizedTypes: [],
     issues: [],
-    fallbackUsed: true
+    publicationBlocked: true
   };
   if (input.plan.id !== input.projection.id) {
     diagnostics.issues.push(`plan id ${input.plan.id} does not match projection ${input.projection.id}`);
     return { flow: null, diagnostics };
   }
   const knownFiles = new Set(input.graph.clusters.flatMap((cluster) => cluster.files));
-  const projectNode = input.fallbackFlow.nodes.find((node) => node.id === "node-project");
+  const projectNode = input.baseFlow.nodes.find((node) => node.id === "node-project");
   if (!projectNode) {
     diagnostics.issues.push("project context node was unavailable");
     return { flow: null, diagnostics };
@@ -414,57 +329,6 @@ export function compileLensPlan(input: {
       groupName: candidate.groupName
     });
   }
-  if (input.plan.id === "functional") {
-    const existingConcepts = [...planNodes.values()].map((item) => ({ title: item.node.title, description: item.node.description }));
-    const uncovered = distinctBehavioralContracts(input.projection.behavioralContracts ?? [], 8)
-      .filter((contract) => !contractCovered(contract, existingConcepts));
-    for (const contract of uncovered) {
-      if (planNodes.size >= 12) break;
-      const evidence = evidenceForMember(contract.file, input.graph, knownFiles);
-      const anchorIds = evidence.clusters.map((cluster) => subjectRefForCluster(cluster).id).sort();
-      if (!anchorIds.length) continue;
-      const candidateId = `observed-contract-${contract.line}-${slug(contract.title)}`;
-      if (planNodes.has(candidateId)) continue;
-      const fingerprint = createHash("sha256")
-        .update([input.plan.id, candidateId, ...anchorIds].join("\n"))
-        .digest("hex")
-        .slice(0, 20);
-      planNodes.set(candidateId, {
-        node: archicodeNodeSchema.parse({
-          id: `node-lens-${slug(candidateId)}`,
-          type: "capability",
-          title: contract.title,
-          description: `Repository-declared product behavior: ${contract.text}`,
-          stage: "draft-approved-production",
-          ignored: false,
-          flags: [],
-          locked: false,
-          visual: { shape: "rounded", backgroundColor: COLOR.functional },
-          position: { x: 120 + (planNodes.size % 4) * 340, y: 150 + Math.floor(planNodes.size / 4) * 230 },
-          techStack: [],
-          acceptanceCriteria: [],
-          acceptanceChecks: [],
-          subjectRef: { id: `concept:functional:${fingerprint}`, kind: "concept", evidenceStatus: "inferred", scopeFingerprint: fingerprint },
-          customProperties: {
-            "Lens role": "capability",
-            "Canonical code anchors": anchorIds.join(", "),
-            "Evidence paths": contract.file,
-            "Evidence line": String(contract.line),
-            "Evidence status": "Architectural interpretation grounded in repository-declared behavioral evidence",
-            "Claim basis": contract.evidenceMode === "declared" ? "prompt-defined" : "evidence-bounded",
-            "Interpretation boundary": "This lens concept explains product behavior without becoming canonical code ownership"
-          },
-          attachments: [],
-          todos: [],
-          updatedAt: input.checkedAt
-        }),
-        sourcePaths: [contract.file],
-        anchorIds,
-        groupName: "Observed Product Behavior"
-      });
-      existingConcepts.push({ title: contract.title, description: contract.text });
-    }
-  }
   diagnostics.resolvedNodes = planNodes.size;
   diagnostics.emittedNodes = planNodes.size;
 
@@ -524,17 +388,17 @@ export function compileLensPlan(input: {
   if (diagnostics.issues.length) return { flow: null, diagnostics };
 
   const flow = flowSchema.parse({
-    ...input.fallbackFlow,
+    ...input.baseFlow,
     nodes,
     edges,
     subflows: [],
     groups,
     updatedAt: input.checkedAt,
     perspective: {
-      ...input.fallbackFlow.perspective,
+      ...input.baseFlow.perspective,
       confidence: "medium",
-      evidenceBasis: [...new Set([...(input.fallbackFlow.perspective?.evidenceBasis ?? []), "provider-authored lens concepts grounded to canonical code subjects", "bounded repository architecture documents"])],
-      limitations: [...new Set([...(input.fallbackFlow.perspective?.limitations ?? []), "Concept nodes are evidence-bounded architectural interpretations, not additional implementation sources of truth."])],
+      evidenceBasis: [...new Set([...(input.baseFlow.perspective?.evidenceBasis ?? []), "provider-authored lens concepts grounded to canonical code subjects", "bounded repository architecture documents"])],
+      limitations: [...new Set([...(input.baseFlow.perspective?.limitations ?? []), "Concept nodes are evidence-bounded architectural interpretations, not additional implementation sources of truth."])],
       coverage: {
         subjects: planNodes.size,
         relations: edges.length,
@@ -544,7 +408,7 @@ export function compileLensPlan(input: {
     }
   });
   diagnostics.status = "compiled";
-  diagnostics.fallbackUsed = false;
+  diagnostics.publicationBlocked = false;
   return { flow, diagnostics };
 }
 

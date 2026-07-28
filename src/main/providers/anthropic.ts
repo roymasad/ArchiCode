@@ -17,6 +17,7 @@ import {
   extractModelCapabilitiesFromModels,
   extractModelIdsFromModels,
   extractionSystemPrompt,
+  extractionTaskPrompt,
   imageAttachmentsForPrompt,
   imageLabelText,
   inferModelCapabilityProfile,
@@ -56,6 +57,7 @@ export const anthropicAdaptiveDefaultEffort: Record<LlmPhase, "low" | "medium" |
   review: "medium",
   verifying: "low",
   summarizing: "low",
+  importing: "medium",
   brainstorming: "medium"
 };
 
@@ -715,7 +717,8 @@ export async function buildAnthropicResearchBody(
   policy: PhaseModelPolicy
 ): Promise<Record<string, unknown>> {
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
-  const maxTokens = anthropicMaxTokensForPhase("brainstorming", policy, profile);
+  const phase = options.phase ?? "brainstorming";
+  const maxTokens = anthropicMaxTokensForPhase(phase, policy, profile);
   const currentText = await researchCurrentMessageText(userMessage, options);
   const imageContent = profile.supportsImageInput ? await anthropicImageContent(options.imageAttachments) : [];
 
@@ -723,7 +726,7 @@ export async function buildAnthropicResearchBody(
   // large scoped project context marked as a cache breakpoint so it is reused
   // across turns of the session instead of re-billed every message.
   const systemBlocks: Array<Record<string, unknown>> = [
-    { type: "text", text: [researchSystemInstructions(options), phasePolicyText("brainstorming", policy, profile)].join("\n\n") }
+    { type: "text", text: [researchSystemInstructions(options), phasePolicyText(phase, policy, profile)].join("\n\n") }
   ];
   const stableContext = researchStableContextText(options);
   if (stableContext.trim()) {
@@ -741,7 +744,7 @@ export async function buildAnthropicResearchBody(
   if (options.webSearchEnabled) {
     body.tools = [{ type: "web_search_20260318", name: "web_search" }];
   }
-  applyAnthropicGenerationControls(body, "brainstorming", policy, profile, maxTokens);
+  applyAnthropicGenerationControls(body, phase, policy, profile, maxTokens);
   return body;
 }
 
@@ -806,7 +809,7 @@ export function buildAnthropicCompatibleBody(
         // Second breakpoint after the stable block (skills + project JSON): the
         // phases of one run share it, so extraction/planning/coding reuse the
         // cached project context instead of re-billing it each phase.
-        content: !promptParts ? contextText : [
+        content: !promptParts ? extractionTaskPrompt(contextText, promptSummary) : [
           { type: "text", text: promptParts.stable, cache_control: { type: "ephemeral" } },
           { type: "text", text: promptParts.volatile }
         ]

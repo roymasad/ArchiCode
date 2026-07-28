@@ -13,7 +13,7 @@ import { readArtifactText } from "./storage/patches";
 import { hydrateProviderForUse, loadProject, saveFlow, saveFlows, updateNode, updateProjectMetadata, updateProjectSettings } from "./storage/projectStore";
 import { retryRun, runInternalConsoleCommand, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun } from "./storage/runEngine";
 import { listRuntimeServices } from "./storage/runtimeServices";
-import { callResearchProvider, inferModelCapabilityProfile, resolvePhaseModelPolicy, type Provider, type ProviderTokenKind, type ResearchProviderContinuation } from "./providers";
+import { callProvider as callFocusedProvider, callResearchProvider, codebaseArchitectureTaskPrompt, inferModelCapabilityProfile, resolvePhaseModelPolicy, type Provider, type ProviderTokenKind, type ResearchProviderContinuation } from "./providers";
 import { selectedSkillsPrompt } from "./skills";
 import { callMcpTool, providerMcpTools, type ProviderMcpTool } from "./mcp";
 import {
@@ -97,7 +97,7 @@ import { extractArchicodeResearch } from "../shared/researchExtraction";
 import { parseGlobalResearchPersonality, parseGlobalResearchVerbosity, pickRandomResearchThinkingPhrase, researchPersonalityPrompt, type GlobalResearchPersonality, type GlobalResearchVerbosity } from "../shared/researchPersonality";
 import { deriveResearchChatContextPlan, estimateTextTokens, type ResearchChatContextPlan } from "../shared/contextBudget";
 import { mergeReasoningReplayStates } from "../shared/llmPricing";
-import { providerImageInputSupportStatus, type ProviderImageInputSupportStatus } from "../shared/providerCapabilities";
+import { providerImageInputSupportStatus, resolveProviderModelContextWindow, type ProviderImageInputSupportStatus } from "../shared/providerCapabilities";
 import { compactImplementationScope, implementationScopeAdvisory, semanticRetrievalAdvisory } from "../shared/implementationScope";
 import { archicodeCapabilityDigest, archicodeCapabilityVersion, archicodeCurrentProjectOptions } from "../shared/appCapabilities";
 import { readProjectConventions } from "./projectConventions";
@@ -457,6 +457,7 @@ export type CodebaseMappingSummary = {
     relationships: number;
     operationsApplied: number;
     operationsFailed: number;
+    architectureSynthesisStatus?: "complete" | "recovered" | "topology-fallback" | "not-requested";
   };
   review?: {
     status: "running" | "complete" | "partial" | "failed";
@@ -4269,17 +4270,20 @@ export async function resyncExistingCodebase(input: ResyncExistingCodebaseInput)
     ...(hydratedProvider ? {
       callProvider: (() => {
         const cacheSessionId = id("resync-session");
-        return (prompt: string, callOptions?: { signal?: AbortSignal; onActivity?: () => void; stableContext?: string }) => callResearchProvider(hydratedProvider, prompt, {
-          projectRoot: input.projectRoot,
-          signal: callOptions?.signal,
-          cacheSessionId,
-          onToken: () => callOptions?.onActivity?.(),
-          webSearchEnabled: false,
-          scopeContext: callOptions?.stableContext ?? "",
-          sessionSummary: "",
-          messages: [],
-          imageAttachments: []
-        });
+        return (prompt: string, callOptions?: { signal?: AbortSignal; onActivity?: () => void; stableContext?: string }) => callFocusedProvider(
+          hydratedProvider,
+          callOptions?.stableContext ?? "",
+          codebaseArchitectureTaskPrompt(prompt),
+          {
+            projectRoot: input.projectRoot,
+            phase: "importing",
+            signal: callOptions?.signal,
+            cacheSessionId,
+            onProgress: () => callOptions?.onActivity?.(),
+            webSearchEnabled: false,
+            bareExtraction: true
+          }
+        );
       })()
     } : {})
   });
@@ -4420,18 +4424,24 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
     if (!flow) throw new Error("The project does not have a flow to map.");
 
     const hydratedProvider = await hydrateProviderForUse(provider);
+    const importModelPolicy = resolvePhaseModelPolicy(hydratedProvider, "importing");
+    const importModel = importModelPolicy.modelOverride?.trim() || hydratedProvider.model?.trim();
+    const importContextWindow = resolveProviderModelContextWindow(hydratedProvider, importModel);
     const importCacheSessionId = id("import-session");
-    const callProvider: NonNullable<CodebaseImportInput["callProvider"]> = (prompt, callOptions) => callResearchProvider(hydratedProvider, prompt, {
-      projectRoot: input.projectRoot,
-      signal: callOptions?.signal,
-      cacheSessionId: importCacheSessionId,
-      onToken: () => callOptions?.onActivity?.(),
-      webSearchEnabled: false,
-      scopeContext: callOptions?.stableContext ?? "",
-      sessionSummary: "",
-      messages: [],
-      imageAttachments: []
-    });
+    const callProvider: NonNullable<CodebaseImportInput["callProvider"]> = (prompt, callOptions) => callFocusedProvider(
+      hydratedProvider,
+      callOptions?.stableContext ?? "",
+      codebaseArchitectureTaskPrompt(prompt),
+      {
+        projectRoot: input.projectRoot,
+        phase: "importing",
+        signal: callOptions?.signal,
+        cacheSessionId: importCacheSessionId,
+        onProgress: () => callOptions?.onActivity?.(),
+        webSearchEnabled: false,
+        bareExtraction: true
+      }
+    );
 
     const stepForPhase: Record<string, number> = { scan: 1, parse: 2, semantic: 3, resolve: 3, cluster: 4, annotate: 5, emit: 6, review: 7, verify: 8 };
     const labelDetail = (progress: { phase?: string; detail?: string; itemsDone?: number; itemsTotal?: number }): string | undefined =>
@@ -4446,7 +4456,10 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
       provider: {
         id: hydratedProvider.id,
         kind: hydratedProvider.kind,
-        ...(hydratedProvider.model?.trim() ? { model: hydratedProvider.model.trim() } : {})
+        ...(importModel ? { model: importModel } : {}),
+        ...(importModelPolicy.maxOutputTokens ? { effectiveMaxOutputTokens: importModelPolicy.maxOutputTokens } : {}),
+        contextWindowTokens: importContextWindow.tokens,
+        contextWindowSource: importContextWindow.source
       },
       levels: input.levels,
       detail: input.detail,
@@ -4563,15 +4576,26 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
 
     const statsText = `Mapped ${outcome.stats.filesScanned.toLocaleString()} files and ${outcome.stats.fileEdges.toLocaleString()} real import links (${Math.round(outcome.stats.resolutionRate * 100)}% resolved).`;
     const qualityText = outcome.stats.quality
-      ? ` Coverage ${Math.round(outcome.stats.quality.sourceCoverage * 100)}%; ${outcome.perspectiveFlowIds.length} architecture perspective flow${outcome.perspectiveFlowIds.length === 1 ? "" : "s"}; ${outcome.stats.quality.cycleCount} dependency cycle${outcome.stats.quality.cycleCount === 1 ? "" : "s"}.`
+      ? ` Evidence coverage ${Math.round(outcome.stats.quality.sourceCoverage * 100)}%; human diagram usefulness ${outcome.stats.quality.humanUsefulnessScore}%; ${outcome.perspectiveFlowIds.length} architecture perspective flow${outcome.perspectiveFlowIds.length === 1 ? "" : "s"}; ${outcome.stats.quality.cycleCount} dependency cycle${outcome.stats.quality.cycleCount === 1 ? "" : "s"}.`
       : "";
     const degradedText = outcome.stats.degraded.length ? ` ${outcome.stats.degraded.join(" ")}` : "";
     const reviewText = outcome.stats.review
       ? ` Agentic review inspected ${outcome.stats.review.reviewedUnits}/${outcome.stats.review.totalUnits} partitions and safely applied ${outcome.stats.review.appliedEdits} grounded edit${outcome.stats.review.appliedEdits === 1 ? "" : "s"}.`
       : "";
     const failedText = failed ? ` ${failed} operation${failed === 1 ? "" : "s"} failed to apply.` : "";
-    const message = `Created one evidence flow and ${appliedPerspectiveFlowCount} architecture perspective flow${appliedPerspectiveFlowCount === 1 ? "" : "s"} with ${appliedNodeCount.toLocaleString()} nodes and ${appliedEdgeCount.toLocaleString()} relationships. ${statsText}${qualityText}${reviewText}${failedText}${degradedText}${runtimeTargetNote}`;
-    const failedProviderCalls = outcome.stats.architectureProvider?.calls.filter((call) => call.status === "failed") ?? [];
+    const architectureSynthesisStatus = outcome.stats.architectureProvider?.synthesisStatus ?? "not-requested";
+    const creationSummary = architectureSynthesisStatus === "topology-fallback"
+      ? `Created a deterministic code-topology fallback with ${outcome.flowIds.length} flow${outcome.flowIds.length === 1 ? "" : "s"}, ${appliedNodeCount.toLocaleString()} nodes, and ${appliedEdgeCount.toLocaleString()} relationships. Architecture synthesis did not complete, so this result should not be treated as a system-design atlas.`
+      : `Created one evidence flow and ${appliedPerspectiveFlowCount} architecture perspective flow${appliedPerspectiveFlowCount === 1 ? "" : "s"} with ${appliedNodeCount.toLocaleString()} nodes and ${appliedEdgeCount.toLocaleString()} relationships.`;
+    const message = `${creationSummary} ${statsText}${qualityText}${reviewText}${failedText}${degradedText}${runtimeTargetNote}`;
+    const fullArchitectureRetrySucceeded = outcome.stats.architectureProvider?.calls.some(
+      (call) => call.purpose === "architecture-generation" && call.status === "succeeded"
+    ) ?? false;
+    const failedProviderCalls = outcome.stats.architectureProvider?.calls.filter((call) => {
+      if (call.status !== "failed") return false;
+      if (call.purpose === "architecture-generation" && fullArchitectureRetrySucceeded) return false;
+      return true;
+    }) ?? [];
     const errors = [
       ...failedProviderCalls.map((call) => `${call.purpose}: ${call.error ?? "Provider call failed."}`),
       ...(runtimeTargetError ? [`Runtime target reconciliation: ${runtimeTargetError}`] : []),
@@ -4594,6 +4618,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
         errors,
         operationsFailed: failed,
         reviewStatus: outcome.stats.review?.status,
+        architectureSynthesisStatus,
         limitations: report.limitations
       }),
       completedAt: new Date().toISOString(),
@@ -4621,7 +4646,8 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
         nodes: appliedNodeCount,
         relationships: appliedEdgeCount,
         operationsApplied: applied,
-        operationsFailed: failed
+        operationsFailed: failed,
+        architectureSynthesisStatus
       },
       ...(outcome.stats.review ? {
         review: {
@@ -4643,6 +4669,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
         quality: outcome.stats.quality,
         resolutionRate: outcome.stats.resolutionRate,
         reviewEffort: input.reviewEffort ?? "balanced",
+        architectureSynthesisStatus,
         review: outcome.stats.review ? {
           reviewedUnits: outcome.stats.review.reviewedUnits,
           selectedUnits: outcome.stats.review.totalUnits,

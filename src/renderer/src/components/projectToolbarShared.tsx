@@ -277,7 +277,7 @@ export function openAiEndpointHint(provider: ProjectSettings["providers"][number
   return "Auto tries Responses API first, then falls back to Chat Completions when the endpoint is not supported.";
 }
 
-export const policyPhases: LlmPhase[] = ["planning", "coding", "debugging", "review", "verifying", "summarizing", "brainstorming"];
+export const policyPhases: LlmPhase[] = ["planning", "coding", "debugging", "review", "verifying", "summarizing", "importing", "brainstorming"];
 
 export const phaseLabels: Record<LlmPhase, string> = {
   planning: "Planning",
@@ -286,6 +286,7 @@ export const phaseLabels: Record<LlmPhase, string> = {
   review: "Build/runtime review",
   verifying: "Verification",
   summarizing: "Context summary",
+  importing: "Architecture import",
   brainstorming: "Chat Research"
 };
 

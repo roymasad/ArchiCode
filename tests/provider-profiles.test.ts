@@ -15,10 +15,14 @@ import {
 describe("provider profile helpers", () => {
   const expectedCodexDefaultSandbox = process.platform === "win32" ? "danger-full-access" : "workspace-write";
 
-  it("defaults Sherlock to high reasoning effort and all subagents to 32k output", () => {
+  it("defaults architecture import to medium and Sherlock to high reasoning effort", () => {
     const provider = createSeedProject("/tmp/archicode").project.settings.providers[0]!;
 
     expect(provider.phaseModelPolicies.summarizing.maxOutputTokens).toBe(8000);
+    expect(provider.phaseModelPolicies.importing).toMatchObject({
+      reasoningMode: "medium",
+      maxOutputTokens: 48000
+    });
     expect(provider.subagentModelPolicies.sherlock.reasoningMode).toBe("high");
     expect(Object.values(provider.subagentModelPolicies).map((policy) => policy.maxOutputTokens)).toEqual([
       32000,

@@ -118,6 +118,8 @@ export type CodebaseMappingSummary = {
     relationships: number;
     operationsApplied: number;
     operationsFailed: number;
+    /** Optional on reports produced before architecture synthesis status was recorded. */
+    architectureSynthesisStatus?: "complete" | "recovered" | "topology-fallback" | "not-requested";
   };
   review?: {
     status: "running" | "complete" | "partial" | "failed";

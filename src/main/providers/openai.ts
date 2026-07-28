@@ -1,7 +1,7 @@
 import type { LlmPhase, PhaseModelPolicy, ProjectSettings } from "../../shared/schema";
 import { requestTemperature } from "../../shared/temperatureControls";
 import type { ProviderMcpTool } from "../mcp";
-import { type Provider, type ProviderCallOptions, type ProviderImageAttachment, type RawLlmUsage, type ResearchProviderContinuation, type ResearchProviderOptions, appendTextAttachmentBlock, applyOpenRouterSessionId, createUsageAccumulator, extractContextWindowFromModels, extractModelCapabilitiesFromModels, extractModelIdsFromModels, extractionSystemPrompt, imageAttachmentsForPrompt, imageLabelText, inferModelCapabilityProfile, isOpenRouterProvider, orchestratorSystemInstructions, orchestratorUserPromptParts, orchestratorUserPromptText, phasePolicyText, reasoningEffort, researchCurrentMessageText, researchHistoryThread, researchStableContextText, researchSystemInstructions, resolveModelId } from "../providers";
+import { type Provider, type ProviderCallOptions, type ProviderImageAttachment, type RawLlmUsage, type ResearchProviderContinuation, type ResearchProviderOptions, appendTextAttachmentBlock, applyOpenRouterSessionId, createUsageAccumulator, extractContextWindowFromModels, extractModelCapabilitiesFromModels, extractModelIdsFromModels, extractionSystemPrompt, extractionTaskPrompt, imageAttachmentsForPrompt, imageLabelText, inferModelCapabilityProfile, isOpenRouterProvider, orchestratorSystemInstructions, orchestratorUserPromptParts, orchestratorUserPromptText, phasePolicyText, reasoningEffort, researchCurrentMessageText, researchHistoryThread, researchStableContextText, researchSystemInstructions, resolveModelId } from "../providers";
 import { runAgentLoop, type AgentToolResult } from "../agentRuntime";
 import { attachProviderContinuation } from "./anthropic";
 
@@ -1171,7 +1171,7 @@ export async function buildOpenAIResearchResponsesBody(
   // and the current message form a real multi-turn `input` array.
   const instructions = [
     researchSystemInstructions(options),
-    phasePolicyText("brainstorming", policy, profile),
+    phasePolicyText(options.phase ?? "brainstorming", policy, profile),
     researchStableContextText(options)
   ].filter((part) => part.trim()).join("\n\n");
   const currentText = await researchCurrentMessageText(userMessage, options);
@@ -1223,7 +1223,7 @@ export async function buildOpenAIResearchChatCompletionsBody(
   const currentText = await researchCurrentMessageText(userMessage, options);
   // Stable system first (instructions + policy + scoped context) for automatic
   // prefix caching, then prior turns as real messages, then the current turn.
-  const systemText = [researchSystemInstructions(options), phasePolicyText("brainstorming", policy, profile), researchStableContextText(options)]
+  const systemText = [researchSystemInstructions(options), phasePolicyText(options.phase ?? "brainstorming", policy, profile), researchStableContextText(options)]
     .filter((part) => part.trim())
     .join("\n\n");
   const messages: Array<Record<string, unknown>> = [
@@ -1308,7 +1308,7 @@ export function buildOpenAICompatibleBody(
     messages: bareExtraction
       ? [
           { role: "system", content: extractionSystemPrompt },
-          { role: "user", content: contextText }
+          { role: "user", content: extractionTaskPrompt(contextText, promptSummary) }
         ]
       : ((): Array<Record<string, unknown>> => {
       const parts = orchestratorUserPromptParts(
@@ -1373,7 +1373,7 @@ export function buildOpenAIResponsesBody(
   const body: Record<string, unknown> = {
     model,
     instructions: bareExtraction ? extractionSystemPrompt : orchestratorSystemInstructions(phase, promptSummary),
-    input: bareExtraction ? contextText : orchestratorUserPromptText(
+    input: bareExtraction ? extractionTaskPrompt(contextText, promptSummary) : orchestratorUserPromptText(
       contextText,
       promptSummary,
       webSearchEnabled

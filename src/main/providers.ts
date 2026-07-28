@@ -164,10 +164,9 @@ export type ProviderCallOptions = {
    * the model so it can repair only the rejected calls.
    */
   shouldCompleteToolBatch?: (calls: ProviderExecutedToolCall[]) => boolean;
-  // Focused structured-extraction mode: bypass the orchestrator/phase agent
-  // framing (which pushes the model toward plans, questions, and archicodePatch
-  // envelopes) and send only a minimal "return exactly what the task asks"
-  // instruction plus the task prompt. Use for one-shot JSON extraction tasks.
+  // Focused structured-task mode: bypass the orchestrator/phase agent framing
+  // (which pushes the model toward plans, tools, questions, and archicodePatch
+  // envelopes) and send only a minimal task contract plus the supplied context.
   bareExtraction?: boolean;
   // Receives the aggregated LLM token usage + computed USD cost for this call
   // (one invocation per top-level callProvider, covering its tool loop/retries).
@@ -189,11 +188,35 @@ export type ProviderExecutedToolCall = {
 // Minimal system framing for bareExtraction calls — no ArchiCode agent identity,
 // no phase, no patch/question contracts. Just "do the task, return only output".
 export const extractionSystemPrompt = [
-  "You are a precise data-extraction function embedded in a larger application.",
+  "You are a focused expert completing one bounded task inside a larger application.",
   "Follow the task described in the input exactly and return only the requested output.",
   "Do not add explanations, preamble, questions, plans, or any wrapper envelope. Do not ask for approval or clarification.",
+  "Do not use tools, inspect the filesystem, run commands, search the web, or investigate beyond the supplied context.",
   "If the task asks for JSON, return only that JSON with no surrounding prose or markdown fences."
 ].join("\n");
+
+export function codebaseArchitectureTaskPrompt(task: string): string {
+  return [
+    "You are ArchiCode's dedicated codebase architecture engine.",
+    "Think like a senior software architect helping a human understand an unfamiliar project.",
+    "Optimize for coherent mental models: execution paths, responsibility and ownership boundaries, user-visible capabilities, runtime interactions, data movement, deployment boundaries, and change-sensitive dependencies.",
+    "A file inventory is evidence, not the finished architecture. Prefer a small number of meaningful subsystems and flows over mechanically listing folders or alphabetically early files.",
+    "Keep every claim grounded in the supplied repository evidence. Do not invent runtime behavior, infrastructure, storage, or relationships.",
+    "Obey the requested JSON contract exactly.",
+    "",
+    task
+  ].join("\n");
+}
+
+export function extractionTaskPrompt(contextText: string, task: string): string {
+  return [
+    "Supplied context:",
+    contextText,
+    "",
+    "Task:",
+    task
+  ].join("\n");
+}
 
 export type ProviderImageAttachment = {
   title: string;
@@ -215,6 +238,8 @@ export type ProviderTokenKind = "answer" | "thinking";
 
 export type ResearchProviderOptions = {
   projectRoot?: string;
+  /** Defaults to brainstorming for normal Research chat; system callers select their own dedicated policy. */
+  phase?: LlmPhase;
   webSearchEnabled?: boolean;
   signal?: AbortSignal;
   scopeContext: string;
@@ -396,7 +421,7 @@ export async function callProvider(provider: Provider, contextText: string, prom
 }
 
 export async function callResearchProvider(provider: Provider, userMessage: string, options: ResearchProviderOptions): Promise<string> {
-  const policy = resolvePhaseModelPolicy(provider, "brainstorming");
+  const policy = resolvePhaseModelPolicy(provider, options.phase ?? "brainstorming");
   if (provider.kind === "offline-manual") {
     return JSON.stringify({
       archicodeResearch: {

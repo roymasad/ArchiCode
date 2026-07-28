@@ -111,6 +111,7 @@ export async function buildFileDependencyGraph(
   const edgeByKey = new Map<string, FileEdge>();
   const edges: FileDependencyGraph["edges"] = [];
   const externalsByFile = new Map<string, string[]>();
+  const externalImports: NonNullable<FileDependencyGraph["externalImports"]> = [];
   const unresolved: FileDependencyGraph["unresolved"] = [];
   let resolvedInternal = 0;
   let done = 0;
@@ -162,6 +163,15 @@ export async function buildFileDependencyGraph(
         const list = externalsByFile.get(file.relPath) ?? [];
         if (!list.includes(resolution.packageName)) list.push(resolution.packageName);
         externalsByFile.set(file.relPath, list);
+        if (!externalImports.some((item) => item.file === file.relPath && item.specifier === fileImport.specifier && item.line === fileImport.line)) {
+          externalImports.push({
+            file: file.relPath,
+            packageName: resolution.packageName,
+            specifier: fileImport.specifier,
+            ...(fileImport.line ? { line: fileImport.line } : {}),
+            kind: fileImport.kind
+          });
+        }
         continue;
       }
       resolvedInternal += 1;
@@ -208,6 +218,7 @@ export async function buildFileDependencyGraph(
   return {
     edges,
     externalsByFile,
+    externalImports,
     unresolved,
     resolutionRate: attempted ? resolvedInternal / attempted : 1,
     relationsAttempted: attempted

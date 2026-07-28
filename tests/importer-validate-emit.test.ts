@@ -96,7 +96,7 @@ describe("import operation emission", () => {
     expect(subflows).toHaveLength(0);
     const edges = operations.filter((operation) => operation.kind === "create-edge");
     expect(edges).toHaveLength(1);
-    expect(edges[0].kind === "create-edge" ? edges[0].edge.label : "").toBe("imports (3 files)");
+    expect(edges[0].kind === "create-edge" ? edges[0].edge.label : "").toBe("uses Core interfaces (3 source references)");
     expect(edges[0].kind === "create-edge" ? edges[0].edge.evidence : undefined).toMatchObject({
       origin: "extracted",
       confidence: 1,

@@ -9,7 +9,7 @@ import {
   type ResearchGraphOperation
 } from "../../shared/schema";
 import { applyAnnotationMerges, emitImportOperations, subjectRefForCluster } from "./emit";
-import { compileLensPlan, deterministicContractLensPlan, type LensCompilationDiagnostics } from "./lensFlows";
+import { compileLensPlan, type LensCompilationDiagnostics } from "./lensFlows";
 import { normalizeProjectionSemanticScope } from "./semanticTruth";
 import type { ArchitectureLensPlan, GraphProjection, ImportAnnotations, ModuleCluster, ModuleEdge, ModuleGraph } from "./types";
 
@@ -18,6 +18,7 @@ const PERSPECTIVE_KIND: Record<GraphProjection["id"], ArchitecturePerspectiveKin
   functional: "product-capabilities",
   "user-journey": "user-journeys",
   runtime: "runtime-integrations",
+  "execution-traces": "execution-traces",
   data: "data-persistence",
   infrastructure: "cloud-infrastructure",
   code: "modules-components",
@@ -29,6 +30,7 @@ const LIMITATIONS: Record<GraphProjection["id"], string[]> = {
   functional: ["Capability names summarize code responsibilities; they are not a substitute for product requirements."],
   "user-journey": ["Only routes and interaction paths visible in source are shown; analytics and undocumented behavior are outside this view."],
   runtime: ["Only statically recoverable entrypoints and matched runtime contracts are shown; dynamic configuration may add paths."],
+  "execution-traces": ["Only resolved calls and observed runtime contracts are followed; import-only reachability and dynamic dispatch are deliberately excluded."],
   data: ["Durable persistence is claimed only when a concrete repository sink is observed; otherwise this lens represents transient state or declared data concepts."],
   infrastructure: ["This reflects repository declarations, not the current state of cloud accounts or deployed resources."],
   code: ["Dense low-value relationships may be reduced for readability; the evidence structure flow retains hierarchical drill-down."],
@@ -258,8 +260,19 @@ function graphAndAnnotationsAfterMerges(
       subjectEvidence: [...evidence].map(([clusterId, signals]) => ({ clusterId, signals: [...signals] }))
     };
   });
+  const architectureEvidence = graph.architectureEvidence ? {
+    subjects: graph.architectureEvidence.subjects.map((subject) => ({
+      ...subject,
+      relatedClusterIds: [...new Set(subject.relatedClusterIds.map(resolve).filter((id) => validIds.has(id)))]
+    })),
+    relationships: graph.architectureEvidence.relationships.flatMap((relationship) => {
+      const source = validIds.has(relationship.source) || direct.has(relationship.source) ? resolve(relationship.source) : relationship.source;
+      const target = validIds.has(relationship.target) || direct.has(relationship.target) ? resolve(relationship.target) : relationship.target;
+      return source === target ? [] : [{ ...relationship, source, target }];
+    })
+  } : undefined;
   return {
-    graph: { ...merged, projections },
+    graph: { ...merged, projections, architectureEvidence },
     annotations: {
       ...annotations,
       clusters: annotations.clusters
@@ -317,7 +330,8 @@ function flowFromOperations(input: {
   const subflows = input.operations
     .filter((operation): operation is Extract<ResearchGraphOperation, { kind: "create-subflow" }> => operation.kind === "create-subflow")
     .map((operation) => flowSubflowSchema.parse(operation.subflow));
-  if (input.projection.id === "system" || input.projection.id === "runtime" || input.projection.id === "infrastructure") {
+  if (!(input.projection.evidenceSubjectIds?.length)
+    && (input.projection.id === "system" || input.projection.id === "runtime" || input.projection.id === "infrastructure")) {
     const externalNodeIds = new Map<string, string>();
     for (const cluster of input.graph.clusters) {
       const sourceNodeId = cluster.id.replace(/^cluster-/, "node-");
@@ -408,6 +422,129 @@ function flowFromOperations(input: {
   });
 }
 
+function augmentFlowWithArchitectureEvidence(input: {
+  flow: Flow;
+  projection: GraphProjection;
+  graph: ModuleGraph;
+  checkedAt: string;
+}): Flow {
+  const evidence = input.graph.architectureEvidence;
+  const selectedSubjectIds = new Set(input.projection.evidenceSubjectIds ?? []);
+  const selectedRelationshipIds = new Set(input.projection.evidenceRelationshipIds ?? []);
+  if (!evidence || !selectedSubjectIds.size) return input.flow;
+  const flow = structuredClone(input.flow);
+  const subjectNodeIds = new Map<string, string>();
+  const selectedSubjects = evidence.subjects.filter((subject) => selectedSubjectIds.has(subject.id));
+  const nodeTypeFor = (subject: (typeof selectedSubjects)[number]): string => {
+    if (subject.kind === "architecture-finding") return "architecture-finding";
+    if (subject.kind === "actor") return "actor";
+    if (subject.kind === "runtime-entrypoint") return "runtime-step";
+    if (subject.kind === "public-interface") return "public-interface";
+    if (subject.kind === "message-channel") return "event";
+    if (subject.kind === "message-broker") return "external-boundary";
+    if (subject.kind === "data-store") return subject.properties?.Category === "data entity" ? "data-entity" : "data-store";
+    return "external-system";
+  };
+  const visualFor = (subject: (typeof selectedSubjects)[number]): { shape: "rounded" | "rectangle" | "capsule" | "document" | "database" | "hexagon" | "note"; backgroundColor: string } => {
+    if (subject.kind === "architecture-finding") return { shape: "note", backgroundColor: "#b8875f" };
+    if (subject.kind === "actor") return { shape: "capsule", backgroundColor: "#c47f96" };
+    if (subject.kind === "runtime-entrypoint") return { shape: "hexagon", backgroundColor: "#5f88a8" };
+    if (subject.kind === "data-store") return { shape: "database", backgroundColor: "#5fa88a" };
+    if (subject.kind === "message-broker" || subject.kind === "message-channel") return { shape: "capsule", backgroundColor: "#9a7fc4" };
+    return { shape: "capsule", backgroundColor: "#6f7891" };
+  };
+  for (const [index, subject] of selectedSubjects.entries()) {
+    const nodeId = `node-observed-${slug(subject.id)}`;
+    subjectNodeIds.set(subject.id, nodeId);
+    if (flow.nodes.some((node) => node.id === nodeId || node.subjectRef?.id === subject.id)) continue;
+    const externalSubject = subject.kind === "external-system"
+      || subject.kind === "message-broker"
+      || (subject.kind === "data-store" && subject.properties?.Category !== "data entity");
+    flow.nodes.push(archicodeNodeSchema.parse({
+      id: nodeId,
+      type: nodeTypeFor(subject),
+      title: subject.title,
+      description: subject.description,
+      stage: "draft-approved-production",
+      ignored: false,
+      flags: [],
+      locked: false,
+      visual: visualFor(subject),
+      position: { x: 120 + ((flow.nodes.length + index) % 4) * 340, y: 120 + Math.floor((flow.nodes.length + index) / 4) * 230 },
+      techStack: subject.properties?.Package ? [subject.properties.Package] : [],
+      acceptanceCriteria: [],
+      acceptanceChecks: [],
+      subjectRef: {
+        id: subject.id,
+        kind: externalSubject ? "external-system" : "concept",
+        evidenceStatus: subject.kind === "architecture-finding" || subject.kind === "actor" ? "inferred" : "observed",
+        scopeFingerprint: slug(subject.id)
+      },
+      customProperties: {
+        ...(subject.properties ?? {}),
+        "Evidence paths": subject.evidence.map((location) => location.path).filter((value, item, all) => all.indexOf(value) === item).join(", "),
+        "Evidence confidence": subject.confidence.toFixed(2),
+        "Evidence boundary": subject.properties?.["Evidence boundary"] ?? "Source-observed architecture subject; undocumented runtime state remains outside this graph"
+      },
+      attachments: [],
+      todos: [],
+      updatedAt: input.checkedAt
+    }));
+  }
+
+  const clusterNodeId = (clusterId: string, locations: Array<{ path: string }>): string | null => {
+    const direct = clusterId.replace(/^cluster-/, "node-");
+    if (flow.nodes.some((node) => node.id === direct)) return direct;
+    const cluster = input.graph.clusters.find((candidate) => candidate.id === clusterId);
+    const paths = new Set([...locations.map((location) => location.path), ...(cluster?.files ?? [])]);
+    const candidate = flow.nodes.find((node) => {
+      const evidencePaths = (node.customProperties["Evidence paths"] ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+      const scopePaths = (node.implementationScope?.claims ?? []).map((claim) => claim.path);
+      return [...evidencePaths, ...scopePaths].some((path) => [...paths].some((source) =>
+        path === source || source.startsWith(`${path}/`) || path.startsWith(`${source}/`)
+      ));
+    });
+    return candidate?.id ?? null;
+  };
+  const endpointNodeId = (endpoint: string, locations: Array<{ path: string }>): string | null =>
+    subjectNodeIds.get(endpoint) ?? clusterNodeId(endpoint, locations);
+
+  for (const relationship of evidence.relationships.filter((candidate) => selectedRelationshipIds.has(candidate.id))) {
+    const source = endpointNodeId(relationship.source, relationship.evidence);
+    const target = endpointNodeId(relationship.target, relationship.evidence);
+    if (!source || !target || source === target) continue;
+    const edgeId = `edge-observed-${slug(relationship.id)}`;
+    if (flow.edges.some((edge) => edge.id === edgeId || (edge.source === source && edge.target === target && edge.label === relationship.label))) continue;
+    flow.edges.push(flowEdgeSchema.parse({
+      id: edgeId,
+      source,
+      target,
+      label: relationship.label,
+      lineStyle: relationship.origin === "inferred" ? "dashed" : "solid",
+      evidence: {
+        origin: relationship.origin,
+        confidence: relationship.confidence,
+        relationKinds: relationship.relationKinds,
+        locations: relationship.evidence,
+        analyzerVersion: 1,
+        checkedAt: input.checkedAt,
+        verification: relationship.origin === "extracted" ? "verified" : relationship.origin === "resolved" ? "unresolved" : "ambiguous",
+        freshness: "current"
+      }
+    }));
+  }
+  const observedRelations = flow.edges.filter((edge) => edge.evidence?.origin === "extracted" || edge.evidence?.origin === "resolved").length;
+  if (flow.perspective) {
+    flow.perspective.coverage = {
+      subjects: Math.max(0, flow.nodes.filter((node) => node.id !== "node-project").length),
+      relations: flow.edges.length,
+      observedRelations,
+      inferredRelations: Math.max(0, flow.edges.length - observedRelations)
+    };
+  }
+  return flowSchema.parse(flow);
+}
+
 /**
  * Keep one evidence-oriented hierarchy and add independently navigable perspective
  * flows. Perspective nodes reuse stable subjectRef values instead of becoming new truths.
@@ -461,7 +598,7 @@ export function emitArchitectureAtlasOperations(input: {
       codebaseHints: input.codebaseHints,
       checkedAt: input.checkedAt
     });
-    const fallbackFlow = flowFromOperations({
+    const baseFlow = flowFromOperations({
       id: flowId,
       projection: effectiveProjection,
       graph,
@@ -474,13 +611,7 @@ export function emitArchitectureAtlasOperations(input: {
       ? effectiveProjection.id as ArchitectureLensPlan["id"]
       : undefined;
     const plan = semanticLensId ? input.lensPlans?.find((candidate) => candidate.id === semanticLensId) : undefined;
-    const compiled = plan ? compileLensPlan({ fallbackFlow, projection: effectiveProjection, plan, graph: merged.graph, checkedAt: input.checkedAt }) : undefined;
-    const deterministicPlan = semanticLensId && !compiled?.flow
-      ? deterministicContractLensPlan(effectiveProjection, semanticLensId)
-      : null;
-    const deterministicCompiled = deterministicPlan
-      ? compileLensPlan({ fallbackFlow, projection: effectiveProjection, plan: deterministicPlan, graph: merged.graph, checkedAt: input.checkedAt })
-      : undefined;
+    const compiled = plan ? compileLensPlan({ baseFlow, projection: effectiveProjection, plan, graph: merged.graph, checkedAt: input.checkedAt }) : undefined;
     const missingDiagnostics: LensCompilationDiagnostics | undefined = semanticLensId && !plan && (input.expectLensPlans || Boolean(input.lensPlans?.length)) ? {
       lensId: semanticLensId,
       status: "missing-plan",
@@ -494,23 +625,32 @@ export function emitArchitectureAtlasOperations(input: {
       droppedEdges: [],
       normalizedTypes: [],
       issues: ["no provider-authored plan was retained for this detected lens"],
-      fallbackUsed: true
+      publicationBlocked: true
     } : undefined;
     const lensDiagnostic = compiled?.diagnostics ?? missingDiagnostics;
     if (lensDiagnostic) {
       lensDiagnostic.repairAttempted = repairAttempted.has(lensDiagnostic.lensId);
       lensDiagnostics.push(lensDiagnostic);
     }
-    const fallbackReason = lensDiagnostic?.fallbackUsed
-      ? `Provider-authored ${effectiveProjection.title} could not be compiled safely (${lensDiagnostic.issues.join("; ")}); this deterministic technical projection is shown as an explicitly degraded fallback.`
+    const compilationFailure = lensDiagnostic?.publicationBlocked
+      ? `Provider-authored ${effectiveProjection.title} could not be compiled safely (${lensDiagnostic.issues.join("; ")}). This flow is not eligible for publication.`
       : undefined;
-    const emittedFlow = compiled?.flow ?? deterministicCompiled?.flow ?? (fallbackReason && fallbackFlow.perspective ? flowSchema.parse({
-      ...fallbackFlow,
+    // This technical projection is only an in-memory compilation scaffold.
+    // The caller retries full-quality generation and aborts before graph writes
+    // whenever the diagnostic remains marked as failed.
+    const selectedFlow = compiled?.flow ?? (compilationFailure && baseFlow.perspective ? flowSchema.parse({
+      ...baseFlow,
       perspective: {
-        ...fallbackFlow.perspective,
-        limitations: [...new Set([...fallbackFlow.perspective.limitations, fallbackReason, ...(deterministicPlan && !deterministicCompiled?.flow ? ["Source-observed behavioral contracts were insufficient to compile a safe deterministic mental model."] : [])])]
+        ...baseFlow.perspective,
+        limitations: [...new Set([...baseFlow.perspective.limitations, compilationFailure])]
       }
-    }) : fallbackFlow);
+    }) : baseFlow);
+    const emittedFlow = augmentFlowWithArchitectureEvidence({
+      flow: selectedFlow,
+      projection: effectiveProjection,
+      graph: merged.graph,
+      checkedAt: input.checkedAt
+    });
     operations.push({
       kind: "create-flow",
       flow: emittedFlow
@@ -519,3 +659,5 @@ export function emitArchitectureAtlasOperations(input: {
   }
   return { operations, flowIds: [input.baseFlowId, ...perspectiveFlowIds], perspectiveFlowIds, lensDiagnostics };
 }
+
+export type ReturnTypeOfArchitectureAtlas = ReturnType<typeof emitArchitectureAtlasOperations>;

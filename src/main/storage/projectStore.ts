@@ -1207,9 +1207,10 @@ export const legacyPhaseModelPolicies = [
   }
 ] as const;
 
-export const phasePolicyKeys = ["planning", "coding", "debugging", "review", "verifying", "summarizing", "brainstorming"] as const;
+export const phasePolicyKeys = ["planning", "coding", "debugging", "review", "verifying", "summarizing", "importing", "brainstorming"] as const;
 
 export function isUntouchedLegacyPhasePolicy(phase: (typeof phasePolicyKeys)[number], policy: ProjectSettings["providers"][number]["phaseModelPolicies"][typeof phase]): boolean {
+  if (phase === "importing") return false;
   return legacyPhaseModelPolicies.some((legacyPolicies) => JSON.stringify(policy) === JSON.stringify(legacyPolicies[phase]));
 }
 
@@ -1245,6 +1246,31 @@ export function migrateDefaultPhaseModelPolicies(provider: ProjectSettings["prov
   return changed
     ? { ...provider, phaseModelPolicies: nextPolicies, subagentModelPolicies: nextSubagentPolicies }
     : provider;
+}
+
+export function migrateInitialArchitectureImportDefault(
+  providers: ProjectSettings["providers"]
+): ProjectSettings["providers"] {
+  return providers.map((provider) => {
+    const policy = provider.phaseModelPolicies?.importing;
+    const isInitialImportDefault = (policy?.reasoningMode === "high" || policy?.reasoningMode === "medium")
+      && policy.maxOutputTokens === 32000
+      && policy.temperature === undefined
+      && policy.modelOverride === undefined
+      && (policy.enabledTools?.length ?? 0) === 0;
+    if (!isInitialImportDefault) return provider;
+    return {
+      ...provider,
+      phaseModelPolicies: {
+        ...provider.phaseModelPolicies,
+        importing: {
+          ...policy,
+          reasoningMode: "medium",
+          maxOutputTokens: 48000
+        }
+      }
+    };
+  });
 }
 
 export function migrateProject(project: Project, fallback: Project): Project {

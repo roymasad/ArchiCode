@@ -1,0 +1,99 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { ProjectBundle } from "../src/shared/schema";
+import {
+  readCodebaseOnboardingSelections,
+  restoreCodebaseOnboarding,
+  saveCodebaseOnboardingSelections,
+  skipCodebaseOnboardingForSession
+} from "../src/renderer/src/store/codebaseOnboardingState";
+
+function emptyImportWorkspace(): ProjectBundle {
+  return {
+    rootPath: "/projects/demo",
+    flows: [{
+      id: "flow-main",
+      name: "Codebase Map",
+      description: "Empty map for an existing codebase.",
+      nodes: [],
+      edges: [],
+      subflows: [],
+      groups: []
+    }]
+  } as unknown as ProjectBundle;
+}
+
+function installSessionStorage(): void {
+  const values = new Map<string, string>();
+  vi.stubGlobal("sessionStorage", {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+    clear: () => values.clear(),
+    key: (index: number) => [...values.keys()][index] ?? null,
+    get length() {
+      return values.size;
+    }
+  } satisfies Storage);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("initial codebase onboarding restoration", () => {
+  it("restores an undecided empty import after a renderer refresh", () => {
+    installSessionStorage();
+    expect(restoreCodebaseOnboarding(emptyImportWorkspace(), ["TypeScript"])).toEqual({
+      rootPath: "/projects/demo",
+      codebaseHints: ["TypeScript"],
+      mapping: null
+    });
+  });
+
+  it("respects an explicit Skip for now decision for the current app session", () => {
+    installSessionStorage();
+    skipCodebaseOnboardingForSession("/projects/demo");
+    expect(restoreCodebaseOnboarding(emptyImportWorkspace(), ["TypeScript"])).toBeNull();
+  });
+
+  it("does not restore onboarding once the workspace contains graph content", () => {
+    installSessionStorage();
+    const bundle = emptyImportWorkspace();
+    bundle.flows[0]!.nodes.push({ id: "node-1" } as never);
+    expect(restoreCodebaseOnboarding(bundle)).toBeNull();
+  });
+
+  it("restores the user's selected import settings for the current renderer session", () => {
+    installSessionStorage();
+    saveCodebaseOnboardingSelections("/projects/demo", {
+      levels: "4",
+      detail: "deep",
+      reviewEffort: "ultra",
+      granularity: "file"
+    });
+    expect(readCodebaseOnboardingSelections("/projects/demo")).toEqual({
+      levels: "4",
+      detail: "deep",
+      reviewEffort: "ultra",
+      granularity: "file"
+    });
+  });
+
+  it("does not let generic dialog lifecycle events dismiss the controlled wizard", () => {
+    const wizard = readFileSync(
+      resolve(__dirname, "../src/renderer/src/components/CodebaseOnboardingWizard.tsx"),
+      "utf8"
+    );
+    const projectStore = readFileSync(
+      resolve(__dirname, "../src/renderer/src/store/projectSlice.ts"),
+      "utf8"
+    );
+    expect(wizard).toContain("<DialogRoot open={Boolean(codebaseOnboarding)}>");
+    expect(wizard).not.toContain("onOpenChange={(open)");
+    expect(projectStore).toContain("const restoredProject = await window.archicode.openRecentProject(rootPath)");
+    expect(projectStore).toContain("restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints)");
+    expect(projectStore).toContain("skipCodebaseOnboardingForSession(rootPath)");
+  });
+});

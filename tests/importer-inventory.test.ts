@@ -64,6 +64,67 @@ describe("importer content inventory", () => {
     }));
   });
 
+  it("recognizes durable file writes without requiring a database framework", async () => {
+    const root = await makeRepo({
+      "Settings.c": [
+        "void Settings_write(Settings* settings) {",
+        "  char* temporary = makeTempName(settings->filename);",
+        "  int fd = mkstemp(temporary);",
+        "  FILE* stream = fdopen(fd, \"w\");",
+        "  fprintf(stream, \"delay=%d\\n\", settings->delay);",
+        "  fclose(stream);",
+        "  rename(temporary, settings->filename);",
+        "}"
+      ].join("\n"),
+      "Console.c": "void report(void) { fprintf(stdout, \"ready\\n\"); }"
+    });
+    const inventory = await buildContentInventory(root, await scanRepository(root));
+    expect(inventory.interactions).toContainEqual(expect.objectContaining({
+      file: "Settings.c",
+      kind: "shared-write",
+      target: "settings->filename"
+    }));
+    expect(inventory.interactions.some((interaction) => interaction.file === "Console.c" && interaction.kind === "shared-write")).toBe(false);
+  });
+
+  it("extracts named data entities and message channels as architecture evidence", async () => {
+    const root = await makeRepo({
+      "src/orders.ts": [
+        "const rows = await db.query('SELECT * FROM orders WHERE id = $1');",
+        "await producer.publish('order.created', payload);",
+        "program.command('orders').action(listOrders);"
+      ].join("\n"),
+      "src/worker.ts": "consumer.subscribe('order.created', handleOrder);"
+    });
+    const inventory = await buildContentInventory(root, await scanRepository(root));
+    expect(inventory.interactions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ file: "src/orders.ts", kind: "data-entity", target: "orders" }),
+      expect.objectContaining({ file: "src/orders.ts", kind: "message-publish", target: "order.created" }),
+      expect.objectContaining({ file: "src/orders.ts", kind: "public-command", target: "orders" }),
+      expect.objectContaining({ file: "src/worker.ts", kind: "message-consume", target: "order.created" })
+    ]));
+  });
+
+  it("does not turn SQL-like prose in comments into database entities", async () => {
+    const root = await makeRepo({
+      "LineEditor.c": [
+        "/* Delete from cursor to end of line */",
+        "void deleteToEnd(LineEditor* editor) {}",
+        "// SELECT everything from start when moving home",
+        "void moveHome(LineEditor* editor) {}"
+      ].join("\n"),
+      "src/orders.ts": "const rows = await db.query('SELECT * FROM orders');"
+    });
+    const inventory = await buildContentInventory(root, await scanRepository(root));
+    expect(inventory.interactions).toContainEqual(expect.objectContaining({
+      file: "src/orders.ts",
+      kind: "data-entity",
+      target: "orders"
+    }));
+    expect(inventory.interactions.some((interaction) =>
+      interaction.file === "LineEditor.c" && interaction.kind === "data-entity")).toBe(false);
+  });
+
   it("captures bounded README and deployment declarations for big-picture architecture synthesis", async () => {
     const root = await makeRepo({
       "README.md": "# Product\nUsers plan work and track completed outcomes.",
@@ -124,6 +185,19 @@ describe("importer content inventory", () => {
     expect(contracts.filter((contract) => contract.kind === "journey-step").map((contract) => contract.sequence)).toEqual([4, 5, 7]);
     expect(contracts.some((contract) => contract.kind === "decision" && contract.line === 6)).toBe(true);
     expect(contracts.some((contract) => contract.file === "src/view.ts")).toBe(false);
+  });
+
+  it("does not promote C comments, field declarations, menu initializers, or CLI help strings into product capabilities", async () => {
+    const root = await makeRepo({
+      "ColorsPanel.c": "// * Add a define in CRT.h that matches the order of the array\n",
+      "Action.c": '{ .key = "      u: ", .roInactive = false, .info = "show processes of a single user" },\n',
+      "Table.h": "Vector* rows; /* all known; sort order can vary and differ from display order */\n",
+      "Settings.h": "char* heading; /* user-editable screen name (pretty) */\n",
+      "CommandLine.c": '"-u --user[=USERNAME] Show only processes for a given user (or $USER)\\n"\n'
+    });
+    const inventory = await buildContentInventory(root, await scanRepository(root));
+
+    expect(inventory.behavioralContracts).toEqual([]);
   });
 
   it("detects literal runtime routes and calls across common stacks", async () => {

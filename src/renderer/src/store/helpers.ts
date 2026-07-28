@@ -70,6 +70,7 @@ import {
 
 import type { ComposerMention, ComposerSegment, QueuedResearchMessage, ShellPrompt, AgentRunInput, RunGuidanceInput, BuildQuestionCheck, NodeClipboard, CodebaseOnboardingLevel, CodebaseOnboardingDetail, CodebaseOnboardingGranularity, ProjectSettingsTab, WorkbenchView, GitOperationName, CanvasViewport, UiScale, GraphNavigationRequest, FilePreviewRequest, GraphNavigationTarget, CodebaseOnboarding, ProjectSettingsRequest, RunProfileInput, PatchProposalView, AppNotice, ResearchStreamState, LiveSubagentActivity, LiveResearchActivity, ArchicodeState, StoreSet, StoreGet } from "./types";
 import { readStoredGraphLocation } from "./graphLocation";
+import { restoreCodebaseOnboarding } from "./codebaseOnboardingState";
 
 export function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -696,7 +697,10 @@ export async function reloadProjectStateAfterBranchChange(rootPath: string, gitL
     workbenchView: readStoredWorkbenchView(bundle.rootPath),
     canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
     canvasViewportCenter: null,
-    codebaseOnboarding: null,
+    codebaseOnboarding: restoreCodebaseOnboarding(
+      bundle,
+      "codebaseHints" in result ? result.codebaseHints : []
+    ),
     projectReloadNonce,
     loading: false,
     error: null

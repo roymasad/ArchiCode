@@ -7,12 +7,18 @@ import { useShallow } from "zustand/react/shallow";
 import { codebaseReviewPartitionBudget } from "@shared/schema";
 import type { CodebaseMappingSummary } from "../../../preload";
 import { useArchicodeStore, type CodebaseOnboardingDetail, type CodebaseOnboardingGranularity, type CodebaseOnboardingLevel, type CodebaseOnboardingReviewEffort } from "../store/useArchicodeStore";
+import {
+  defaultCodebaseOnboardingSelections,
+  readCodebaseOnboardingSelections,
+  saveCodebaseOnboardingSelections,
+  type CodebaseOnboardingSelections
+} from "../store/codebaseOnboardingState";
 import { Button, DialogContent, DialogRoot, Field, Select } from "./ui";
 
 const levelOptions: Array<{ value: CodebaseOnboardingLevel; label: string; hint?: string }> = [
   { value: "1", label: t("1 total flow: flat overview") },
-  { value: "2", label: t("2 total flows: overview + one detail flow") },
-  { value: "3", label: t("3 total flows: context -> areas -> components"), hint: t("default") },
+  { value: "2", label: t("2 total flows: overview + one detail flow"), hint: t("default") },
+  { value: "3", label: t("3 total flows: context -> areas -> components") },
   { value: "4", label: t("4 total flows: context -> areas -> components -> modules") }
 ];
 
@@ -31,8 +37,8 @@ const reviewEffortOptions: Array<{ value: CodebaseOnboardingReviewEffort; label:
 
 const granularityOptions: Array<{ value: CodebaseOnboardingGranularity; label: string; hint?: string }> = [
   { value: "system", label: t("Systems: big-picture areas only") },
-  { value: "module", label: t("Modules: packages and services") },
-  { value: "component", label: t("Components: inside each module"), hint: t("default") },
+  { value: "module", label: t("Modules: packages and services"), hint: t("default") },
+  { value: "component", label: t("Components: inside each module") },
   { value: "file", label: t("Files: every source file") }
 ];
 
@@ -78,11 +84,20 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
     rejectedReviewSuggestions: [],
     informationalNotes: []
   };
+  const synthesisStatus = summary.graph.architectureSynthesisStatus;
+  const topologyFallback = synthesisStatus === "topology-fallback";
+  const recoveredSynthesis = synthesisStatus === "recovered";
   const hasIssues = summary.graph.flows === 0
     || summary.graph.operationsFailed > 0
-    || summary.review?.status === "failed";
+    || summary.review?.status === "failed"
+    || topologyFallback
+    || recoveredSynthesis;
   const issueMessage = summary.graph.flows === 0
     ? "No architecture flows were generated. Rerun the import; if it happens again, open the technical report before retrying."
+    : topologyFallback
+      ? "Architecture synthesis did not complete. ArchiCode saved deterministic code topology for inspection, but this result is not a system-design atlas. Rerun the import before relying on its architecture flows."
+    : recoveredSynthesis
+      ? "This is a legacy degraded import produced by the removed recovery path. Rerun the import before relying on its architecture flows."
     : summary.graph.operationsFailed > 0
       ? `${formatNumber(summary.graph.operationsFailed)} generated graph change${summary.graph.operationsFailed === 1 ? "" : "s"} could not be saved. Rerun the import before relying on the map.`
       : summary.review?.status === "failed"
@@ -90,7 +105,9 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
         : "";
   const reviewValue = summary.review
     ? `${summary.review.reviewedUnits}/${summary.review.selectedUnits} checks completed`
-    : "Not run";
+    : topologyFallback
+      ? "Skipped after synthesis failure"
+      : "Not run";
   const hasDetailedProviderCalls = summary.providerCalls.architecture !== undefined && summary.providerCalls.review !== undefined;
   const providerCallValue = hasDetailedProviderCalls
     ? `${formatNumber(summary.providerCalls.total)} total · ${formatNumber(summary.providerCalls.architecture!)} architecture · ${formatNumber(summary.providerCalls.review!)} review · ${formatNumber((summary.providerCalls.runtimeSetup ?? 0))} runtime setup`
@@ -127,7 +144,13 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
         <div>
           <span>{t("Generated map")}</span>
           <strong>{t("{{value1}} flows", { value1: formatNumber(summary.graph.flows) })}</strong>
-          <small>{t("{{value1}} nodes · {{value2}} relationships", { value1: formatNumber(summary.graph.nodes), value2: formatNumber(summary.graph.relationships) })}</small>
+          <small>
+            {topologyFallback
+              ? t("Code topology fallback · {{value1}} nodes · {{value2}} relationships", { value1: formatNumber(summary.graph.nodes), value2: formatNumber(summary.graph.relationships) })
+              : recoveredSynthesis
+                ? t("Recovered architecture · {{value1}} nodes · {{value2}} relationships", { value1: formatNumber(summary.graph.nodes), value2: formatNumber(summary.graph.relationships) })
+                : t("{{value1}} nodes · {{value2}} relationships", { value1: formatNumber(summary.graph.nodes), value2: formatNumber(summary.graph.relationships) })}
+          </small>
         </div>
         <div>
           <span>{t("Architecture review")}</span>
@@ -150,7 +173,7 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
             <span>{t("{{value1}}% imports resolved", { value1: Math.round(summary.files.resolutionRate * 100) })}</span>
             <span>{t("{{value1}} import links", { value1: formatNumber(summary.files.importLinks) })}</span>
             <span>{providerCallValue}</span>
-            {hasDetailedProviderCalls ? <span>{t("{{value1}} retries recovered · {{value2}} failed calls · {{value3}} invalid suggestions safely ignored", { value1: formatNumber((summary.providerCalls.retries ?? 0)), value2: formatNumber(summary.providerCalls.failed), value3: formatNumber((summary.providerCalls.rejected ?? 0)) })}</span> : null}
+            {hasDetailedProviderCalls ? <span>{t("{{value1}} successful retries · {{value2}} failed calls · {{value3}} invalid suggestions safely ignored", { value1: formatNumber((summary.providerCalls.retries ?? 0)), value2: formatNumber(summary.providerCalls.failed), value3: formatNumber((summary.providerCalls.rejected ?? 0)) })}</span> : null}
             {summary.review?.reviewedSourceFiles !== undefined
               ? <span>{t("{{value1}} source files deeply reviewed · {{reviewEffort}} budget", { value1: formatNumber(summary.review.reviewedSourceFiles), reviewEffort: summary.settings.reviewEffort })}</span>
               : null}
@@ -204,10 +227,7 @@ export function CodebaseOnboardingWizard() {
     openProjectSettings: state.openProjectSettings,
     checkProvider: state.checkProvider
   })));
-  const [levels, setLevels] = useState<CodebaseOnboardingLevel>("2");
-  const [detail, setDetail] = useState<CodebaseOnboardingDetail>("balanced");
-  const [reviewEffort, setReviewEffort] = useState<CodebaseOnboardingReviewEffort>("balanced");
-  const [granularity, setGranularity] = useState<CodebaseOnboardingGranularity>("module");
+  const [selections, setSelections] = useState<CodebaseOnboardingSelections>(defaultCodebaseOnboardingSelections);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const autoCheckedProviderId = useRef<string | null>(null);
   const enabledProvider = bundle?.project.settings.providers.find((provider) => provider.enabled);
@@ -235,6 +255,24 @@ export function CodebaseOnboardingWizard() {
           ? `${enabledProvider.label} is not ready: ${enabledProviderHealth.message}`
           : `${enabledProvider.label} has not been checked yet.`;
 
+  const updateSelection = <Key extends keyof CodebaseOnboardingSelections>(
+    key: Key,
+    value: CodebaseOnboardingSelections[Key]
+  ) => {
+    setSelections((current) => {
+      const next = { ...current, [key]: value };
+      if (codebaseOnboarding?.rootPath) {
+        saveCodebaseOnboardingSelections(codebaseOnboarding.rootPath, next);
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!codebaseOnboarding?.rootPath) return;
+    setSelections(readCodebaseOnboardingSelections(codebaseOnboarding.rootPath));
+  }, [codebaseOnboarding?.rootPath]);
+
   useEffect(() => {
     if (!codebaseOnboarding) {
       autoCheckedProviderId.current = null;
@@ -254,9 +292,7 @@ export function CodebaseOnboardingWizard() {
   }, [mapping?.startedAtMs, mappingInProgress]);
 
   return (
-    <DialogRoot open={Boolean(codebaseOnboarding)} onOpenChange={(open) => {
-      if (!open) dismissCodebaseOnboarding();
-    }}>
+    <DialogRoot open={Boolean(codebaseOnboarding)}>
       {codebaseOnboarding ? (
         <DialogContent
           title={completedSummary ? t("Codebase import summary") : t("Map Existing Codebase")}
@@ -290,32 +326,32 @@ export function CodebaseOnboardingWizard() {
           <div className="onboarding-controls">
             <Field label={t("Diagram depth")} hint={depthHint}>
               <Select
-                value={levels}
-                onValueChange={(value) => setLevels(value as CodebaseOnboardingLevel)}
+                value={selections.levels}
+                onValueChange={(value) => updateSelection("levels", value as CodebaseOnboardingLevel)}
                 options={levelOptions}
                 disabled={mappingInProgress}
               />
             </Field>
             <Field label={t("Node detail")} hint={detailHint}>
               <Select
-                value={detail}
-                onValueChange={(value) => setDetail(value as CodebaseOnboardingDetail)}
+                value={selections.detail}
+                onValueChange={(value) => updateSelection("detail", value as CodebaseOnboardingDetail)}
                 options={detailOptions}
                 disabled={mappingInProgress}
               />
             </Field>
             <Field label={t("Review effort")} hint={reviewEffortHint}>
               <Select
-                value={reviewEffort}
-                onValueChange={(value) => setReviewEffort(value as CodebaseOnboardingReviewEffort)}
+                value={selections.reviewEffort}
+                onValueChange={(value) => updateSelection("reviewEffort", value as CodebaseOnboardingReviewEffort)}
                 options={reviewEffortOptions}
                 disabled={mappingInProgress}
               />
             </Field>
             <Field label={t("Smallest unit")} hint={granularityHint}>
               <Select
-                value={granularity}
-                onValueChange={(value) => setGranularity(value as CodebaseOnboardingGranularity)}
+                value={selections.granularity}
+                onValueChange={(value) => updateSelection("granularity", value as CodebaseOnboardingGranularity)}
                 options={granularityOptions}
                 disabled={mappingInProgress}
               />
@@ -366,9 +402,9 @@ export function CodebaseOnboardingWizard() {
                 {mapping?.error ? t("Close") : t("Skip for now")}
               </Button>
             )}
-            <Button type="button" variant="primary" disabled={!providerReady || mappingInProgress} onClick={() => void startCodebaseOnboardingRun({ levels, detail, reviewEffort, granularity })}>
+            <Button type="button" variant="primary" disabled={!providerReady || mappingInProgress} onClick={() => void startCodebaseOnboardingRun(selections)}>
               <Sparkles size={15} />
-              <span>{mapping?.error ? t("Try again") : mappingInProgress ? t("Mapping codebase") : t("Generate map with AI")}</span>
+              <span>{mapping?.error ? t("Resume import") : mappingInProgress ? t("Mapping codebase") : t("Generate map with AI")}</span>
             </Button>
             </>}
           </div>

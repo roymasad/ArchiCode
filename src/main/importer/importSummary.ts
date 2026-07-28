@@ -1,4 +1,5 @@
 import type { ImportQualityReport } from "./quality";
+import type { ArchitectureSynthesisStatus } from "./mapper";
 
 export type ImportSummarySections = {
   correctionsAndSafeguards: string[];
@@ -128,13 +129,18 @@ export function buildImportSummarySections(input: {
   safeguards?: string[];
   degraded: string[];
   qualityWarnings?: string[];
-  review?: { limitations: string[]; unresolved: string[] };
+  review?: {
+    limitations: string[];
+    unresolved: string[];
+    rejectedBatchReasons?: Array<{ unitId: string; attempt: number; reasons: string[] }>;
+  };
 }): ImportSummarySections {
   const rawSafeguards = dedupeMessages(input.safeguards ?? []);
   const sections: ImportSummarySections = {
     correctionsAndSafeguards: rawSafeguards.map(userFacingSafeguard),
     limitations: [],
-    rejectedReviewSuggestions: [],
+    rejectedReviewSuggestions: dedupeMessages((input.review?.rejectedBatchReasons ?? []).map((rejection) =>
+      `${rejection.unitId}, attempt ${rejection.attempt}: ${rejection.reasons.join(" ")}`)),
     informationalNotes: []
   };
   const safeguardKeys = new Set(rawSafeguards.map(semanticKey));
@@ -175,11 +181,14 @@ export function importSummaryStatus(input: {
   errors: string[];
   operationsFailed: number;
   reviewStatus?: "running" | "complete" | "partial" | "failed";
+  architectureSynthesisStatus?: ArchitectureSynthesisStatus | "not-requested";
   limitations: string[];
 }): "complete" | "partial" {
   return input.errors.length > 0
     || input.operationsFailed > 0
     || input.reviewStatus === "failed"
+    || input.architectureSynthesisStatus === "recovered"
+    || input.architectureSynthesisStatus === "topology-fallback"
     ? "partial"
     : "complete";
 }
@@ -198,6 +207,7 @@ export function estimateImportAccuracy(input: {
   quality?: ImportQualityReport;
   resolutionRate: number;
   reviewEffort: "light" | "balanced" | "deep" | "ultra";
+  architectureSynthesisStatus?: ArchitectureSynthesisStatus | "not-requested";
   review?: {
     reviewedUnits: number;
     selectedUnits: number;
@@ -224,18 +234,27 @@ export function estimateImportAccuracy(input: {
   );
   const rawScore = 100 * (
     (0.15 * unitInterval(quality?.sourceCoverage, 0.5))
-    + (0.10 * unitInterval(quality?.parserCoverage, 0.5))
-    + (0.10 * unitInterval(input.resolutionRate))
-    + (0.10 * unitInterval(quality?.typedEdgeRate, 0.5))
-    + (0.10 * unitInterval(quality?.entrypointCoverage, 0.5))
-    + (0.20 * unitInterval((quality?.architectureFitnessScore ?? 50) / 100))
-    + (0.10 * unitInterval(corePerspectiveCoverage))
-    + (0.10 * reviewCompletion * (0.75 + (0.25 * reviewBreadth)))
+    + (0.08 * unitInterval(quality?.parserCoverage, 0.5))
+    + (0.08 * unitInterval(input.resolutionRate))
+    + (0.08 * unitInterval(quality?.typedEdgeRate, 0.5))
+    + (0.08 * unitInterval(quality?.entrypointCoverage, 0.5))
+    + (0.15 * unitInterval((quality?.architectureFitnessScore ?? 50) / 100))
+    + (0.08 * unitInterval(corePerspectiveCoverage))
+    + (0.08 * reviewCompletion * (0.75 + (0.25 * reviewBreadth)))
     + (0.05 * operationSuccess)
+    + (0.17 * unitInterval((quality?.humanUsefulnessScore ?? 50) / 100))
   );
   const effortCeiling = { light: 85, balanced: 90, deep: 95, ultra: 97 }[input.reviewEffort];
+  const synthesisStatus = input.architectureSynthesisStatus ?? "complete";
+  const synthesisCeiling = synthesisStatus === "topology-fallback"
+    ? 55
+    : synthesisStatus === "recovered"
+      ? 55
+      : effortCeiling;
   const failedReviewPenalty = input.review?.status === "failed" ? 15 : 0;
-  const score = Math.max(0, Math.min(effortCeiling, Math.round(rawScore - failedReviewPenalty)));
+  const usefulness = quality?.humanUsefulnessScore ?? 50;
+  const usefulnessCeiling = usefulness >= 90 ? 100 : usefulness >= 75 ? 89 : usefulness >= 60 ? 74 : 59;
+  const score = Math.max(0, Math.min(effortCeiling, synthesisCeiling, usefulnessCeiling, Math.round(rawScore - failedReviewPenalty)));
   const label: ImportAccuracyEstimate["label"] = score >= 90
     ? "High"
     : score >= 75
@@ -246,8 +265,16 @@ export function estimateImportAccuracy(input: {
   return {
     score,
     label,
-    explanation: "Estimated from repository evidence coverage, parser and import resolution, architecture contracts, completed review checks, and successful graph writes. It is not a guarantee.",
-    recommendation: label === "High"
+    explanation: synthesisStatus === "topology-fallback"
+      ? "Architecture synthesis did not complete. This estimate describes deterministic repository topology coverage, not the quality of a provider-authored system design."
+      : synthesisStatus === "recovered"
+        ? "This map came from a legacy degraded recovery path that is no longer used. Its estimate is intentionally limited."
+        : "Estimated separately from repository evidence coverage and the coherence of the diagrams a human will actually explore, plus parser/import resolution and completed review checks. It is not a guarantee.",
+    recommendation: synthesisStatus === "topology-fallback"
+      ? "Rerun architecture synthesis before relying on this map as a system-design explanation."
+      : synthesisStatus === "recovered"
+        ? "Rerun the import with the current fail-loud pipeline before relying on this map."
+        : label === "High"
       ? "Suitable for architecture exploration and planning; still verify production-critical decisions against source."
       : label === "Good"
         ? "Suitable for architecture exploration; verify critical implementation details against source."
@@ -259,6 +286,17 @@ export function estimateImportAccuracy(input: {
       { label: "Native parser coverage", value: `${Math.round(unitInterval(quality?.parserCoverage, 0.5) * 100)}%` },
       { label: "Imports resolved", value: `${Math.round(unitInterval(input.resolutionRate) * 100)}%` },
       { label: "Architecture contracts", value: `${Math.round(unitInterval((quality?.architectureFitnessScore ?? 50) / 100) * 100)}%` },
+      { label: "Human diagram usefulness", value: `${Math.round(unitInterval((quality?.humanUsefulnessScore ?? 50) / 100) * 100)}%` },
+      {
+        label: "Architecture synthesis",
+        value: synthesisStatus === "topology-fallback"
+          ? "Code-topology fallback"
+          : synthesisStatus === "recovered"
+            ? "Recovered"
+            : synthesisStatus === "not-requested"
+              ? "Not requested"
+              : "Complete"
+      },
       { label: "Selected review checks", value: input.review ? `${input.review.reviewedUnits}/${input.review.selectedUnits}` : "Not run" },
       { label: "Review depth ceiling", value: `${input.reviewEffort[0].toUpperCase()}${input.reviewEffort.slice(1)} · ${effortCeiling}% max` }
     ]

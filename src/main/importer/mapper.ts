@@ -7,6 +7,7 @@ import type { LensCompilationDiagnostics } from "./lensFlows";
 import type { ContentInventory } from "./inventory";
 import type {
   CodebaseImportDetail,
+  CodebaseImportInput,
   CodebaseImportProviderCallOptions,
   CodebaseImportLevels,
   FileDependencyGraph,
@@ -29,12 +30,22 @@ type MapperInput = {
   detail: CodebaseImportDetail;
   granularity: CodebaseMappingGranularity;
   codebaseHints: string[];
+  provider?: CodebaseImportInput["provider"];
   callProvider: (prompt: string, options?: CodebaseImportProviderCallOptions) => Promise<string>;
   onProgress?: (label: string, detail?: string) => void;
 };
 
 export type ImportArchitectureValidationDiagnostics = {
   attempts: number;
+  stageAttempts?: {
+    hierarchy: number;
+    lenses: Partial<Record<ArchitectureLensPlan["id"], number>>;
+  };
+  rejectedAttempts?: Array<{
+    stage: "hierarchy" | ArchitectureLensPlan["id"];
+    attempt: number;
+    issues: string[];
+  }>;
   architectureNodesRetained: number;
   architectureNodesDropped: number;
   lensIdsRetained: ArchitectureLensPlan["id"][];
@@ -43,26 +54,337 @@ export type ImportArchitectureValidationDiagnostics = {
   lensEdgesDropped: number;
   invalidOptionalFieldsIgnored: number;
   providerConfidenceFieldsIgnored: number;
-  repairKind?: "architecture" | "lenses";
   canonicalRefinements?: string[];
+  evidenceBudget?: ImportEvidenceBudgetDiagnostics;
   issues: string[];
 };
+
+/** Legacy values remain readable in persisted reports; new imports only emit complete. */
+export type ArchitectureSynthesisStatus = "complete" | "recovered" | "topology-fallback";
 
 type MapperResult = {
   annotations: ImportAnnotations | null;
   analysis: string;
   lensPlans?: ArchitectureLensPlan[];
-  degraded?: string;
+  synthesisStatus: ArchitectureSynthesisStatus;
   /** Present when the LLM successfully organized a functional hierarchy; replaces the folder-based graph. */
   organizedGraph?: ModuleGraph;
-  /** False when only project/lens content was salvaged onto the deterministic hierarchy. */
   allowHierarchicalRefinement?: boolean;
   diagnostics?: ImportArchitectureValidationDiagnostics;
 };
 
 const MAX_ATOM_FILES = 800;
-const MAX_GROUND_TRUTH_CHARS = 180_000;
-const MAX_REPAIR_GROUND_TRUTH_CHARS = 72_000;
+const DEFAULT_IMPORT_CONTEXT_WINDOW_TOKENS = 128_000;
+const DEFAULT_IMPORT_MAX_OUTPUT_TOKENS = 48_000;
+const MIN_IMPORT_PROMPT_RESERVE_TOKENS = 12_000;
+const EVIDENCE_CONTEXT_SAFETY_FACTOR = 0.9;
+const CONSERVATIVE_CODE_CHARS_PER_TOKEN = 3;
+
+export type ImportEvidenceBudgetDiagnostics = {
+  contextWindowTokens: number;
+  contextWindowSource: "configured" | "detected-model" | "detected-provider" | "known-model" | "default";
+  maxOutputTokens: number;
+  promptReserveTokens: number;
+  evidenceTokenBudget: number;
+  evidenceCharacterBudget: number;
+  fullEvidenceCharacters: number;
+  selectedEvidenceCharacters: number;
+  constrained: boolean;
+  selectionStrategy: "architecture-value-tiers-v1";
+  priorityCoverage: {
+    core: number;
+    grounding: number;
+    supplemental: number;
+  };
+  priorityItems: Record<"core" | "grounding" | "supplemental", {
+    selected: number;
+    total: number;
+  }>;
+  redundantItemsRemoved: number;
+};
+
+export function computeImportEvidenceBudget(provider?: CodebaseImportInput["provider"]): Omit<
+  ImportEvidenceBudgetDiagnostics,
+  "fullEvidenceCharacters" | "selectedEvidenceCharacters" | "constrained" | "selectionStrategy" | "priorityCoverage" | "priorityItems" | "redundantItemsRemoved"
+> {
+  const contextWindowTokens = Math.max(1, Math.floor(provider?.contextWindowTokens ?? DEFAULT_IMPORT_CONTEXT_WINDOW_TOKENS));
+  const maxOutputTokens = Math.max(1, Math.floor(provider?.effectiveMaxOutputTokens ?? DEFAULT_IMPORT_MAX_OUTPUT_TOKENS));
+  const promptReserveTokens = Math.max(MIN_IMPORT_PROMPT_RESERVE_TOKENS, Math.ceil(contextWindowTokens * 0.05));
+  const rawEvidenceTokens = contextWindowTokens - maxOutputTokens - promptReserveTokens;
+  const evidenceTokenBudget = Math.floor(Math.max(0, rawEvidenceTokens) * EVIDENCE_CONTEXT_SAFETY_FACTOR);
+  return {
+    contextWindowTokens,
+    contextWindowSource: provider?.contextWindowSource ?? (provider?.contextWindowTokens ? "configured" : "default"),
+    maxOutputTokens,
+    promptReserveTokens,
+    evidenceTokenBudget,
+    evidenceCharacterBudget: evidenceTokenBudget * CONSERVATIVE_CODE_CHARS_PER_TOKEN
+  };
+}
+
+const EVIDENCE_ARRAY_FLOORS: Record<string, number> = {
+  files: 48,
+  structuralFallbackFiles: 0,
+  otherFiles: 0,
+  directoryImportEdges: 32,
+  catalogs: 2,
+  items: 2,
+  routes: 12,
+  interactions: 16,
+  entrypoints: 8,
+  dependencyInsights: 8,
+  subjects: 16,
+  relationships: 24,
+  architectureLenses: 4,
+  candidatePaths: 8,
+  semanticRelationships: 0,
+  architectureCandidates: 48,
+  architectureDocuments: 0,
+  behavioralEvidenceHotspots: 8,
+  behavioralContracts: 8,
+  folderGroupingHint: 0,
+  evidence: 2,
+  topFiles: 2,
+  symbols: 2,
+  sym: 2,
+  semantic: 0
+};
+
+type EvidencePriority = "core" | "grounding" | "supplemental";
+type EvidencePriorityCoverage = Record<EvidencePriority, number>;
+
+const CORE_EVIDENCE_KEYS = new Set([
+  "files",
+  "directoryImportEdges",
+  "routes",
+  "interactions",
+  "entrypoints",
+  "dependencyInsights",
+  "subjects",
+  "relationships",
+  "architectureLenses",
+  "candidatePaths",
+  "architectureCandidates"
+]);
+
+const SUPPLEMENTAL_EVIDENCE_KEYS = new Set([
+  "structuralFallbackFiles",
+  "otherFiles",
+  "semanticRelationships",
+  "architectureDocuments",
+  "folderGroupingHint",
+  "semantic",
+  "excerpt",
+  "content",
+  "text"
+]);
+
+function evidencePriority(propertyName: string): EvidencePriority {
+  if (CORE_EVIDENCE_KEYS.has(propertyName)) return "core";
+  if (SUPPLEMENTAL_EVIDENCE_KEYS.has(propertyName)) return "supplemental";
+  return "grounding";
+}
+
+function deduplicatedEvidence(value: unknown): { value: unknown; removed: number } {
+  if (Array.isArray(value)) {
+    let removed = 0;
+    const seen = new Set<string>();
+    const items: unknown[] = [];
+    for (const item of value) {
+      const nested = deduplicatedEvidence(item);
+      removed += nested.removed;
+      const serialized = JSON.stringify(nested.value) ?? String(nested.value);
+      if (seen.has(serialized)) {
+        removed += 1;
+        continue;
+      }
+      seen.add(serialized);
+      items.push(nested.value);
+    }
+    return { value: items, removed };
+  }
+  if (value && typeof value === "object") {
+    let removed = 0;
+    const entries = Object.entries(value).map(([key, item]) => {
+      const nested = deduplicatedEvidence(item);
+      removed += nested.removed;
+      return [key, nested.value] as const;
+    });
+    return { value: Object.fromEntries(entries), removed };
+  }
+  return { value, removed: 0 };
+}
+
+function evidenceAtPriorityCoverage(
+  value: unknown,
+  coverage: EvidencePriorityCoverage,
+  propertyName = ""
+): unknown {
+  const priority = evidencePriority(propertyName);
+  const scale = coverage[priority];
+  if (Array.isArray(value)) {
+    const floor = Math.min(value.length, EVIDENCE_ARRAY_FLOORS[propertyName] ?? 0);
+    const count = scale >= 1
+      ? value.length
+      : Math.min(value.length, Math.max(floor, Math.ceil(value.length * scale)));
+    return value.slice(0, count).map((item) => evidenceAtPriorityCoverage(item, coverage, propertyName));
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, evidenceAtPriorityCoverage(item, coverage, key)]));
+  }
+  if (
+    typeof value === "string"
+    && value.length > 4_000
+    && /^(excerpt|note|text|description|content)$/i.test(propertyName)
+    && scale < 1
+  ) {
+    return value.slice(0, Math.max(1_000, Math.ceil(value.length * scale)));
+  }
+  return value;
+}
+
+function roundedPriorityCoverage(coverage: EvidencePriorityCoverage): EvidencePriorityCoverage {
+  return {
+    core: Number(coverage.core.toFixed(4)),
+    grounding: Number(coverage.grounding.toFixed(4)),
+    supplemental: Number(coverage.supplemental.toFixed(4))
+  };
+}
+
+type EvidencePriorityItemCounts = Record<EvidencePriority, number>;
+
+function evidencePriorityItemCounts(
+  value: unknown,
+  propertyName = "",
+  counts: EvidencePriorityItemCounts = { core: 0, grounding: 0, supplemental: 0 }
+): EvidencePriorityItemCounts {
+  if (Array.isArray(value)) {
+    counts[evidencePriority(propertyName)] += value.length;
+    for (const item of value) evidencePriorityItemCounts(item, propertyName, counts);
+    return counts;
+  }
+  if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) evidencePriorityItemCounts(item, key, counts);
+  }
+  return counts;
+}
+
+type SelectedEvidenceSerialization = {
+  json: string;
+  priorityCoverage: EvidencePriorityCoverage;
+  priorityItems: ImportEvidenceBudgetDiagnostics["priorityItems"];
+};
+
+function selectedEvidenceJson(
+  groundTruth: Record<string, unknown>,
+  coverage: EvidencePriorityCoverage,
+  fullItemCounts: EvidencePriorityItemCounts,
+  redundantItemsRemoved: number,
+  constrained: boolean
+): SelectedEvidenceSerialization {
+  const selected = evidenceAtPriorityCoverage(groundTruth, coverage) as Record<string, unknown>;
+  const selectedItemCounts = evidencePriorityItemCounts(selected);
+  const priorityCoverage = roundedPriorityCoverage({
+    core: fullItemCounts.core ? selectedItemCounts.core / fullItemCounts.core : 1,
+    grounding: fullItemCounts.grounding ? selectedItemCounts.grounding / fullItemCounts.grounding : 1,
+    supplemental: fullItemCounts.supplemental ? selectedItemCounts.supplemental / fullItemCounts.supplemental : 1
+  });
+  const priorityItems = {
+    core: { selected: selectedItemCounts.core, total: fullItemCounts.core },
+    grounding: { selected: selectedItemCounts.grounding, total: fullItemCounts.grounding },
+    supplemental: { selected: selectedItemCounts.supplemental, total: fullItemCounts.supplemental }
+  };
+  return {
+    json: JSON.stringify({
+      ...selected,
+      evidenceSelection: {
+        contextConstrained: constrained,
+        strategy: "architecture-value-tiers-v1",
+        priorityCoverage,
+        priorityItems,
+        redundantItemsRemoved
+      }
+    }),
+    priorityCoverage,
+    priorityItems
+  };
+}
+
+export function fitImportEvidenceToBudget(
+  groundTruth: Record<string, unknown>,
+  provider?: CodebaseImportInput["provider"]
+): { json: string; diagnostics: ImportEvidenceBudgetDiagnostics } {
+  const budget = computeImportEvidenceBudget(provider);
+  const deduplicated = deduplicatedEvidence(groundTruth);
+  const normalizedGroundTruth = deduplicated.value as Record<string, unknown>;
+  const fullItemCounts = evidencePriorityItemCounts(normalizedGroundTruth);
+  const fullCoverage: EvidencePriorityCoverage = { core: 1, grounding: 1, supplemental: 1 };
+  const fullSelection = selectedEvidenceJson(normalizedGroundTruth, fullCoverage, fullItemCounts, deduplicated.removed, false);
+  if (fullSelection.json.length <= budget.evidenceCharacterBudget) {
+    return {
+      json: fullSelection.json,
+      diagnostics: {
+        ...budget,
+        fullEvidenceCharacters: fullSelection.json.length,
+        selectedEvidenceCharacters: fullSelection.json.length,
+        constrained: false,
+        selectionStrategy: "architecture-value-tiers-v1",
+        priorityCoverage: fullSelection.priorityCoverage,
+        priorityItems: fullSelection.priorityItems,
+        redundantItemsRemoved: deduplicated.removed
+      }
+    };
+  }
+
+  const coverage: EvidencePriorityCoverage = { core: 0, grounding: 0, supplemental: 0 };
+  const minimumSelection = selectedEvidenceJson(normalizedGroundTruth, coverage, fullItemCounts, deduplicated.removed, true);
+  if (minimumSelection.json.length > budget.evidenceCharacterBudget) {
+    throw new Error(
+      `The selected model context cannot fit the minimum architecture evidence set `
+      + `(${minimumSelection.json.length.toLocaleString()} required characters, ${budget.evidenceCharacterBudget.toLocaleString()} available). `
+      + "Choose a model with a larger context window or reduce the repository scope. No graph was generated."
+    );
+  }
+
+  let selected = minimumSelection;
+  for (const priority of ["core", "grounding", "supplemental"] as const) {
+    const fullPriorityCoverage = { ...coverage, [priority]: 1 };
+    const fullPrioritySelection = selectedEvidenceJson(normalizedGroundTruth, fullPriorityCoverage, fullItemCounts, deduplicated.removed, true);
+    if (fullPrioritySelection.json.length <= budget.evidenceCharacterBudget) {
+      coverage[priority] = 1;
+      selected = fullPrioritySelection;
+      continue;
+    }
+    let low = 0;
+    let high = 1;
+    for (let iteration = 0; iteration < 24; iteration += 1) {
+      const scale = (low + high) / 2;
+      const candidateCoverage = { ...coverage, [priority]: scale };
+      const candidate = selectedEvidenceJson(normalizedGroundTruth, candidateCoverage, fullItemCounts, deduplicated.removed, true);
+      if (candidate.json.length <= budget.evidenceCharacterBudget) {
+        low = scale;
+        selected = candidate;
+      } else {
+        high = scale;
+      }
+    }
+    coverage[priority] = low;
+    break;
+  }
+  return {
+    json: selected.json,
+    diagnostics: {
+      ...budget,
+      fullEvidenceCharacters: fullSelection.json.length,
+      selectedEvidenceCharacters: selected.json.length,
+      constrained: true,
+      selectionStrategy: "architecture-value-tiers-v1",
+      priorityCoverage: selected.priorityCoverage,
+      priorityItems: selected.priorityItems,
+      redundantItemsRemoved: deduplicated.removed
+    }
+  };
+}
 
 const GRANULARITY_PITCH: Record<CodebaseMappingGranularity, string> = {
   system: "big-picture systems: describe business purpose and system boundaries, not code details",
@@ -71,7 +393,7 @@ const GRANULARITY_PITCH: Record<CodebaseMappingGranularity, string> = {
   file: "individual files: describe what each file implements and why it exists"
 };
 
-function groundTruthJson(input: MapperInput, options: { repair?: boolean } = {}): string {
+function groundTruthContext(input: MapperInput): { json: string; diagnostics: ImportEvidenceBudgetDiagnostics } {
   const codeFiles = input.parsed.filter((file) => !file.parseError);
   const parsedPaths = new Set(input.parsed.map((file) => file.relPath));
   const scanByPath = new Map(input.scan.files.map((file) => [file.relPath, file]));
@@ -124,6 +446,10 @@ function groundTruthJson(input: MapperInput, options: { repair?: boolean } = {})
     interactions: input.inventory.interactions,
     entrypoints: input.inventory.entrypoints,
     dependencyInsights: input.moduleGraph.insights,
+    architectureEvidence: {
+      subjects: (input.moduleGraph.architectureEvidence?.subjects ?? []).slice(0, 80),
+      relationships: (input.moduleGraph.architectureEvidence?.relationships ?? []).slice(0, 160)
+    },
     architectureLenses: (input.moduleGraph.projections ?? []).map((projection) => ({
       id: projection.id,
       title: projection.title,
@@ -157,64 +483,7 @@ function groundTruthJson(input: MapperInput, options: { repair?: boolean } = {})
       .filter((cluster) => !cluster.catalogItem && !cluster.catalogRef)
       .map((cluster) => ({ path: cluster.path, level: cluster.tier, fileCount: cluster.files.length }))
   };
-  const full = JSON.stringify(groundTruth);
-  const budget = options.repair ? MAX_REPAIR_GROUND_TRUTH_CHARS : MAX_GROUND_TRUTH_CHARS;
-  if (!options.repair && full.length <= budget) return full;
-
-  const interactionIndex = new Map((groundTruth.interactions ?? []).map((interaction, index) => [
-    `${interaction.file}\0${interaction.kind}\0${interaction.target}\0${interaction.method ?? ""}`,
-    index
-  ]));
-  const compact: Record<string, unknown> = {
-    ...groundTruth,
-    promptBudget: {
-      maxChars: budget,
-      originalChars: full.length,
-      compacted: true,
-      omittedSectionsRepresentTruncationNotAbsence: true
-    },
-    files: groundTruth.files.slice(0, options.repair ? 280 : 600),
-    filesTruncated: groundTruth.filesTruncated || groundTruth.files.length > (options.repair ? 280 : 600),
-    structuralFallbackFiles: groundTruth.structuralFallbackFiles.slice(0, options.repair ? 60 : 180),
-    directoryImportEdges: groundTruth.directoryImportEdges.slice(0, options.repair ? 90 : 160),
-    architectureCandidates: groundTruth.architectureCandidates.slice(0, options.repair ? 80 : 180).map((candidate) => ({
-      ...candidate,
-      interactions: undefined,
-      interactionRefs: (candidate.interactions ?? []).flatMap((interaction) => {
-        const index = interactionIndex.get(`${interaction.file}\0${interaction.kind}\0${interaction.target}\0${interaction.method ?? ""}`);
-        return index === undefined ? [] : [index];
-      }),
-      topFiles: candidate.topFiles.slice(0, 5),
-      symbols: candidate.symbols.slice(0, options.repair ? 6 : 12)
-    })),
-    semanticRelationships: options.repair ? [] : groundTruth.semanticRelationships.slice(0, 80),
-    folderGroupingHint: groundTruth.folderGroupingHint.slice(0, options.repair ? 80 : 180),
-    architectureDocuments: options.repair ? groundTruth.architectureDocuments.slice(0, 6) : groundTruth.architectureDocuments,
-    behavioralEvidenceHotspots: groundTruth.behavioralEvidenceHotspots.slice(0, options.repair ? 14 : 24),
-    behavioralContracts: groundTruth.behavioralContracts.slice(0, options.repair ? 20 : 40)
-  };
-  let serialized = JSON.stringify(compact);
-  const shrinkArray = (key: string, floor: number): boolean => {
-    const value = compact[key];
-    if (!Array.isArray(value) || value.length <= floor) return false;
-    compact[key] = value.slice(0, Math.max(floor, Math.floor(value.length * 0.65)));
-    return true;
-  };
-  while (serialized.length > budget) {
-    const changed = shrinkArray("files", 60)
-      || shrinkArray("architectureCandidates", 24)
-      || shrinkArray("directoryImportEdges", 30)
-      || shrinkArray("behavioralEvidenceHotspots", 8)
-      || shrinkArray("behavioralContracts", 8)
-      || shrinkArray("structuralFallbackFiles", 20)
-      || shrinkArray("architectureDocuments", 2)
-      || shrinkArray("semanticRelationships", 0)
-      || shrinkArray("folderGroupingHint", 24)
-      || shrinkArray("otherFiles", 20);
-    if (!changed) break;
-    serialized = JSON.stringify(compact);
-  }
-  return serialized;
+  return fitImportEvidenceToBudget(groundTruth, input.provider);
 }
 
 function organizePrompt(input: MapperInput): string {
@@ -226,19 +495,21 @@ function organizePrompt(input: MapperInput): string {
     "",
     "Hard rules:",
     `- The hierarchy is at most ${totalLevels} level${totalLevels === 1 ? "" : "s"} deep (root nodes have parentId null).`,
-    "- Every node claims its files via \"members\": directory prefixes ending in \"/\" (preferred) and/or exact file paths. Deeper/more exact claims win. Together the architecture should cover the whole repository; unclaimed files will be auto-assigned.",
+    "- Every node claims its files via \"members\": directory prefixes ending in \"/\" (preferred) and/or exact file paths. Deeper/more exact claims win. Together the architecture must cover the whole repository; unclaimed paths fail validation and receive a membership-only repair request.",
     "- Do NOT invent files, directories, or dependencies. Edges between nodes are derived automatically from real import statements of the files you assign; you cannot create edges.",
     "- semanticRelationships are meaning-based discovery hints only. Use them to notice possible functional affinity, but never let them override file membership, exported symbols, real imports, routes, entrypoints, or dependency insights, and never treat them as proof of a dependency.",
+    "- architectureEvidence contains normalized source-observed public interfaces, runtime entrypoints, external systems, datastores/message channels, and dependency findings. Use it to distinguish lenses by the question they answer. A manifest or SDK import proves code usage, not live deployment or ownership.",
     "- Make root subjects read as system/deployable boundaries, then organize coherent responsibility drill-downs. The importer derives independent product/UX, runtime/integration, data, infrastructure, module/component, and dependency-health flows from the same subjects. Never manufacture a cloud, database, UX, or runtime subject merely to fill a category.",
     "- Canonical boundary integrity: never combine code that executes in different processes/trust zones or combines an external-facing server/worker/IPC boundary with browser/mobile UI state merely because it shares a package, feature, or request path. Give independently deployable/runtime responsibilities separate canonical subjects; keep shared utilities beneath the boundary that owns them.",
     "- Each parent with children must open into a coherent engineering question, not a miscellaneous folder dump. Its children should collectively explain a capability, deployable boundary, or implementation decomposition; cross-cutting request paths and data lifecycles will be assembled as separate perspective flows.",
     "- Catalog items are real product content: place them with \"catalogItems\" refs (\"<file>::*\" for all of a catalog's items, or individual \"<file>::<key>\" refs) under the node that owns that content. Give catalog-owning nodes meaningful names.",
     `- Write at the level of ${GRANULARITY_PITCH[input.granularity]}.`,
     "- The \"description\" field is the node's source of truth for coding agents. Scale its depth to the complexity of what the node covers. For complex nodes write 3-8 sentences packed with anchored facts from the ground truth — concrete file paths, exported symbols, responsibilities, data flow, invariants, and how it collaborates with its neighbors. Distinguish direct observations (files, symbols, routes, imports, runtime contracts) from architectural interpretation; do not present inferred intent as proven behavior. Simple nodes can stay at 1-2 sentences. Never pad with generic filler and never use vague briefing language (\"such as\", \"etc\", \"various\", \"and more\").",
-    "- acceptanceCriteria: 2-4 concrete verifiable checks per node. techStack: real technologies visible in that node's files.",
+    "- acceptanceCriteria: include only concrete, source-specific checks that would catch a real behavioral or structural regression. Return [] when the evidence supports only generic statements such as keeping responsibilities represented, relationships visible, or future changes aligned. techStack: real technologies visible in that node's files.",
     `- visual.shape ∈ {${nodeVisualShapeSchema.options.join(", ")}}; use shape semantics (database = data/storage, document = docs/content, hexagon = services/entrypoints, note = catalogs). visual.backgroundColor is #RRGGBB; encode functional domains with consistent colors.`,
     "- groupName: optional visual grouping label shared by related sibling nodes.",
     "- Nested nodes become drill-down detail flows automatically: a parent node with children can be opened to reveal them. Every detail flow should tell a useful engineering story at that zoom (responsibilities and their meaningful relationships), while simple nodes stay flat.",
+    "- Co-design before committing: mentally walk the main entrypoints through their runtime collaborators and verify that the proposed hierarchy gives Product, Journey, Data, Runtime, and Infrastructure lenses meaningful anchors. Do not finalize a hierarchy whose broad buckets erase the execution path or force a lens into disconnected file inventory.",
     "- Zoom coherence: a child's title must never restate its parent's (no \"Progress & Export\" parent containing \"Progress & Export Services\"); opening a node must reveal distinctly named parts. Sibling titles must be distinguishable at a glance — never two siblings whose names differ only by one abstract word.",
     "- Layering: UI dialogs, prompts, and widgets belong with the feature they serve, never inside persistence, configuration, or platform-service nodes.",
     "- Also author lens-specific mental models in lenses. These are not alternate code graphs: each interpretive node must cite real evidenceMembers (exact repository files or directory prefixes) that resolve back to canonical code subjects. contextOnly is allowed only for actors or explanatory boundary notes.",
@@ -247,6 +518,7 @@ function organizePrompt(input: MapperInput): string {
     "- Claim durable storage or completed external effects only when ground truth contains a concrete matching sink/channel such as a database/repository/schema/migration, shared write, matching HTTP/IPC/event operation, or catalog item. A generic application store/state module is transient unless stronger evidence proves otherwise.",
     "- Return a lenses object for every supplied architectureLenses entry whose id is functional, user-journey, data, or infrastructure. The importer requested only lenses for which deterministic evidence was detected.",
     "- Product Capabilities must be written as user/business value (what the product lets someone accomplish), not folders, screens, providers, widgets, or technical layers. A capability may anchor to files across several folders.",
+    "- Derive Product Capabilities first from observable interfaces in architectureEvidence (routes, CLI commands, runtime entrypoints, and public API symbols), then enrich them with behavioralContracts and UI/domain evidence. Do not require prose contracts when implemented interfaces exist.",
     "- Product coverage must include each distinct user-visible/domain outcome evidenced by routes, UI actions, catalogs, long human-facing rules/prompts, or state actions. Do not reduce the product to its transport mechanism when domain behavior is present.",
     "- User Journeys must be ordered actor/trigger/step/decision/outcome flows. Arrows describe what happens next, never generic imports or dependencies.",
     "- Data must distinguish owners, transient application state, durable stores, entities, reads/writes, transformations, migrations, and synchronization. Do not include UI/localization merely because it depends on a data-bearing module. If no durable sink exists, describe runtime state honestly instead of inventing persistence.",
@@ -405,42 +677,6 @@ function projectNodeFromEnvelope(envelope: Record<string, unknown>): Architectur
       ...(typeof visual.shape === "string" ? { shape: visual.shape } : {})
     } } : {})
   };
-}
-
-function architectureScore(spec: ArchitectureSpec): number {
-  return spec.architecture.reduce((score, node) => score
-    + 4
-    + Math.min(4, node.members.length)
-    + (node.description.trim().length >= 40 ? 2 : 0)
-    + (node.parentId ? 1 : 0), 0);
-}
-
-function lensScore(plan: ArchitectureLensPlan): number {
-  return plan.nodes.length * 4 + plan.edges.length * 2 + plan.nodes.filter((node) => node.contextOnly).length;
-}
-
-function mergeArchitectureSpecs(primary: ArchitectureSpec, repair: ArchitectureSpec): ArchitectureSpec {
-  const architectureOwner = architectureScore(repair) > architectureScore(primary) ? repair : primary;
-  const accepted = [...sanitizedLensPlans(primary), ...sanitizedLensPlans(repair)];
-  const bestLens = new Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>();
-  for (const lens of accepted) {
-    const current = bestLens.get(lens.id);
-    if (!current || lensScore(lens) > lensScore(current)) bestLens.set(lens.id, lens);
-  }
-  const projectOwner = (repair.projectNode.description.length + repair.projectNode.techStack.length * 12)
-    > (primary.projectNode.description.length + primary.projectNode.techStack.length * 12) ? repair : primary;
-  const edgeLabels = new Map<string, ArchitectureSpec["edgeLabels"][number]>();
-  for (const edge of [...architectureOwner.edgeLabels, ...(architectureOwner === primary ? repair.edgeLabels : primary.edgeLabels)]) {
-    edgeLabels.set(`${edge.source}\0${edge.target}`, edge);
-  }
-  return architectureSpecSchema.parse({
-    ...architectureOwner,
-    analysis: architectureOwner.analysis || projectOwner.analysis,
-    projectNode: projectOwner.projectNode,
-    lenses: [...bestLens.values()],
-    edgeLabels: [...edgeLabels.values()],
-    summary: architectureOwner.summary || projectOwner.summary
-  });
 }
 
 export function parseArchitectureResponse(raw: string, requiredLensIds: ArchitectureLensPlan["id"][] = []): ParsedArchitectureResponse {
@@ -610,7 +846,7 @@ export async function requestDerivedEdgeLabels(input: {
   /** Nodes renamed after the original labels were authored. */
   changedClusterIds?: string[];
   callProvider: (prompt: string, options?: CodebaseImportProviderCallOptions) => Promise<string>;
-}): Promise<{ edgeLabels: ImportAnnotations["edgeLabels"]; degraded?: string }> {
+}): Promise<{ edgeLabels: ImportAnnotations["edgeLabels"] }> {
   const clusterById = new Map(input.moduleGraph.clusters.map((cluster) => [cluster.id, cluster]));
   const existingByPair = new Map((input.existingLabels ?? []).map((edge) => [`${edge.source} ${edge.target}`, edge.label]));
   const changedClusterIds = new Set(input.changedClusterIds ?? []);
@@ -648,33 +884,44 @@ export async function requestDerivedEdgeLabels(input: {
     "Return ONLY this JSON envelope:",
     JSON.stringify({ archicodeEdgeLabels: { edgeLabels: [{ source: "cluster-source", target: "cluster-target", label: "loads validated reports" }] } }, null, 2)
   ].join("\n");
-  const raw = await input.callProvider(prompt, { stableContext });
   const allowedPairs = new Set(rankedEdges.map((edge) => `${edge.source} ${edge.target}`));
-  for (const parsed of parseJsonCandidates(raw)) {
-    const envelope = parsed.archicodeEdgeLabels && typeof parsed.archicodeEdgeLabels === "object"
-      ? parsed.archicodeEdgeLabels as Record<string, unknown>
-      : parsed;
-    if (!Array.isArray(envelope.edgeLabels)) continue;
-    const seen = new Set<string>();
-    const edgeLabels = envelope.edgeLabels.flatMap((candidate) => {
-      if (!candidate || typeof candidate !== "object") return [];
-      const { source, target, label } = candidate as Record<string, unknown>;
-      if (typeof source !== "string" || typeof target !== "string" || typeof label !== "string") return [];
-      const key = `${source} ${target}`;
-      const normalized = label.trim().replace(/\s+/g, " ").slice(0, 120);
-      if (!allowedPairs.has(key) || seen.has(key) || !normalized) return [];
-      seen.add(key);
-      return [{ source, target, label: normalized }];
-    });
-    if (edgeLabels.length) {
-      const missing = rankedEdges.length - edgeLabels.length;
-      return {
-        edgeLabels,
-        degraded: missing ? `Finalized-edge labeling covered ${edgeLabels.length}/${rankedEdges.length} displayed relationships; evidence-based labels were retained for the rest.` : undefined
-      };
+  const failures: string[] = [];
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    let raw: string;
+    try {
+      raw = await input.callProvider(
+        failures.length
+          ? `${prompt}\n\nPrevious full-quality attempts failed:\n${failures.join("\n")}\nReturn a complete replacement covering every finalized edge.`
+          : prompt,
+        { stableContext }
+      );
+    } catch (error) {
+      failures.push(`Attempt ${attempt}: provider call failed: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
     }
+    let bestCount = 0;
+    for (const parsed of parseJsonCandidates(raw)) {
+      const envelope = parsed.archicodeEdgeLabels && typeof parsed.archicodeEdgeLabels === "object"
+        ? parsed.archicodeEdgeLabels as Record<string, unknown>
+        : parsed;
+      if (!Array.isArray(envelope.edgeLabels)) continue;
+      const seen = new Set<string>();
+      const edgeLabels = envelope.edgeLabels.flatMap((candidate) => {
+        if (!candidate || typeof candidate !== "object") return [];
+        const { source, target, label } = candidate as Record<string, unknown>;
+        if (typeof source !== "string" || typeof target !== "string" || typeof label !== "string") return [];
+        const key = `${source} ${target}`;
+        const normalized = label.trim().replace(/\s+/g, " ").slice(0, 120);
+        if (!allowedPairs.has(key) || seen.has(key) || !normalized) return [];
+        seen.add(key);
+        return [{ source, target, label: normalized }];
+      });
+      bestCount = Math.max(bestCount, edgeLabels.length);
+      if (edgeLabels.length === rankedEdges.length) return { edgeLabels };
+    }
+    failures.push(`Attempt ${attempt}: covered ${bestCount}/${rankedEdges.length} finalized relationships.`);
   }
-  return { edgeLabels: [], degraded: "Finalized-edge labeling returned no usable exact edge labels; evidence-based labels were retained." };
+  throw new Error(`Finalized-edge labeling failed after four full-quality attempts. ${failures.join(" ")}`);
 }
 
 /**
@@ -688,7 +935,7 @@ export async function requestHierarchicalAnnotations(input: {
   callProvider: (prompt: string, options?: CodebaseImportProviderCallOptions) => Promise<string>;
   beforeArea?: (title: string, index: number, total: number) => void;
   assertNotCancelled?: () => void;
-}): Promise<{ clusters: ImportAnnotationCluster[]; degraded?: string }> {
+}): Promise<{ clusters: ImportAnnotationCluster[] }> {
   const byId = new Map(input.moduleGraph.clusters.map((cluster) => [cluster.id, cluster]));
   const existingById = new Map(input.annotations.clusters.map((cluster) => [cluster.id, cluster]));
   const topAncestor = (clusterId: string) => {
@@ -715,7 +962,7 @@ export async function requestHierarchicalAnnotations(input: {
     })
   ].join("\n");
   const limit = pLimit(2);
-  const areaResults = await Promise.all(areas.map(([areaId, allTargets], areaIndex) => limit(async (): Promise<{ clusters: ImportAnnotationCluster[]; note?: string }> => {
+  const areaResults = await Promise.all(areas.map(([areaId, allTargets], areaIndex) => limit(async (): Promise<{ clusters: ImportAnnotationCluster[] }> => {
     input.assertNotCancelled?.();
     const area = byId.get(areaId) as NonNullable<ReturnType<typeof topAncestor>>;
     const targets = allTargets.slice(0, 60);
@@ -763,163 +1010,333 @@ export async function requestHierarchicalAnnotations(input: {
       "Return ONLY this JSON envelope:",
       JSON.stringify({ archicodeHierarchy: { clusters: [{ id: "cluster-exact-id", title: "Functional responsibility", type: "component", description: "Grounded description.", techStack: ["Dart"], acceptanceCriteria: ["Concrete check"] }] } }, null, 2)
     ].join("\n");
-    let raw: string;
-    const controller = new AbortController();
-    const cancellationTimer = input.assertNotCancelled ? setInterval(() => {
+    const failures: string[] = [];
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      let raw: string;
+      const controller = new AbortController();
+      const cancellationTimer = input.assertNotCancelled ? setInterval(() => {
+        try {
+          input.assertNotCancelled?.();
+        } catch {
+          controller.abort();
+        }
+      }, 250) : undefined;
       try {
+        raw = await input.callProvider(
+          failures.length
+            ? `${prompt}\n\nPrevious full-quality attempts failed:\n${failures.join("\n")}\nReturn a complete replacement covering every target.`
+            : prompt,
+          { signal: controller.signal, stableContext }
+        );
+      } catch (error) {
         input.assertNotCancelled?.();
-      } catch {
-        controller.abort();
+        failures.push(`Attempt ${attempt}: provider call failed: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      } finally {
+        if (cancellationTimer) clearInterval(cancellationTimer);
       }
-    }, 250) : undefined;
-    try {
-      raw = await input.callProvider(prompt, { signal: controller.signal, stableContext });
-    } catch (error) {
       input.assertNotCancelled?.();
-      return { clusters: [], note: `${existingById.get(areaId)?.title || area.title}: ${error instanceof Error ? error.message : String(error)}` };
-    } finally {
-      if (cancellationTimer) clearInterval(cancellationTimer);
+      let validEnvelopeFound = false;
+      let bestAccepted: ImportAnnotationCluster[] = [];
+      for (const parsed of parseJsonCandidates(raw)) {
+        const envelope = parsed.archicodeHierarchy && typeof parsed.archicodeHierarchy === "object"
+          ? parsed.archicodeHierarchy as Record<string, unknown>
+          : parsed;
+        if (!Array.isArray(envelope.clusters)) continue;
+        validEnvelopeFound = true;
+        const seen = new Set<string>();
+        const accepted = envelope.clusters.flatMap((candidate) => {
+          if (!candidate || typeof candidate !== "object") return [];
+          const value = candidate as Record<string, unknown>;
+          if (typeof value.id !== "string" || !targetIds.has(value.id) || seen.has(value.id)) return [];
+          const title = typeof value.title === "string" ? value.title.trim() : "";
+          const description = typeof value.description === "string" ? value.description.trim() : "";
+          if (!title || description.length < 40) return [];
+          const cluster = byId.get(value.id);
+          if (!cluster) return [];
+          seen.add(value.id);
+          return [{
+            id: value.id,
+            title: title.slice(0, 100),
+            type: typeof value.type === "string" && value.type.trim() ? value.type.trim().slice(0, 40) : cluster.unit,
+            description,
+            techStack: Array.isArray(value.techStack) ? value.techStack.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, 6) : [],
+            acceptanceCriteria: Array.isArray(value.acceptanceCriteria) ? value.acceptanceCriteria.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, 4) : []
+          }];
+        });
+        if (accepted.length > bestAccepted.length) bestAccepted = accepted;
+      }
+      // A valid response may intentionally omit nodes the model cannot ground.
+      // That is evidence restraint, not a substitute result: the canonical
+      // code-derived nodes remain unchanged and no weaker content is inserted.
+      if (validEnvelopeFound) return { clusters: bestAccepted };
+      failures.push(`Attempt ${attempt}: response was not valid archicodeHierarchy JSON.`);
     }
-    input.assertNotCancelled?.();
-    let accepted: ImportAnnotationCluster[] = [];
-    for (const parsed of parseJsonCandidates(raw)) {
-      const envelope = parsed.archicodeHierarchy && typeof parsed.archicodeHierarchy === "object"
-        ? parsed.archicodeHierarchy as Record<string, unknown>
-        : parsed;
-      if (!Array.isArray(envelope.clusters)) continue;
-      const seen = new Set<string>();
-      accepted = envelope.clusters.flatMap((candidate) => {
-        if (!candidate || typeof candidate !== "object") return [];
-        const value = candidate as Record<string, unknown>;
-        if (typeof value.id !== "string" || !targetIds.has(value.id) || seen.has(value.id)) return [];
-        const title = typeof value.title === "string" ? value.title.trim() : "";
-        const description = typeof value.description === "string" ? value.description.trim() : "";
-        if (!title || description.length < 40) return [];
-        const cluster = byId.get(value.id);
-        if (!cluster) return [];
-        seen.add(value.id);
-        return [{
-          id: value.id,
-          title: title.slice(0, 100),
-          type: typeof value.type === "string" && value.type.trim() ? value.type.trim().slice(0, 40) : cluster.unit,
-          description,
-          techStack: Array.isArray(value.techStack) ? value.techStack.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, 6) : [],
-          acceptanceCriteria: Array.isArray(value.acceptanceCriteria) ? value.acceptanceCriteria.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, 4) : []
-        }];
-      });
-      if (accepted.length) break;
-    }
-    return {
-      clusters: accepted,
-      ...(accepted.length < targets.length ? { note: `${existingById.get(areaId)?.title || area.title}: refined ${accepted.length}/${targets.length} visible deep nodes.` } : {})
-    };
+    throw new Error(`${existingById.get(areaId)?.title || area.title} hierarchical refinement failed after four full-quality attempts. ${failures.join(" ")}`);
   })));
   const synthesized = areaResults.flatMap((result) => result.clusters);
-  const notes = areaResults.flatMap((result) => result.note ? [result.note] : []);
-  return {
-    clusters: synthesized,
-    degraded: notes.length ? `Hierarchical synthesis was partial. ${notes.join(" ")}` : undefined
-  };
+  return { clusters: synthesized };
+}
+
+function mergeAcceptedLensPlans(
+  target: Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>,
+  spec: ArchitectureSpec | null,
+  requiredLensIds: ArchitectureLensPlan["id"][]
+): void {
+  if (!spec) return;
+  for (const plan of sanitizedLensPlans(spec)) {
+    if (requiredLensIds.includes(plan.id) && !target.has(plan.id)) target.set(plan.id, plan);
+  }
+}
+
+function lensValidationIssues(parsed: ParsedArchitectureResponse, requestedLensIds: ArchitectureLensPlan["id"][]): string[] {
+  if (!parsed.spec) return parsed.diagnostics.issues.length
+    ? parsed.diagnostics.issues
+    : ["Response did not contain a parseable lens JSON object."];
+  const accepted = new Set(sanitizedLensPlans(parsed.spec).map((plan) => plan.id));
+  return requestedLensIds.flatMap((id) => {
+    if (accepted.has(id)) return [];
+    const proposed = parsed.spec?.lenses.find((lens) => lens.id === id);
+    const qualityIssues = proposed ? lensPlanQualityIssues(proposed as ArchitectureLensPlan) : [];
+    return [`${id}: ${qualityIssues.length ? qualityIssues.join("; ") : "lens was missing or structurally invalid"}`];
+  });
+}
+
+function architectureLensStagePrompt(input: {
+  requestedLensIds: ArchitectureLensPlan["id"][];
+  acceptedLensIds: ArchitectureLensPlan["id"][];
+  hierarchy: ArchitectureSpec;
+  failures: string[];
+}): string {
+  return [
+    "archicodeLensRepair",
+    "The canonical code hierarchy has passed validation and is now frozen. Do not return or modify it.",
+    "Generate only the requested missing architecture perspective lenses from the immutable repository evidence.",
+    `Requested lens ids: ${input.requestedLensIds.join(", ")}.`,
+    input.acceptedLensIds.length ? `Already accepted and frozen lens ids: ${input.acceptedLensIds.join(", ")}.` : "",
+    "Every non-context node must cite exact repository files or directory prefixes in evidenceMembers.",
+    "Use concrete, directional verb phrases for relationships and keep every emitted lens connected.",
+    "Product Capabilities describe user/business value, not folders or technical layers.",
+    "User Journeys use ordered actor, trigger, journey-step, decision, and outcome roles.",
+    "Data distinguishes data-owner, data-entity, data-state, data-store, data-transform, data-sync, and migration. Never invent durable storage.",
+    "Infrastructure connects delivery-automation, build-artifact, deployable, hosting, managed-resource, and external-boundary subjects proven by repository evidence.",
+    "Do not create a lens merely to fill a category. If the evidence cannot support a requested lens, omit it; the import will fail clearly.",
+    input.failures.length ? `Previous targeted validation failures:\n${input.failures.slice(-8).map((failure) => `- ${failure}`).join("\n")}` : "",
+    "Frozen hierarchy summary for orientation only:",
+    JSON.stringify(input.hierarchy.architecture.map((node) => ({
+      id: node.id,
+      title: node.title,
+      type: node.type,
+      members: node.members
+    }))),
+    "Return ONLY this JSON shape:",
+    JSON.stringify({
+      archicodeImport: {
+        lenses: input.requestedLensIds.map((id) => ({
+          id,
+          nodes: [{ id: "local-id", title: "Concrete title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }],
+          edges: [{ source: "local-id", target: "another-local-id", label: "specific directional relationship" }]
+        }))
+      }
+    }, null, 2)
+  ].filter(Boolean).join("\n\n");
+}
+
+function autoAssignedFileCount(notes: string[]): number {
+  for (const note of notes) {
+    const match = note.match(/^(\d+) files? were not claimed by the architecture and were auto-assigned\.$/);
+    if (match?.[1]) return Number(match[1]);
+  }
+  return 0;
+}
+
+function unclaimedArchitectureFiles(spec: ArchitectureSpec, scan: RepoScan): string[] {
+  const files = scan.files.map((file) => file.relPath);
+  const fileSet = new Set(files);
+  const claims = spec.architecture.flatMap((node) => node.members.flatMap((member) => {
+    const clean = member.trim().replace(/^\.\//, "");
+    if (!clean) return [];
+    if (clean.endsWith("/")) return [{ value: clean, exact: false }];
+    if (fileSet.has(clean)) return [{ value: clean, exact: true }];
+    if (files.some((file) => file.startsWith(`${clean}/`))) return [{ value: `${clean}/`, exact: false }];
+    return [];
+  }));
+  return files.filter((file) => !claims.some((claim) => claim.exact ? claim.value === file : file.startsWith(claim.value)));
+}
+
+function hierarchyMembershipRepairPrompt(spec: ArchitectureSpec, unclaimed: string[], failures: string[]): string {
+  return [
+    "archicodeHierarchyMembershipRepair",
+    "The architecture's systems, responsibilities, names, parent relationships, lenses, and narrative are accepted and must not be replaced.",
+    "Repair repository coverage only by assigning every listed unclaimed path to the most appropriate existing architecture node.",
+    "Do not create, delete, rename, merge, split, or reparent architecture nodes. Do not return lenses or a replacement hierarchy.",
+    "Return only exact node ids from the accepted hierarchy and exact repository paths from the unclaimed list.",
+    failures.length ? `Previous membership-repair failures:\n${failures.slice(-4).map((failure) => `- ${failure}`).join("\n")}` : "",
+    "Accepted architecture nodes:",
+    JSON.stringify(spec.architecture.map((node) => ({
+      id: node.id,
+      parentId: node.parentId,
+      title: node.title,
+      description: node.description,
+      currentMembers: node.members
+    }))),
+    "Unclaimed repository paths:",
+    JSON.stringify(unclaimed),
+    "Return ONLY this JSON shape:",
+    JSON.stringify({
+      archicodeHierarchyMembershipRepair: {
+        nodes: [{ id: "existing-node-id", addMembers: ["exact/unclaimed/path"] }]
+      }
+    }, null, 2)
+  ].filter(Boolean).join("\n\n");
+}
+
+function applyHierarchyMembershipRepair(raw: string, base: ArchitectureSpec, unclaimed: string[]): ArchitectureSpec | null {
+  const allowedPaths = new Set(unclaimed);
+  const nodesById = new Map(base.architecture.map((node) => [node.id, node]));
+  for (const candidate of parseJsonCandidates(raw)) {
+    const envelope = candidate.archicodeHierarchyMembershipRepair && typeof candidate.archicodeHierarchyMembershipRepair === "object"
+      ? candidate.archicodeHierarchyMembershipRepair as Record<string, unknown>
+      : candidate;
+    if (!Array.isArray(envelope.nodes)) continue;
+    const additions = new Map<string, string[]>();
+    const assignmentCounts = new Map<string, number>();
+    let invalid = false;
+    for (const item of envelope.nodes) {
+      if (!item || typeof item !== "object") {
+        invalid = true;
+        break;
+      }
+      const value = item as Record<string, unknown>;
+      if (typeof value.id !== "string" || !nodesById.has(value.id) || !Array.isArray(value.addMembers)) {
+        invalid = true;
+        break;
+      }
+      const paths = value.addMembers.filter((path): path is string => typeof path === "string" && allowedPaths.has(path));
+      if (paths.length !== value.addMembers.length) {
+        invalid = true;
+        break;
+      }
+      for (const path of paths) assignmentCounts.set(path, (assignmentCounts.get(path) ?? 0) + 1);
+      additions.set(value.id, [...new Set([...(additions.get(value.id) ?? []), ...paths])]);
+    }
+    if (invalid) continue;
+    const assigned = new Set([...additions.values()].flat());
+    if (
+      assigned.size !== allowedPaths.size
+      || [...allowedPaths].some((path) => !assigned.has(path) || assignmentCounts.get(path) !== 1)
+    ) continue;
+    return {
+      ...base,
+      architecture: base.architecture.map((node) => ({
+        ...node,
+        members: [...new Set([...node.members, ...(additions.get(node.id) ?? [])])]
+      }))
+    };
+  }
+  return null;
 }
 
 export async function requestImportAnnotations(input: MapperInput): Promise<MapperResult> {
   const prompt = organizePrompt(input);
+  const evidenceContext = groundTruthContext(input);
   const stableContext = [
     "Immutable deterministic repository ground truth for architecture generation:",
-    groundTruthJson(input)
+    evidenceContext.json
   ].join("\n");
-  const availableLensIds = new Set(input.moduleGraph.projections?.map((projection) => projection.id) ?? []);
-  const requiredLensIds: ArchitectureLensPlan["id"][] = (["functional", "user-journey", "data", "infrastructure"] as const)
-    .filter((id) => availableLensIds.has(id));
-  const first = parseArchitectureResponse(await input.callProvider(prompt, { stableContext }), requiredLensIds);
   input.onProgress?.(
-    "Validating functional architecture response",
-    `${first.diagnostics.architectureNodesRetained} hierarchy nodes and ${first.diagnostics.lensIdsRetained.length}/${requiredLensIds.length} requested lenses retained. Invalid optional pieces are discarded independently.`
+    "Prepared model-aware repository evidence",
+    evidenceContext.diagnostics.constrained
+      ? `${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} evidence characters fit the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
+      : `The complete ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()}-character evidence set fits the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window and will be reused for every retry.`
   );
-  let spec = first.spec;
+  const semanticLensIds: ArchitectureLensPlan["id"][] = ["functional", "user-journey", "data", "infrastructure"];
+  const acceptedLensPlans = new Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>();
+  const rejectedAttempts: NonNullable<ImportArchitectureValidationDiagnostics["rejectedAttempts"]> = [];
+  const hierarchyFailures: string[] = [];
+  const hierarchyCorrectionIssues: string[] = [];
+  let hierarchyAttempts = 0;
+  let frozenSpec: ArchitectureSpec | null = null;
+  let frozenTransform: ReturnType<typeof transformArchitecture> = null;
+  let hierarchyDiagnostics: ImportArchitectureValidationDiagnostics | null = null;
   let canonicalRefinements: string[] = [];
-  if (spec && spec.architecture.length >= 2) {
-    const refined = canonicalRuntimeBoundaryRefinement(spec, input);
-    spec = refined.spec;
-    canonicalRefinements = refined.refinements;
-  }
-  let second: ParsedArchitectureResponse | undefined;
-  let repairKind: ImportArchitectureValidationDiagnostics["repairKind"];
-  const hierarchyUsable = Boolean(spec && spec.architecture.length >= 2);
-  if (!hierarchyUsable) {
-    repairKind = "architecture";
-    const repairDetail = first.diagnostics.issues.join(" ") || "No usable hierarchy nodes were retained.";
-    input.onProgress?.("Repairing functional architecture only", `${repairDetail} One targeted repair will run; already-valid sections stay retained locally.`);
-    const repairPrompt = first.spec
+  let membershipRepairBase: ArchitectureSpec | null = null;
+  let membershipRepairUnclaimed: string[] = [];
+
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    hierarchyAttempts = attempt;
+    if (attempt > 1) {
+      input.onProgress?.(
+        `Retrying canonical hierarchy (${attempt - 1}/3)`,
+        `${hierarchyFailures.at(-1) ?? "The previous hierarchy attempt failed validation."} Retrying only until the canonical hierarchy passes; accepted lenses remain frozen.`
+      );
+    }
+    const attemptPrompt = membershipRepairBase
+      ? hierarchyMembershipRepairPrompt(membershipRepairBase, membershipRepairUnclaimed, hierarchyCorrectionIssues)
+      : hierarchyCorrectionIssues.length
       ? [
-          "archicodeArchitectureRepair",
-          "Repair only the rejected canonical hierarchy of a reverse-engineered architecture atlas using the immutable repository evidence supplied as stable context.",
-          "Keep process/trust boundaries separate, cover every repository file through evidence members, and never invent dependencies.",
-          "The previous response's functional hierarchy had these exact validation problems:",
-          ...first.diagnostics.issues.map((issue) => `- ${issue}`),
-          "Return ONLY an archicodeImport envelope containing corrected projectNode, architecture, edgeLabels, analysis, and summary. Do not return lenses; the importer retained every valid lens from the previous response. Every architecture node requires id, parentId, title, description, members, techStack, and acceptanceCriteria. Do not return relationship confidence values."
+          prompt,
+          "",
+          "Only the canonical hierarchy failed validation. Valid lens sections from earlier attempts are retained independently.",
+          "Correct these exact hierarchy failures:",
+          ...hierarchyCorrectionIssues.slice(-6).map((failure) => `- ${failure}`),
+          "Return a complete replacement only because the hierarchy itself was invalid; preserve the accepted lens intent summarized in the repository evidence."
         ].join("\n")
-      : [
-          "archicodeArchitectureRepair",
-          "The previous response was not parseable, so no section could be retained.",
-          "Using the compact immutable repository evidence supplied as stable context, return one complete corrected archicodeImport JSON envelope.",
-          "It must contain projectNode, at least two architecture nodes with evidence-backed members, and lenses for every detected lens requested in the stable evidence. Keep process/trust boundaries separate and do not invent files, dependencies, or deployment state. Do not return relationship confidence values."
-        ].join("\n");
-    const repairStableContext = first.spec
-      ? stableContext
-      : ["Compact immutable repository ground truth for a format-recovery attempt:", groundTruthJson(input, { repair: true })].join("\n");
-    second = parseArchitectureResponse(await input.callProvider(repairPrompt, { stableContext: repairStableContext }), requiredLensIds);
-  } else if (first.diagnostics.missingLensIds.length) {
-    repairKind = "lenses";
-    input.onProgress?.(
-      "Repairing incomplete architecture lenses",
-      `Only ${first.diagnostics.missingLensIds.join(", ")} will be requested again; the accepted hierarchy and lenses stay retained.`
-    );
-    const repairPrompt = [
-      "archicodeLensRepair",
-      "Repair only missing architecture lenses using the immutable repository evidence supplied as stable context.",
-      `The hierarchy is already valid. Return ONLY an archicodeImport envelope with a lenses array for these missing or low-quality lenses: ${first.diagnostics.missingLensIds.join(", ")}.`,
-      "Do not return projectNode, architecture, edgeLabels, or already accepted lenses. Do not return relationship confidence values.",
-      "Each returned lens must pass the original semantic rules and remain grounded in evidenceMembers. If repository evidence truly cannot support a requested lens, omit it instead of inventing one."
-    ].join("\n");
-    second = parseArchitectureResponse(await input.callProvider(repairPrompt, { stableContext }), first.diagnostics.missingLensIds);
-  }
-  if (second?.spec) spec = spec ? mergeArchitectureSpecs(spec, second.spec) : second.spec;
-  if (spec && spec.architecture.length >= 2) {
-    const refined = canonicalRuntimeBoundaryRefinement(spec, input);
-    spec = refined.spec;
-    canonicalRefinements = [...new Set([...canonicalRefinements, ...refined.refinements])];
-  }
+      : prompt;
+    let raw: string;
+    try {
+      raw = await input.callProvider(attemptPrompt, { stableContext });
+    } catch (error) {
+      const failure = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
+      hierarchyFailures.push(failure);
+      rejectedAttempts.push({ stage: "hierarchy", attempt, issues: [failure] });
+      continue;
+    }
 
-  const finalParsed = spec
-    ? parseArchitectureResponse(JSON.stringify({ archicodeImport: spec }), requiredLensIds)
-    : first;
-  const diagnostics: ImportArchitectureValidationDiagnostics = {
-    ...finalParsed.diagnostics,
-    attempts: second ? 2 : 1,
-    ...(repairKind ? { repairKind } : {}),
-    ...(canonicalRefinements.length ? { canonicalRefinements } : {}),
-    architectureNodesDropped: first.diagnostics.architectureNodesDropped + (second?.diagnostics.architectureNodesDropped ?? 0),
-    lensNodesDropped: first.diagnostics.lensNodesDropped + (second?.diagnostics.lensNodesDropped ?? 0),
-    lensEdgesDropped: first.diagnostics.lensEdgesDropped + (second?.diagnostics.lensEdgesDropped ?? 0),
-    invalidOptionalFieldsIgnored: first.diagnostics.invalidOptionalFieldsIgnored + (second?.diagnostics.invalidOptionalFieldsIgnored ?? 0),
-    providerConfidenceFieldsIgnored: first.diagnostics.providerConfidenceFieldsIgnored + (second?.diagnostics.providerConfidenceFieldsIgnored ?? 0),
-    issues: [...new Set([
-      ...finalParsed.diagnostics.issues,
-      ...(first.diagnostics.providerConfidenceFieldsIgnored || second?.diagnostics.providerConfidenceFieldsIgnored
-        ? [`Ignored ${(first.diagnostics.providerConfidenceFieldsIgnored + (second?.diagnostics.providerConfidenceFieldsIgnored ?? 0))} provider relationship confidence value(s); confidence was derived from evidence provenance.`]
-        : [])
-    ])]
-  };
-  input.onProgress?.(
-    "Functional architecture validation complete",
-    `${diagnostics.architectureNodesRetained} hierarchy nodes and ${diagnostics.lensIdsRetained.length}/${requiredLensIds.length} requested lenses retained after ${diagnostics.attempts} provider call${diagnostics.attempts === 1 ? "" : "s"}.`
-  );
+    const membershipRepairedSpec = membershipRepairBase
+      ? applyHierarchyMembershipRepair(raw, membershipRepairBase, membershipRepairUnclaimed)
+      : null;
+    const parsed = membershipRepairedSpec
+      ? parseArchitectureResponse(JSON.stringify({ archicodeImport: membershipRepairedSpec }))
+      : parseArchitectureResponse(raw);
+    if (!membershipRepairBase) {
+      // Preserve every healthy semantic lens the provider happened to return.
+      // The definitive required set is known only after the proposed hierarchy
+      // has been projected back onto repository evidence.
+      mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, semanticLensIds);
+    }
+    if (!parsed.spec || (membershipRepairBase && !membershipRepairedSpec)) {
+      const issues = membershipRepairBase
+        ? ["Membership repair did not assign every unclaimed path exactly once to an existing architecture node."]
+        : parsed.diagnostics.issues.length ? parsed.diagnostics.issues : ["Response was not valid architecture JSON."];
+      hierarchyFailures.push(issues.join(" "));
+      hierarchyCorrectionIssues.push(issues.join(" "));
+      rejectedAttempts.push({ stage: "hierarchy", attempt, issues });
+      continue;
+    }
 
-  if (spec) {
-    const lensPlans = sanitizedLensPlans(spec);
+    let hierarchySpec: ArchitectureSpec = { ...parsed.spec, lenses: [] };
+    let attemptRefinements: string[] = [];
+    if (hierarchySpec.architecture.length >= 2) {
+      const refined = canonicalRuntimeBoundaryRefinement(hierarchySpec, input);
+      hierarchySpec = { ...refined.spec, lenses: [] };
+      attemptRefinements = refined.refinements;
+    }
+    const validated = parseArchitectureResponse(JSON.stringify({ archicodeImport: hierarchySpec }));
+    const validationIssues = [
+      ...((validated.spec?.architecture.length ?? 0) < 2 ? ["No usable functional hierarchy was returned."] : []),
+      ...validated.diagnostics.issues
+    ];
+    if (!validated.spec || validationIssues.length) {
+      hierarchyFailures.push(validationIssues.join(" ") || "The response was not valid architecture JSON.");
+      hierarchyCorrectionIssues.push(validationIssues.join(" ") || "The response was not valid architecture JSON.");
+      rejectedAttempts.push({ stage: "hierarchy", attempt, issues: validationIssues });
+      continue;
+    }
+
+    hierarchySpec = { ...validated.spec, lenses: [] };
     const transformed = transformArchitecture({
-      spec,
+      spec: hierarchySpec,
       scan: input.scan,
       parsed: input.parsed,
       fileGraph: input.fileGraph,
@@ -929,45 +1346,140 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       granularity: input.granularity,
       semanticLinks: input.moduleGraph.semanticLinks
     });
-    if (transformed) {
-      const comparison = compareArchitectureCandidates(input.moduleGraph, transformed.moduleGraph, input.scan);
-      if (!comparison.accepted) {
-        const note = `Provider hierarchy was rejected because it regressed deterministic architecture contracts (${comparison.reasons.join("; ")}). The canonical deterministic hierarchy and every valid provider lens were retained without regenerating the response.`;
-        return {
-          annotations: minimalAnnotations(spec),
-          analysis: spec.analysis,
-          lensPlans,
-          allowHierarchicalRefinement: false,
-          diagnostics,
-          degraded: [note, ...transformed.notes].filter(Boolean).join(" ")
-        };
-      }
-      const sanitized = sanitizeAnnotations(transformed.annotations, transformed.moduleGraph);
-      return {
-        annotations: sanitized,
-        analysis: spec.analysis,
-        lensPlans,
-        organizedGraph: transformed.moduleGraph,
-        allowHierarchicalRefinement: true,
-        diagnostics,
-        degraded: transformed.notes.length ? transformed.notes.join(" ") : undefined
-      };
+    if (!transformed) {
+      const issues = ["The validated hierarchy could not be projected onto repository evidence."];
+      hierarchyFailures.push(issues[0]);
+      hierarchyCorrectionIssues.push(issues[0]);
+      rejectedAttempts.push({ stage: "hierarchy", attempt, issues });
+      continue;
     }
-    return {
-      annotations: minimalAnnotations(spec),
-      analysis: spec.analysis,
-      lensPlans,
-      allowHierarchicalRefinement: false,
-      diagnostics,
-      degraded: `The provider hierarchy could not be projected safely, so ArchiCode retained its valid project content and ${lensPlans.length} useful lens plan${lensPlans.length === 1 ? "" : "s"} on the deterministic hierarchy without another full response.`
-    };
+
+    const comparison = compareArchitectureCandidates(input.moduleGraph, transformed.moduleGraph, input.scan);
+    const unclaimedPaths = unclaimedArchitectureFiles(hierarchySpec, input.scan);
+    const unclaimed = autoAssignedFileCount(transformed.notes);
+    const hierarchyIssues = [
+      ...comparison.reasons,
+      ...(unclaimedPaths.length || unclaimed
+        ? [`${Math.max(unclaimedPaths.length, unclaimed)} repository paths were not claimed by the provider-authored architecture.`]
+        : [])
+    ];
+    if (!comparison.accepted || hierarchyIssues.length) {
+      hierarchyFailures.push(hierarchyIssues.join("; "));
+      hierarchyCorrectionIssues.push(hierarchyIssues.join("; "));
+      rejectedAttempts.push({ stage: "hierarchy", attempt, issues: hierarchyIssues });
+      if (comparison.accepted && unclaimedPaths.length) {
+        // Coverage is a membership defect, not a reason to discard a useful
+        // architecture. Preserve it and ask only for exact missing ownership.
+        membershipRepairBase = hierarchySpec;
+        membershipRepairUnclaimed = unclaimedPaths;
+      } else {
+        membershipRepairBase = null;
+        membershipRepairUnclaimed = [];
+      }
+      continue;
+    }
+
+    frozenSpec = hierarchySpec;
+    frozenTransform = transformed;
+    hierarchyDiagnostics = validated.diagnostics;
+    canonicalRefinements = attemptRefinements;
+    break;
   }
+
+  if (!frozenSpec || !frozenTransform || !hierarchyDiagnostics) {
+    throw new Error(`Architecture generation failed after 4 full-quality attempts. Canonical hierarchy never passed validation. ${hierarchyFailures.map((failure, index) => `Attempt ${index + 1}: ${failure}`).join(" ")}`);
+  }
+
+  input.onProgress?.(
+    "Canonical hierarchy validation complete",
+    `${hierarchyDiagnostics.architectureNodesRetained} hierarchy nodes passed after ${hierarchyAttempts} attempt${hierarchyAttempts === 1 ? "" : "s"}. The hierarchy is frozen while remaining lenses are completed.`
+  );
+
+  const finalizedProjectionIds = new Set(frozenTransform.moduleGraph.projections?.map((projection) => projection.id) ?? []);
+  const requiredLensIds = semanticLensIds.filter((id) => finalizedProjectionIds.has(id));
+  const lensAttempts: Partial<Record<ArchitectureLensPlan["id"], number>> = {};
+  const lensFailures: string[] = [];
+  let lensProviderCalls = 0;
+  for (const id of requiredLensIds) lensAttempts[id] = 1;
+  for (let retry = 1; retry <= 3; retry += 1) {
+    const missingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
+    if (!missingLensIds.length) break;
+    for (const id of missingLensIds) lensAttempts[id] = (lensAttempts[id] ?? 0) + 1;
+    input.onProgress?.(
+      `Completing architecture lenses (${retry}/3)`,
+      `${missingLensIds.join(", ")} did not pass targeted validation. The accepted hierarchy and healthy lenses remain unchanged.${lensFailures.length ? ` ${lensFailures.at(-1)}` : ""}`
+    );
+    const lensPrompt = architectureLensStagePrompt({
+      requestedLensIds: missingLensIds,
+      acceptedLensIds: [...acceptedLensPlans.keys()],
+      hierarchy: frozenSpec,
+      failures: lensFailures
+    });
+    let raw: string;
+    lensProviderCalls += 1;
+    try {
+      raw = await input.callProvider(lensPrompt, { stableContext });
+    } catch (error) {
+      const issue = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
+      lensFailures.push(issue);
+      for (const id of missingLensIds) rejectedAttempts.push({ stage: id, attempt: lensAttempts[id] ?? retry, issues: [issue] });
+      continue;
+    }
+    const parsed = parseArchitectureResponse(raw);
+    mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, missingLensIds);
+    const stillMissing = missingLensIds.filter((id) => !acceptedLensPlans.has(id));
+    if (stillMissing.length) {
+      const issues = lensValidationIssues(parsed, stillMissing);
+      lensFailures.push(issues.join(" "));
+      for (const id of stillMissing) {
+        rejectedAttempts.push({
+          stage: id,
+          attempt: lensAttempts[id] ?? retry,
+          issues: issues.filter((issue) => issue.startsWith(`${id}:`))
+        });
+      }
+    }
+  }
+
+  const missingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
+  if (missingLensIds.length) {
+    throw new Error(
+      `Targeted architecture-lens generation failed after three retries. Missing: ${missingLensIds.join(", ")}. `
+      + lensFailures.join(" ")
+    );
+  }
+
+  const lensPlans = requiredLensIds.flatMap((id) => {
+    const plan = acceptedLensPlans.get(id);
+    return plan ? [plan] : [];
+  });
+  const diagnostics: ImportArchitectureValidationDiagnostics = {
+    ...hierarchyDiagnostics,
+    attempts: hierarchyAttempts + lensProviderCalls,
+    stageAttempts: { hierarchy: hierarchyAttempts, lenses: lensAttempts },
+    rejectedAttempts,
+    lensIdsRetained: lensPlans.map((lens) => lens.id),
+    missingLensIds: [],
+    evidenceBudget: evidenceContext.diagnostics,
+    ...(canonicalRefinements.length ? { canonicalRefinements } : {}),
+    issues: [
+      ...(hierarchyDiagnostics.providerConfidenceFieldsIgnored
+        ? [`Ignored ${hierarchyDiagnostics.providerConfidenceFieldsIgnored} provider relationship confidence value(s); confidence was derived from evidence provenance.`]
+        : [])
+    ]
+  };
+  input.onProgress?.(
+    "Architecture synthesis validation complete",
+    `${diagnostics.architectureNodesRetained} hierarchy nodes and ${lensPlans.length}/${requiredLensIds.length} requested lenses passed independently without replacing accepted components.`
+  );
   return {
-    annotations: null,
-    analysis: "",
-    allowHierarchicalRefinement: false,
+    annotations: sanitizeAnnotations(frozenTransform.annotations, frozenTransform.moduleGraph),
+    analysis: frozenSpec.analysis,
+    lensPlans,
+    organizedGraph: frozenTransform.moduleGraph,
+    allowHierarchicalRefinement: true,
     diagnostics,
-    degraded: "The provider did not return a usable architecture envelope after one targeted repair; deterministic names and summaries were used."
+    synthesisStatus: "complete"
   };
 }
 
@@ -976,13 +1488,12 @@ export type CompiledLensRepairResult = {
   requestedLensIds: ArchitectureLensPlan["id"][];
   replacementLensIds: ArchitectureLensPlan["id"][];
   diagnostics: ImportArchitectureValidationDiagnostics;
-  degraded?: string;
 };
 
 /**
- * One bounded repair for lens plans that failed after real evidence resolution.
- * The hierarchy and already healthy lenses are deliberately absent from the
- * editable response surface, so this call cannot create a second source of truth.
+ * Request a complete replacement for lens plans that failed after evidence
+ * resolution. The caller retries this request three times and aborts the import
+ * if every requested lens does not compile cleanly.
  */
 export async function requestCompiledLensRepairs(input: MapperInput & {
   lensPlans: ArchitectureLensPlan[];
@@ -990,9 +1501,10 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
 }): Promise<CompiledLensRepairResult> {
   const requestedLensIds = [...new Set(input.failures.map((failure) => failure.lensId))];
   const currentById = new Map(input.lensPlans.map((plan) => [plan.id, plan]));
+  const evidenceContext = groundTruthContext(input);
   const stableContext = [
     "Immutable deterministic repository evidence for a targeted compiled architecture-lens repair:",
-    groundTruthJson(input)
+    evidenceContext.json
   ].join("\n");
   const prompt = [
     "archicodeCompiledLensRepair",
@@ -1030,7 +1542,7 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
   ].join("\n\n");
   input.onProgress?.(
     "Repairing compiled architecture lenses",
-    `${requestedLensIds.join(", ")} failed after evidence resolution. One targeted repair call will run; the hierarchy and healthy lenses remain unchanged.`
+    `${requestedLensIds.join(", ")} failed after evidence resolution. The hierarchy and healthy lenses remain unchanged.`
   );
   const parsed = parseArchitectureResponse(await input.callProvider(prompt, { stableContext }), requestedLensIds);
   const replacements = parsed.spec
@@ -1041,29 +1553,28 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
     .filter((plan) => !replacementsById.has(plan.id))
     .concat(replacements);
   const replacementLensIds = replacements.map((plan) => plan.id);
+  if (replacementLensIds.length < requestedLensIds.length) {
+    const missingReplacementIds = requestedLensIds.filter((id) => !replacementsById.has(id));
+    const rejectionReasons = parsed.diagnostics.issues.length
+      ? parsed.diagnostics.issues.join(" ")
+      : "The response contained no usable requested lens plan.";
+    throw new Error(
+      `Compiled-lens repair returned ${replacementLensIds.length}/${requestedLensIds.length} required replacement lens plans. `
+      + `Missing: ${missingReplacementIds.join(", ")}. ${rejectionReasons}`
+    );
+  }
   return {
     lensPlans,
     requestedLensIds,
     replacementLensIds,
-    diagnostics: parsed.diagnostics,
-    ...(replacementLensIds.length < requestedLensIds.length ? {
-      degraded: `Targeted compiled-lens repair returned ${replacementLensIds.length}/${requestedLensIds.length} usable replacement lens plan${replacementLensIds.length === 1 ? "" : "s"}; unresolved lenses will use explicit deterministic fallbacks.`
-    } : {})
+    diagnostics: {
+      ...parsed.diagnostics,
+      evidenceBudget: evidenceContext.diagnostics
+    }
   };
 }
 
-function minimalAnnotations(spec: ArchitectureSpec): ImportAnnotations {
-  return {
-    projectNode: spec.projectNode,
-    clusters: [],
-    groups: [],
-    edgeLabels: [],
-    subflowNames: spec.subflowNames,
-    summary: spec.summary
-  };
-}
-
-/** Drop invalid pieces so the emitter's deterministic fallbacks take over for exactly those pieces. */
+/** Drop invalid optional annotation fields while preserving canonical graph evidence. */
 function sanitizeAnnotations(annotations: ImportAnnotations, graph: ModuleGraph): ImportAnnotations {
   const clusterIds = new Set(graph.clusters.map((cluster) => cluster.id));
   const tierById = new Map(graph.clusters.map((cluster) => [cluster.id, cluster.tier]));

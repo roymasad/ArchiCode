@@ -2,8 +2,9 @@ import path from "node:path";
 import { z } from "zod";
 import { aggregateEdges, appendCatalogClusters, humanizeSegment, slugForClusterPath } from "./aggregate";
 import { enrichModuleGraph } from "./insights";
+import { buildObservedArchitectureEvidence } from "./architectureEvidence";
 import { rankClusterSymbolRefs } from "./symbolRanking";
-import type { ContentInventory } from "./inventory";
+import { rankArchitectureInteractions, type ContentInventory } from "./inventory";
 import type {
   ArchitectureLensPlan,
   CodebaseImportDetail,
@@ -430,7 +431,7 @@ export function transformArchitecture(input: {
       symbols,
       symbolRefs,
       routes: [...new Set(files.flatMap((file) => routesByFile.get(file) ?? []))].slice(0, 20),
-      interactions: files.flatMap((file) => interactionsByFile.get(file) ?? []).slice(0, 30)
+      interactions: rankArchitectureInteractions(files.flatMap((file) => interactionsByFile.get(file) ?? [])).slice(0, 30)
     });
     // Claimed catalog items become child item nodes when a deeper tier exists.
     if (node.catalogClaims.length) {
@@ -461,7 +462,7 @@ export function transformArchitecture(input: {
 
   // If the LLM returned a shallower tree than the user asked for, deepen large leaf
   // nodes into component children deterministically — levels must never come back empty.
-  deepenLeafClusters(clusters, { parsedByFile, languageByFile, roleByFile, fileGraph, fileWeight, symbolScore }, levelCount, detail, notes);
+  deepenLeafClusters(clusters, { parsedByFile, languageByFile, roleByFile, fileGraph, fileWeight, symbolScore, entrypoints }, levelCount, detail, notes);
 
   // Catalogs the LLM ignored still get deterministic placement — no blindspots.
   const unplacedInventory: ContentInventory = {
@@ -509,8 +510,24 @@ export function transformArchitecture(input: {
   const maxTier = Math.max(1, ...clusters.map((cluster) => cluster.tier));
   annotations.subflowNames = annotations.subflowNames.slice(0, Math.max(0, maxTier - 1));
 
+  const moduleGraph: ModuleGraph = {
+    clusters,
+    edges,
+    levels,
+    granularity: input.granularity,
+    entrypoints: inventory.entrypoints,
+    semanticLinks: input.semanticLinks ?? [],
+    behavioralContracts: inventory.behavioralContracts ?? []
+  };
+  moduleGraph.architectureEvidence = buildObservedArchitectureEvidence({
+    graph: moduleGraph,
+    parsed,
+    fileGraph,
+    inventory,
+    scan
+  });
   return {
-    moduleGraph: enrichModuleGraph({ clusters, edges, levels, granularity: input.granularity, entrypoints: inventory.entrypoints, semanticLinks: input.semanticLinks ?? [] }, scan),
+    moduleGraph: enrichModuleGraph(moduleGraph, scan),
     annotations,
     notes
   };
@@ -540,7 +557,26 @@ function partitionFilesByPath(files: string[]): Array<{ key: string; files: stri
     groups.set(key, list);
   }
   if (groups.size >= 2) return [...groups.entries()].map(([key, groupFiles]) => ({ key, files: groupFiles }));
-  return files.map((file) => ({ key: file, files: [file] }));
+  // Flat source roots commonly pair an implementation with a declaration,
+  // test, generated companion, or platform variant. Keep those families
+  // together so a drill-down explains a responsibility rather than exposing
+  // separate Foo.c/Foo.h inventory nodes.
+  const families = new Map<string, string[]>();
+  for (const file of files) {
+    const dir = path.posix.dirname(file);
+    const basename = path.posix.basename(file);
+    const stem = basename
+      .replace(/\.(?:test|tests|spec|generated|gen)$/i, "")
+      .replace(/\.[^.]+$/, "");
+    const key = dir === "." ? stem : `${dir}/${stem}`;
+    const family = families.get(key) ?? [];
+    family.push(file);
+    families.set(key, family);
+  }
+  return [...families.entries()].map(([key, familyFiles]) => ({
+    key: familyFiles.length > 1 ? key : familyFiles[0],
+    files: familyFiles
+  }));
 }
 
 /** Production structure gets the detail budget before mirrored tests, assets, and config. */
@@ -572,6 +608,7 @@ function deepenLeafClusters(
     fileGraph: FileDependencyGraph;
     fileWeight: (file: string) => number;
     symbolScore: (file: string) => number;
+    entrypoints: Set<string>;
   },
   levelCount: number,
   detail: CodebaseImportDetail,
@@ -617,7 +654,14 @@ function deepenLeafClusters(
       if (remainingRootBudget < 3 && !guaranteedMinimalSplit) continue;
       let partitions = partitionClusterFiles(cluster, meta.roleByFile, budget);
       if (partitions.length < 2) continue;
-      partitions.sort((a, b) => b.files.length - a.files.length);
+      const architecturalPriority = (partition: { files: string[] }): number => {
+        const scores = partition.files.map((file) => meta.symbolScore(file));
+        return (partition.files.some((file) => meta.entrypoints.has(file)) ? 1_000_000 : 0)
+          + (scores.length ? Math.max(...scores) * 1_000 : 0)
+          + scores.reduce((sum, score) => sum + score, 0)
+          + Math.min(100, partition.files.length);
+      };
+      partitions.sort((a, b) => architecturalPriority(b) - architecturalPriority(a) || a.key.localeCompare(b.key));
       const effectiveBudget = Math.max(Math.min(budget, remainingRootBudget), guaranteedMinimalSplit ? 3 : 0);
       if (partitions.length > effectiveBudget) {
         const kept = partitions.slice(0, effectiveBudget - 1);

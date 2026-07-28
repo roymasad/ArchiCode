@@ -321,7 +321,7 @@ describe("importer semantic truth contracts", () => {
     expect(capabilityNodes.every((node) => !node.id.includes("observed-contract"))).toBe(true);
   });
 
-  it("does not treat generic stopwords as coverage for a missing declared capability", () => {
+  it("does not synthesize a missing declared capability outside the provider-authored lens", () => {
     const app = cluster({ id: "cluster-app", path: "src/app.ts", files: ["src/app.ts"], symbols: ["startConversation"] });
     const contracts: NonNullable<GraphProjection["behavioralContracts"]> = [{
       file: "src/app.ts",
@@ -357,6 +357,6 @@ describe("importer semantic truth contracts", () => {
     });
     const flow = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "product-capabilities");
     const capabilityNodes = flow?.kind === "create-flow" ? flow.flow.nodes.filter((node) => node.id !== "node-project") : [];
-    expect(capabilityNodes.some((node) => node.id.includes("observed-contract"))).toBe(true);
+    expect(capabilityNodes.some((node) => node.id.includes("observed-contract"))).toBe(false);
   });
 });

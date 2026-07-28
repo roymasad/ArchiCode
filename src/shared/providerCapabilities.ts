@@ -1,4 +1,5 @@
 import type { ProjectSettings } from "./schema";
+import { knownContextWindowFloorTokensForModel } from "./contextBudget";
 
 export type ProviderSettingsLike = ProjectSettings["providers"][number];
 
@@ -45,6 +46,37 @@ export function providerModelContextWindowTokens(
   return provider.contextWindowTokens
     ?? detectedProviderModelCapability(provider, modelOverride)?.contextWindowTokens
     ?? provider.detectedContextWindowTokens;
+}
+
+export type ProviderContextWindowSource = "configured" | "detected-model" | "detected-provider" | "known-model" | "default";
+
+export function resolveProviderModelContextWindow(
+  provider: Pick<ProviderSettingsLike, "model" | "detectedModelCapabilities" | "contextWindowTokens" | "detectedContextWindowTokens">,
+  modelOverride?: string,
+  defaultTokens = 128_000
+): { tokens: number; source: ProviderContextWindowSource } {
+  if (provider.contextWindowTokens) {
+    return { tokens: provider.contextWindowTokens, source: "configured" };
+  }
+  const modelId = modelOverride ?? provider.model;
+  const knownModelTokens = knownContextWindowFloorTokensForModel(modelId);
+  const modelTokens = detectedProviderModelCapability(provider, modelOverride)?.contextWindowTokens;
+  if (modelTokens) {
+    if (knownModelTokens && modelTokens < knownModelTokens) {
+      return { tokens: knownModelTokens, source: "known-model" };
+    }
+    return { tokens: modelTokens, source: "detected-model" };
+  }
+  if (provider.detectedContextWindowTokens) {
+    if (knownModelTokens && provider.detectedContextWindowTokens < knownModelTokens) {
+      return { tokens: knownModelTokens, source: "known-model" };
+    }
+    return { tokens: provider.detectedContextWindowTokens, source: "detected-provider" };
+  }
+  if (knownModelTokens) {
+    return { tokens: knownModelTokens, source: "known-model" };
+  }
+  return { tokens: defaultTokens, source: "default" };
 }
 
 export function heuristicImageInputSupportStatus(

@@ -54,13 +54,40 @@ export type ContentInventory = {
 
 export type ContentInteraction = {
   file: string;
-  kind: "ipc-handle" | "ipc-send" | "http-call" | "http-url" | "http-route" | "event-publish" | "event-subscribe" | "platform-host" | "shared-write" | "shared-read";
+  kind: "ipc-handle" | "ipc-send" | "http-call" | "http-url" | "http-route" | "event-publish" | "event-subscribe" | "platform-host" | "shared-write" | "shared-read" | "data-entity" | "message-publish" | "message-consume" | "scheduler" | "websocket" | "grpc" | "public-command";
   target: string;
   method?: string;
   reference?: string;
   line?: number;
   confidence?: number;
 };
+
+const ARCHITECTURAL_INTERACTION_PRIORITY: Partial<Record<ContentInteraction["kind"], number>> = {
+  "shared-write": 120,
+  "shared-read": 110,
+  "http-route": 105,
+  "ipc-handle": 105,
+  "platform-host": 100,
+  "http-call": 95,
+  "ipc-send": 95,
+  "message-publish": 95,
+  "message-consume": 95,
+  scheduler: 90,
+  websocket: 90,
+  grpc: 90,
+  "public-command": 85,
+  "data-entity": 80
+};
+
+/** Preserve the interactions most likely to explain architecture when a cluster must be bounded. */
+export function rankArchitectureInteractions<T extends Pick<ContentInteraction, "file" | "target" | "confidence"> & { kind: string }>(interactions: T[]): T[] {
+  return [...interactions].sort((left, right) =>
+    (ARCHITECTURAL_INTERACTION_PRIORITY[right.kind as ContentInteraction["kind"]] ?? 50)
+      - (ARCHITECTURAL_INTERACTION_PRIORITY[left.kind as ContentInteraction["kind"]] ?? 50)
+    || (right.confidence ?? 0) - (left.confidence ?? 0)
+    || left.file.localeCompare(right.file)
+    || left.target.localeCompare(right.target));
+}
 
 const MAX_CANDIDATE_FILES = 60;
 const MAX_FILE_BYTES = 200_000;
@@ -109,11 +136,24 @@ function behavioralTitle(value: string): string {
 
 function extractBehavioralContracts(file: string, text: string): Array<NonNullable<ContentInventory["behavioralContracts"]>[number] & { score: number }> {
   const result: Array<NonNullable<ContentInventory["behavioralContracts"]>[number] & { score: number }> = [];
+  const extension = path.posix.extname(file).toLowerCase();
+  const proseFile = /^(?:\.md|\.mdx|\.txt|\.rst|\.adoc|\.org|\.feature|\.story|\.prompt)$/.test(extension)
+    || /(?:^|\/)(?:docs?|prompts?|policies|requirements?|specifications?)(?:\/|$)/i.test(file);
+  const promptAssignment = /\b(?:prompt|policy|instruction|requirement|workflow|journey|rule|systemMessage|developerMessage)\w*\s*=\s*[`"']/i;
   const action = /\b(?:answer|ask|allow|approve|authenticate|authorize|cancel|capture|choose|collect|complete|confirm|connect|create|delete|display|download|edit|explain|export|extract|feedback|handoff|import|introduce|invite|load|login|migrate|notify|offer|order|pay|process|publish|rate|recap|recommend|reject|reply|request|retry|save|search|select|send|share|show|sign|start|stop|submit|sync|thank|tell|track|update|upload|validate|view|welcome|write)\w*\b/i;
   const human = /\b(?:actor|admin|customer|operator|person|reader|recipient|restaurant|team|user|visitor|waiter|workflow|journey|menu|order|feedback|preference|allerg|confirmation|outcome|rating|survey|dish|meal|service)\w*\b/i;
   const lines = text.split("\n");
+  let insidePromptTemplate = false;
   for (let index = 0; index < lines.length; index += 1) {
-    const sourceLine = lines[index].trim().replace(/^\s*(?:\/\/|#|\/\*+|\*+)\s*/, "").replace(/\s*\*\/$/, "");
+    const originalLine = lines[index].trim();
+    const commentOnly = /^(?:\/\/|#|\/\*+|\*+)/.test(originalLine);
+    const continuesPromptTemplate = insidePromptTemplate;
+    const startsPromptTemplate = promptAssignment.test(originalLine);
+    const templateTicks = (originalLine.match(/`/g) ?? []).length;
+    if (startsPromptTemplate && templateTicks % 2 === 1) insidePromptTemplate = true;
+    else if (continuesPromptTemplate && templateTicks % 2 === 1) insidePromptTemplate = false;
+    if (!proseFile && !startsPromptTemplate && !continuesPromptTemplate) continue;
+    const sourceLine = originalLine.replace(/^\s*(?:\/\/|#|\/\*+|\*+)\s*/, "").replace(/\s*\*\/$/, "");
     // Prompt/policy constants frequently place their first rule after the
     // assignment. Analyze the string content, not the declaration wrapper.
     const raw = sourceLine.replace(/^\s*(?:const|let|var)\s+[\w$]+\s*=\s*[`"']\s*/i, "");
@@ -126,6 +166,14 @@ function extractBehavioralContracts(file: string, text: string): Array<NonNullab
     const explicitBullet = /^[-*•]/.test(raw);
     const explicitSequence = explicitJourney || explicitDecision || explicitBullet;
     const explicitRule = /\b(?:always|never|must|should|only after|unless|when|before|after)\b/i.test(raw);
+    // Implementation notes, struct-field comments, C designated initializers,
+    // and CLI help declarations may contain words such as "user", "show", or
+    // "order", but they are not standalone product contracts. They can still
+    // support provider-authored descriptions through ordinary source evidence.
+    if (commentOnly && !explicitJourney && !explicitDecision && !explicitRule) continue;
+    if (/^["'`]\s*-{1,2}[\w-]+/.test(raw)) continue;
+    if (/\.\w+\s*=/.test(raw) && /[{},]/.test(raw)) continue;
+    if (/^[A-Za-z_][\w\s]*\*?\s+\w+\s*;/.test(raw)) continue;
     // Free-form implementation comments are not product contracts merely because
     // they contain an action verb. Outside a prompt/list/sequence, require an
     // explicit human-facing signal.
@@ -268,6 +316,29 @@ function lineForOffset(text: string, offset: number): number {
   return text.slice(0, offset).split("\n").length;
 }
 
+function matchIsInsideComment(text: string, offset: number): boolean {
+  const lineStart = text.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
+  const linePrefix = text.slice(lineStart, offset);
+  if (/^\s*(?:\/\/|#|--|\*)/.test(linePrefix)) return true;
+  const before = text.slice(0, offset);
+  return before.lastIndexOf("/*") > before.lastIndexOf("*/");
+}
+
+function sqlEntityMatchIsCodeEvidence(file: string, text: string, offset: number): boolean {
+  if (matchIsInsideComment(text, offset)) return false;
+  if (/\.(?:sql|psql|ddl|dml)$/i.test(file)) return true;
+  const lineStart = text.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
+  const lineEnd = text.indexOf("\n", offset);
+  const line = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+  const localOffset = offset - lineStart;
+  const beforeMatch = line.slice(0, localOffset);
+  const afterMatch = line.slice(localOffset);
+  const visiblyQuoted = /["'`]/.test(beforeMatch) && /["'`]/.test(afterMatch);
+  const nearby = text.slice(Math.max(0, offset - 260), Math.min(text.length, offset + 260));
+  const databaseCall = /\b(?:query|execute|exec|prepare|raw|sql|statement)\s*(?:[.(=:]|`)/i.test(nearby);
+  return visiblyQuoted || databaseCall;
+}
+
 function offsetForLine(text: string, line: number): number {
   if (line <= 1) return 0;
   let offset = 0;
@@ -403,6 +474,42 @@ function extractInteractions(file: string, text: string): ContentInventory["inte
   for (const match of text.matchAll(/\bHomeWidget\s*\.\s*saveWidgetData(?:<[^>]+>)?\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
     add({ kind: "shared-write", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.99 });
   }
+  // Durable file writes are architecture evidence too, even when a repository
+  // does not use a database library. Keep these detectors API-shaped and
+  // language-neutral so configuration files, caches, and atomic file-backed
+  // stores are not mislabeled as transient state.
+  const durableFileWrites: RegExp[] = [
+    /\b(?:writeFile|appendFile|writeFileSync|appendFileSync)\s*\(\s*([^,\n)]+)/g,
+    /\bFile\s*\.\s*(?:WriteAllText|WriteAllBytes|AppendAllText|AppendAllLines)\s*\(\s*([^,\n)]+)/g,
+    /\bFiles\s*\.\s*(?:write|writeString)\s*\(\s*([^,\n)]+)/g,
+    /\bopen\s*\(\s*([^,\n)]+)\s*,\s*["'][wax](?:[bt+])?["']/g,
+    /\bfopen\s*\(\s*([^,\n)]+)\s*,\s*["'][wax](?:[bt+])?["']/g
+  ];
+  for (const pattern of durableFileWrites) {
+    for (const match of text.matchAll(pattern)) {
+      add({
+        kind: "shared-write",
+        target: match[1].trim().slice(0, 120),
+        line: lineForOffset(text, match.index ?? 0),
+        confidence: 0.96
+      });
+    }
+  }
+  // Atomic replacement is a particularly strong durable-write signal. This
+  // catches temp-file + rename/replace implementations such as htoprc without
+  // relying on a framework, filename, or technology allow-list.
+  const tempFileCreation = /\b(?:mkstemp|mkstemps|NamedTemporaryFile|createTempFile|GetTempFileName)\s*\(/;
+  const atomicReplacement = /\b(?:rename|renameat|replace|move|MoveFileEx|ReplaceFile)\s*\(\s*([^,\n)]+)\s*,\s*([^,\n)]+)/g;
+  if (tempFileCreation.test(text)) {
+    for (const match of text.matchAll(atomicReplacement)) {
+      add({
+        kind: "shared-write",
+        target: match[2].trim().slice(0, 120),
+        line: lineForOffset(text, match.index ?? 0),
+        confidence: 0.99
+      });
+    }
+  }
   for (const match of text.matchAll(/\bHomeWidget\s*\.\s*getWidgetData(?:<[^>]+>)?\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
     add({ kind: "shared-read", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.99 });
   }
@@ -411,6 +518,49 @@ function extractInteractions(file: string, text: string): ContentInventory["inte
   }
   for (const match of text.matchAll(/\b(?:string|bool|integer|double|object)\s*\(\s*forKey\s*:\s*["'`]([^"'`]+)["'`]/g)) {
     add({ kind: "shared-read", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.94 });
+  }
+  // Named storage entities are useful across stacks and are kept separate from
+  // durable-write proof: a table/model declaration describes the data surface,
+  // while shared-write/database evidence still determines durability.
+  const dataEntityPatterns: RegExp[] = [
+    /\bmodel\s+([A-Za-z_][\w]*)\s*\{/g,
+    /\b(?:mongoose\s*\.\s*model|sequelize\s*\.\s*define)\s*\(\s*["'`]([^"'`]+)["'`]/g,
+    /@Entity\s*\(\s*(?:name\s*=\s*)?["'`]([^"'`]+)["'`]/g
+  ];
+  for (const pattern of dataEntityPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      if (matchIsInsideComment(text, match.index ?? 0)) continue;
+      add({ kind: "data-entity", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.9 });
+    }
+  }
+  const sqlEntityPatterns = [
+    /\bselect\b[^;\n]{0,240}?\bfrom\s+["'`]?([A-Za-z_][\w.-]*)["'`]?/gi,
+    /\binsert\s+into\s+["'`]?([A-Za-z_][\w.-]*)["'`]?/gi,
+    /\bupdate\s+["'`]?([A-Za-z_][\w.-]*)["'`]?\s+set\b/gi,
+    /\b(?:create|alter)\s+table\s+["'`]?([A-Za-z_][\w.-]*)["'`]?/gi,
+    /\bdelete\s+from\s+["'`]?([A-Za-z_][\w.-]*)["'`]?/gi
+  ];
+  for (const pattern of sqlEntityPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      const offset = match.index ?? 0;
+      if (!sqlEntityMatchIsCodeEvidence(file, text, offset)) continue;
+      add({ kind: "data-entity", target: match[1], line: lineForOffset(text, offset), confidence: 0.92 });
+    }
+  }
+  for (const match of text.matchAll(/\b(?:kafka|producer|queue|sns|sqs|nats|rabbit|amqp)\w*\s*\.\s*(?:publish|produce|send)\s*\(\s*["'`]([^"'`]+)["'`]/gi)) {
+    add({ kind: "message-publish", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.93 });
+  }
+  for (const match of text.matchAll(/\b(?:kafka|consumer|queue|nats|rabbit|amqp)\w*\s*\.\s*(?:subscribe|consume|receive)\s*\(\s*["'`]([^"'`]+)["'`]/gi)) {
+    add({ kind: "message-consume", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.93 });
+  }
+  for (const match of text.matchAll(/\b(?:cron\s*\.\s*schedule|scheduleJob)\s*\(\s*["'`]([^"'`]+)["'`]/gi)) {
+    add({ kind: "scheduler", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.94 });
+  }
+  for (const match of text.matchAll(/(?:\.\s*(?:add_parser|command)|\bCommand\s*::\s*new|\bnew\s+Command)\s*\(\s*["'`]([^"'`\s]+)[^"'`]*["'`]/g)) {
+    add({ kind: "public-command", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.91 });
+  }
+  for (const match of text.matchAll(/\b(?:new\s+WebSocket|WebSocket\s*\.\s*connect)\s*\(\s*["'`]([^"'`]+)["'`]/gi)) {
+    add({ kind: "websocket", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.95 });
   }
 
   for (const match of text.matchAll(/\baxios\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*["'`]([^"'`]+)["'`]/gi)) {

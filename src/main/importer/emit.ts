@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { nodeVisualShapeSchema, type GraphSubjectRef, type ImplementationScope, type ImplementationScopeClaim, type ResearchGraphOperation } from "../../shared/schema";
-import { coherentClusterTitles, lintedEdgeLabel } from "./coherence";
+import { coherentClusterTitles, lintedEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
 import type { ImportAnnotations, ModuleCluster, ModuleEdge, ModuleGraph } from "./types";
 
 const AREA_PALETTE = ["#4f83cc", "#5fa88a", "#b8875f", "#9a7fc4", "#c47f96", "#6aa4b8", "#a3a05e", "#7f8fc4", "#5faa9f", "#b87f7f"];
@@ -99,10 +99,7 @@ function defaultCriteriaForCluster(cluster: ModuleCluster): string[] {
   if (cluster.catalogItem) {
     return [`${cluster.catalogItem.title} stays registered under key "${cluster.catalogItem.key}" in ${cluster.catalogItem.file}`];
   }
-  return [
-    `${cluster.title} covers the files currently under ${cluster.path.startsWith("(") ? "the project root" : `${cluster.path}/`}`,
-    `Dependency edges of ${cluster.title} match the import statements found in its source files`
-  ];
+  return [];
 }
 
 function defaultTechStackForCluster(cluster: ModuleCluster, hints: string[]): string[] {
@@ -260,8 +257,20 @@ export function applyAnnotationMerges(graph: ModuleGraph, annotations: ImportAnn
 }
 
 function hasRuntimeEvidence(edge: ModuleEdge): boolean {
-  return (edge.evidence ?? []).some((item) => item.specifier.startsWith("http:") || item.specifier.startsWith("ipc:") || item.specifier.startsWith("hosts:") || item.specifier.startsWith("shared-data:"))
-    || (edge.relationKinds ?? []).some((kind) => kind === "http" || kind === "ipc" || kind === "hosts" || kind === "shared-data");
+  return (edge.evidence ?? []).some((item) => item.specifier.startsWith("http:") || item.specifier.startsWith("ipc:") || item.specifier.startsWith("hosts:") || item.specifier.startsWith("shared-data:") || item.specifier.startsWith("event:"))
+    || (edge.relationKinds ?? []).some((kind) => kind === "http" || kind === "ipc" || kind === "hosts" || kind === "shared-data" || kind === "event");
+}
+
+function displayEvidenceRank(edge: ModuleEdge, hasAuthoredLabel: boolean): number {
+  const relations = new Set(edge.relationKinds ?? []);
+  const kinds = new Set(edge.kinds ?? []);
+  const semanticRank = hasRuntimeEvidence(edge) ? 500
+    : relations.has("calls") ? 400
+      : relations.has("runtime-load") || kinds.has("dynamic") ? 350
+        : relations.has("reexports") || kinds.has("reexport") ? 260
+          : relations.has("type-only") ? 100
+            : 220;
+  return semanticRank + (hasAuthoredLabel ? 25 : 0) + Math.min(50, edge.occurrences ?? edge.importCount);
 }
 
 function mergeEdgeSignals(target: ModuleEdge, source: ModuleEdge, addWeights: boolean): ModuleEdge {
@@ -438,11 +447,11 @@ function reduceEdgesForDisplay(
       result.push(...scopedEdges);
       continue;
     }
-    const strong = scopedEdges.filter((edge) => hasRuntimeEvidence(edge) || Boolean(edgeLabelMap.get(`${edge.source} ${edge.target}`)?.trim()));
-    const weak = scopedEdges
-      .filter((edge) => !strong.includes(edge))
-      .sort((a, b) => (b.occurrences ?? b.importCount) - (a.occurrences ?? a.importCount));
-    result.push(...strong, ...weak.slice(0, Math.max(0, budget - strong.length)));
+    const ranked = [...scopedEdges].sort((left, right) =>
+      displayEvidenceRank(right, Boolean(edgeLabelMap.get(`${right.source} ${right.target}`)?.trim()))
+      - displayEvidenceRank(left, Boolean(edgeLabelMap.get(`${left.source} ${left.target}`)?.trim()))
+    );
+    result.push(...ranked.slice(0, budget));
   }
   return result;
 }
@@ -574,9 +583,7 @@ export function emitImportOperations(input: {
         shape: projectShape?.success ? projectShape.data : "hexagon"
       },
       techStack: projectAnnotation?.techStack?.length ? projectAnnotation.techStack.slice(0, 6) : codebaseHints.slice(0, 5),
-      acceptanceCriteria: projectAnnotation?.acceptanceCriteria?.length
-        ? projectAnnotation.acceptanceCriteria
-        : ["The map reflects the current repository structure", "Every top-level area node corresponds to real directories and files"],
+      acceptanceCriteria: meaningfulAcceptanceCriteria(projectAnnotation?.acceptanceCriteria),
       acceptanceChecks: [],
       subjectRef: { id: `concept:project:${projectName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, kind: "concept", evidenceStatus: "context" },
       implementationScope: implementationScope([{ relation: "cover", kind: "directory", path: "." }], checkedAt),
@@ -592,6 +599,7 @@ export function emitImportOperations(input: {
 
   for (const cluster of moduleGraph.clusters) {
     const annotation = annotationById.get(cluster.id);
+    const annotatedCriteria = meaningfulAcceptanceCriteria(annotation?.acceptanceCriteria);
     const typeByUnit: Record<ModuleCluster["unit"], string> = { area: "system", module: "module", component: "component", file: "file" };
     const defaultType = cluster.catalogRef ? "catalog" : cluster.catalogItem ? "data" : typeByUnit[cluster.unit];
     operations.push({
@@ -610,7 +618,7 @@ export function emitImportOperations(input: {
         ...(cluster.parentClusterId ? { subflowId: subflowIdForCluster(cluster.parentClusterId) } : {}),
         ...(groupByClusterId.has(cluster.id) ? { groupId: groupByClusterId.get(cluster.id) } : {}),
         techStack: annotation?.techStack?.length ? annotation.techStack.slice(0, 6) : defaultTechStackForCluster(cluster, codebaseHints),
-        acceptanceCriteria: annotation?.acceptanceCriteria?.length ? annotation.acceptanceCriteria : defaultCriteriaForCluster(cluster),
+        acceptanceCriteria: annotatedCriteria.length ? annotatedCriteria : defaultCriteriaForCluster(cluster),
         acceptanceChecks: [],
         subjectRef: subjectRefForCluster(cluster),
         implementationScope: scopeForCluster(cluster, clustersWithAnyChildren.has(cluster.id), checkedAt),
@@ -650,8 +658,13 @@ export function emitImportOperations(input: {
     const devTime = roleById.get(edge.source) === "test" || roleById.get(edge.source) === "tooling";
     const kindLabel = edge.relationKinds?.length ? edge.relationKinds.join("/") : kinds.length ? kinds.join("/") : "imports";
     const occurrenceCount = edge.occurrences ?? edge.importCount;
-    const runtimeContracts = [...new Set((edge.evidence ?? []).map((item) => item.specifier).filter((specifier) => specifier.startsWith("ipc:") || specifier.startsWith("http:") || specifier.startsWith("hosts:") || specifier.startsWith("shared-data:")))];
+    const runtimeContracts = [...new Set((edge.evidence ?? []).map((item) => item.specifier).filter((specifier) => specifier.startsWith("ipc:") || specifier.startsWith("http:") || specifier.startsWith("hosts:") || specifier.startsWith("shared-data:") || specifier.startsWith("event:")))];
     const runtimeEvidence = runtimeContracts[0];
+    const staticSpecifiers = [...new Set((edge.evidence ?? [])
+      .map((item) => item.specifier.trim())
+      .filter((specifier) => specifier && !/^(?:ipc|http|hosts|shared-data|event):/.test(specifier))
+      .map((specifier) => specifier.replace(/^["'<]+|[">']+$/g, "")))];
+    const targetTitle = titleFor(edge.target, moduleGraph.clusters.find((cluster) => cluster.id === edge.target)?.title ?? "target");
     const evidenceLocations = [...new Map((edge.evidence ?? []).map((item) => [
       `${item.from}:${item.line ?? ""}:${item.specifier}`,
       {
@@ -677,13 +690,25 @@ export function emitImportOperations(input: {
             ? `HTTP ${runtimeEvidence.slice(5)} (${occurrenceCount})`
           : runtimeEvidence?.startsWith("shared-data:")
             ? `shares data key ${runtimeEvidence.slice("shared-data:".length)} (${occurrenceCount})`
+          : runtimeEvidence?.startsWith("event:")
+            ? `publishes event ${runtimeEvidence.slice("event:".length)} (${occurrenceCount})`
           : runtimeEvidence?.startsWith("hosts:")
             ? "hosts the Flutter runtime"
         : edge.importedNames?.length
           ? `${edge.relationKinds?.includes("calls") ? "calls" : edge.relationKinds?.includes("type-only") ? "imports types" : "imports"} ${edge.importedNames.slice(0, 4).join(", ")}${edge.importedNames.length > 4 ? ` +${edge.importedNames.length - 4}` : ""} (${occurrenceCount})`
+          : staticSpecifiers.length && (kinds.includes("include") || kinds.includes("use") || kinds.includes("mod"))
+            ? `includes ${staticSpecifiers.slice(0, 3).join(", ")}${staticSpecifiers.length > 3 ? ` +${staticSpecifiers.length - 3}` : ""} (${occurrenceCount})`
+          : edge.relationKinds?.includes("calls")
+            ? `calls into ${targetTitle} (${occurrenceCount})`
+          : edge.relationKinds?.includes("runtime-load")
+            ? `loads ${targetTitle} at runtime (${occurrenceCount})`
+          : edge.relationKinds?.includes("project-reference")
+            ? `references the ${targetTitle} project (${occurrenceCount})`
+          : edge.relationKinds?.includes("reexports") || kinds.includes("reexport")
+            ? `re-exports ${targetTitle} APIs (${occurrenceCount})`
           : kinds.length
-            ? `${kindLabel} (${occurrenceCount})`
-            : `imports (${edge.importCount} file${edge.importCount === 1 ? "" : "s"})`;
+            ? `uses ${targetTitle} interfaces via ${kindLabel} (${occurrenceCount})`
+            : `uses ${targetTitle} interfaces (${edge.importCount} source reference${edge.importCount === 1 ? "" : "s"})`;
     operations.push({
       kind: "create-edge",
       flowId,

@@ -8,14 +8,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LlmPhase, McpServer, PhaseModelPolicy } from "../../shared/schema";
 import { gaiaAgent, pandoraAgent } from "../../shared/agentIdentities";
-import { type Provider, type ProviderCallOptions, type ProviderHealthResult, type ProviderProgressEvent, type ProviderTokenKind, type ResearchProviderOptions, codingSourceHandoffInstructions, directWriteSourceAttributionInstructions, emitUnavailableUsage, extractContextWindowFromModels, extractLocalResearchTurn, extractModelIdsFromModels, extractionSystemPrompt, formatLocalResearchTranscript, imageAttachmentText, implementationStepReviewInstructions, inferModelCapabilityProfile, isImplementationCheckpointReview, localAskModeMcpRequestInstructions, localResearchToolLoopInstructions, localResearchTranscriptFromContinuation, localResearchTurnValidationFeedback, orchestratorSystemInstructions, phasePolicyText, planningInstructions, planningPatchJsonContract, projectScaffoldSafetyInstructionLines, researchSystemInstructions, researchUserPromptText, resolvePhaseModelPolicy, semanticSourceSliceInstructions, sourceProposalBatchingInstructions, textAttachmentText } from "../providers";
+import { type Provider, type ProviderCallOptions, type ProviderHealthResult, type ProviderProgressEvent, type ProviderTokenKind, type ResearchProviderOptions, codingSourceHandoffInstructions, directWriteSourceAttributionInstructions, emitUnavailableUsage, extractContextWindowFromModels, extractLocalResearchTurn, extractModelIdsFromModels, extractionSystemPrompt, extractionTaskPrompt, formatLocalResearchTranscript, imageAttachmentText, implementationStepReviewInstructions, inferModelCapabilityProfile, isImplementationCheckpointReview, localAskModeMcpRequestInstructions, localResearchToolLoopInstructions, localResearchTranscriptFromContinuation, localResearchTurnValidationFeedback, orchestratorSystemInstructions, phasePolicyText, planningInstructions, planningPatchJsonContract, projectScaffoldSafetyInstructionLines, reasoningEffort, researchSystemInstructions, researchUserPromptText, resolvePhaseModelPolicy, semanticSourceSliceInstructions, sourceProposalBatchingInstructions, textAttachmentText } from "../providers";
 import { attachProviderContinuation } from "./anthropic";
 import { runAgentLoop, type AgentToolResult } from "../agentRuntime";
 
 export const requireFromProviders = createRequire(import.meta.url);
 export const localCommandCache = new Map<string, { command: string; env: NodeJS.ProcessEnv }>();
 export const activeLocalProviderProcesses = new Map<number, ChildProcessWithoutNullStreams>();
-export const LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+export const LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 
 export function isCodexLocalProvider(provider: Provider): provider is Provider & { kind: "codex-local" } {
   return provider.kind === "codex-local";
@@ -119,7 +119,7 @@ export async function callCodexLocal(provider: Provider, contextText: string, pr
       ];
 
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
     orchestratorSystemInstructions(phase, promptSummary),
     "",
@@ -223,7 +223,7 @@ export async function callLocalResearchProvider(
             ? ""
             : "When the user asks you to propose or brainstorm, use normal conversation unless they explicitly ask to prepare/show the review card now. For a concrete graph edit with that direct-card request, inspect the graph and return the pending changeSet in the same turn; otherwise describe and confirm the scope first, then return the card after the user affirms it.",
           projectFilesNote,
-          phasePolicyText("brainstorming", policy, profile),
+          phasePolicyText(options.phase ?? "brainstorming", policy, profile),
           options.webSearchEnabled
             ? transport === "claude-local"
               ? "Web search is enabled for this chat. Use Claude's built-in web tools only when current external information is needed, and cite sources when web results inform the answer."
@@ -455,7 +455,7 @@ export async function callClaudeLocal(provider: Provider, contextText: string, p
         ];
 
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
     orchestratorSystemInstructions(phase, promptSummary),
     "",
@@ -615,7 +615,7 @@ export async function callOpenCodeLocal(provider: Provider, contextText: string,
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const args = buildOpenCodeLocalArgs(provider, options);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
         orchestratorSystemInstructions(phase, promptSummary),
         "",
@@ -659,11 +659,12 @@ export async function callOpenCodeLocalResearch(provider: Provider, userMessage:
     policy,
     async (prompt, onToken) => {
       const command = localCliCommand(provider);
-      const args = buildOpenCodeLocalArgs(provider, { ...options, phase: "brainstorming" });
+      const phase = options.phase ?? "brainstorming";
+      const args = buildOpenCodeLocalArgs(provider, { ...options, phase });
       const stream = createOpenCodeLocalTokenStreamer(onToken);
       const processResult = await runLocalProcess(command, args, prompt, options.projectRoot, (event) => {
         if (event.stream === "stdout") stream(event.text);
-      }, options.signal, { env: openCodeProcessEnv(provider, "brainstorming") });
+      }, options.signal, { env: openCodeProcessEnv(provider, phase) });
       const finalText = stream.finalText();
       await cleanupOpenCodeSession(command, stream.sessionId(), options.projectRoot, provider.ephemeral !== false);
       if (processResult.exitCode !== 0) {
@@ -678,7 +679,7 @@ export async function callOpenCodeLocalResearch(provider: Provider, userMessage:
 
 export function buildAntigravityLocalArgs(provider: Provider, phase: LlmPhase, prompt: string): string[] {
   const writeCapable = provider.localSandbox !== "read-only" && (phase === "coding" || phase === "debugging" || phase === "verifying");
-  const args = ["--print", prompt, "--print-timeout", "5m", "--mode", writeCapable ? "accept-edits" : "plan"];
+  const args = ["--print", prompt, "--print-timeout", "10m", "--mode", writeCapable ? "accept-edits" : "plan"];
   const model = resolvePhaseModelPolicy(provider, phase).modelOverride?.trim() || provider.model?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--agent", provider.localProfile.trim());
@@ -704,7 +705,7 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
         orchestratorSystemInstructions(phase, promptSummary),
         "",
@@ -744,7 +745,7 @@ export async function callAntigravityLocalResearch(provider: Provider, userMessa
       const command = localCliCommand(provider);
       const attachmentReferences = antigravityAttachmentReferences(options);
       const finalPrompt = attachmentReferences ? `${prompt}\n\n${attachmentReferences}` : prompt;
-      const args = buildAntigravityLocalArgs(provider, "brainstorming", finalPrompt);
+      const args = buildAntigravityLocalArgs(provider, options.phase ?? "brainstorming", finalPrompt);
       const processResult = await runLocalProcess(command, args, "", options.projectRoot, onToken
         ? (event) => {
             if (event.stream === "stdout") onToken(event.text, "answer");
@@ -920,7 +921,7 @@ export async function callKimiLocal(provider: Provider, contextText: string, pro
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
         orchestratorSystemInstructions(phase, promptSummary),
         "",
@@ -973,10 +974,11 @@ export async function callKimiLocalResearch(provider: Provider, userMessage: str
     async (prompt, onToken) => {
       const command = localCliCommand(provider);
       const attachmentReferences = kimiAttachmentReferences(options);
-      const finalPrompt = [prompt, attachmentReferences, kimiPermissionInstructions(provider, "brainstorming")].filter(Boolean).join("\n\n");
-      const args = buildKimiLocalArgs(provider, "brainstorming", finalPrompt);
+      const phase = options.phase ?? "brainstorming";
+      const finalPrompt = [prompt, attachmentReferences, kimiPermissionInstructions(provider, phase)].filter(Boolean).join("\n\n");
+      const args = buildKimiLocalArgs(provider, phase, finalPrompt);
       const stream = createKimiLocalTokenStreamer(onToken);
-      const processEnvironment = await prepareKimiProcessEnvironment(provider, "brainstorming", options.projectRoot);
+      const processEnvironment = await prepareKimiProcessEnvironment(provider, phase, options.projectRoot);
       let processResult: Awaited<ReturnType<typeof runLocalProcess>>;
       try {
         processResult = await runLocalProcess(command, args, "", options.projectRoot, (event) => {
@@ -1134,7 +1136,7 @@ export async function callGrokLocal(provider: Provider, contextText: string, pro
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", promptSummary, "", contextText].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
     : [
         orchestratorSystemInstructions(phase, promptSummary),
         "",
@@ -1182,7 +1184,7 @@ export async function callGrokLocalResearch(provider: Provider, userMessage: str
       const command = localCliCommand(provider);
       const attachmentReferences = grokAttachmentReferences(options);
       const finalPrompt = attachmentReferences ? `${prompt}\n\n${attachmentReferences}` : prompt;
-      const args = buildGrokLocalArgs(provider, "brainstorming", finalPrompt, options.webSearchEnabled);
+      const args = buildGrokLocalArgs(provider, options.phase ?? "brainstorming", finalPrompt, options.webSearchEnabled);
       const stream = createGrokLocalTokenStreamer(onToken);
       const processResult = await runLocalProcess(command, args, "", options.projectRoot, (event) => {
         if (event.stream === "stdout") stream(event.text);
@@ -2080,12 +2082,19 @@ function codexLocalImageArgs(images: ProviderCallOptions["imageAttachments"]): s
   return paths.flatMap((imagePath) => ["--image", imagePath]);
 }
 
+function codexReasoningConfigArgs(policy: PhaseModelPolicy): string[] {
+  const effort = reasoningEffort(policy.reasoningMode);
+  return effort ? ["--config", `model_reasoning_effort="${effort}"`] : [];
+}
+
 export function buildCodexLocalArgs(provider: Provider, options: ProviderCallOptions, outputPath: string): string[] {
+  const policy = resolvePhaseModelPolicy(provider, options.phase ?? "planning");
   const args = [
     "--ask-for-approval",
     "never",
     ...(options.webSearchEnabled ? ["--search"] : ["--config", "web_search=\"disabled\""]),
     ...(provider.outputVerbosity ? ["--config", `model_verbosity="${provider.outputVerbosity}"`] : []),
+    ...codexReasoningConfigArgs(policy),
     ...disableInheritedArchicodeMcpArgs(),
     ...codexMcpConfigArgs(options.mcpServers),
     "exec",
@@ -2101,7 +2110,7 @@ export function buildCodexLocalArgs(provider: Provider, options: ProviderCallOpt
   ];
 
   if (provider.ephemeral !== false) args.push("--ephemeral");
-  const model = resolvePhaseModelPolicy(provider, options.phase ?? "planning").modelOverride?.trim() || provider.model?.trim();
+  const model = policy.modelOverride?.trim() || provider.model?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--profile", provider.localProfile.trim());
   if (options.projectRoot) args.push("--cd", options.projectRoot);
@@ -2148,11 +2157,13 @@ export function buildCodexLocalResearchArgs(
   outputPath: string,
   outputSchemaPath?: string
 ): string[] {
+  const policy = resolvePhaseModelPolicy(provider, options.phase ?? "brainstorming");
   const args = [
     "--ask-for-approval",
     "never",
     ...(options.webSearchEnabled ? ["--search"] : ["--config", "web_search=\"disabled\""]),
     ...(provider.outputVerbosity ? ["--config", `model_verbosity="${provider.outputVerbosity}"`] : []),
+    ...codexReasoningConfigArgs(policy),
     ...disableInheritedArchicodeMcpArgs(),
     ...codexMcpConfigArgs(options.mcpServers),
     "exec",
@@ -2169,7 +2180,7 @@ export function buildCodexLocalResearchArgs(
   ];
 
   if (provider.ephemeral !== false) args.push("--ephemeral");
-  const model = resolvePhaseModelPolicy(provider, "brainstorming").modelOverride?.trim() || provider.model?.trim();
+  const model = policy.modelOverride?.trim() || provider.model?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--profile", provider.localProfile.trim());
   if (options.projectRoot) args.push("--cd", options.projectRoot);
@@ -2183,7 +2194,7 @@ export type ClaudeLocalArgOptions = {
 };
 
 export function claudePermissionMode(provider: Provider, phase: LlmPhase | "research"): "acceptEdits" | "bypassPermissions" | "dontAsk" {
-  if (phase === "planning" || phase === "review" || phase === "summarizing" || phase === "brainstorming" || phase === "research") {
+  if (phase === "planning" || phase === "review" || phase === "summarizing" || phase === "importing" || phase === "brainstorming" || phase === "research") {
     return "dontAsk";
   }
   if (provider.localSandbox === "danger-full-access") return "bypassPermissions";
@@ -2254,7 +2265,7 @@ export function buildClaudeLocalResearchArgs(provider: Provider, options: Resear
   }
   const allowedTools = claudeResearchAllowedTools(localOptions.allowedToolPatterns ?? [], Boolean(options.webSearchEnabled));
   if (allowedTools.length) args.push("--allowedTools", ...allowedTools);
-  const model = resolvePhaseModelPolicy(provider, "brainstorming").modelOverride?.trim() || provider.model?.trim();
+  const model = resolvePhaseModelPolicy(provider, options.phase ?? "brainstorming").modelOverride?.trim() || provider.model?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--settings", provider.localProfile.trim());
   if (options.projectRoot) {

@@ -3,11 +3,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { BrowserWindow } from "electron";
 import type { Flow, ProjectBundle } from "../../shared/schema";
+import { computeGraphVersion } from "./graphVersion";
 
 export type ProjectDocumentExportFormat = "html" | "pdf";
 
 const DEFAULT_NODE_WIDTH = 248;
 const DEFAULT_NODE_HEIGHT = 154;
+
+function normalizedAppVersion(appVersion: string): string {
+  return appVersion.trim().replace(/^v/i, "") || "unknown";
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -137,11 +142,17 @@ function nodeIndex(flow: Flow): string {
   }).join("")}</div>`;
 }
 
-export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]): string {
+export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[], appVersion: string): string {
   const requestedIds = new Set(flowIds);
   const flows = bundle.flows.filter((flow) => requestedIds.has(flow.id));
   if (!flows.length) throw new Error("Choose at least one flow to export.");
   const generatedAt = new Date().toISOString();
+  const graphVersion = bundle.project.graphVersion ?? computeGraphVersion(bundle.flows);
+  const normalizedVersion = normalizedAppVersion(appVersion);
+  const totalNodes = flows.reduce((count, flow) => count + flow.nodes.length, 0);
+  const totalConnections = flows.reduce((count, flow) => count + flow.edges.length, 0);
+  const projectDescription = bundle.project.description.trim() ||
+    "A visual architecture project documented through connected flows, components, and responsibilities.";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -152,13 +163,28 @@ export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]
     :root { color-scheme: light; font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #17202a; background: #eef1f6; }
     * { box-sizing: border-box; }
     body { margin: 0; }
-    .project-header { padding: 34px max(32px, calc((100vw - 1180px) / 2)); color: white; background: linear-gradient(135deg, #39247a, #6750d8); }
-    .project-header h1 { margin: 0 0 8px; font-size: 30px; }
-    .project-header p { margin: 0; max-width: 780px; color: #e8e3ff; }
-    .export-meta { margin-top: 15px !important; font-size: 12px; opacity: .8; }
+    .cover { display: grid; grid-template-rows: auto 1fr auto; width: min(1180px, calc(100% - 40px)); min-height: 650px; margin: 28px auto; padding: 46px 50px 38px; overflow: hidden; border-radius: 22px; color: white; background: radial-gradient(circle at 88% 12%, rgba(255, 255, 255, .20), transparent 29%), linear-gradient(135deg, #2f1b69 0%, #5b3fd0 55%, #7967e8 100%); box-shadow: 0 18px 48px rgba(42, 29, 100, .20); }
+    .cover-brand { display: flex; align-items: center; justify-content: space-between; gap: 24px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+    .archicode-wordmark { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 800; letter-spacing: .04em; text-transform: none; }
+    .archicode-mark { display: inline-grid; width: 28px; height: 28px; place-items: center; border: 1px solid rgba(255, 255, 255, .42); border-radius: 8px; background: rgba(255, 255, 255, .12); font-size: 10px; letter-spacing: 0; }
+    .cover-body { align-self: center; padding: 24px 0; }
+    .cover-eyebrow { margin: 0 0 10px; color: #dcd5ff; font-size: 12px; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }
+    .cover h1 { max-width: 920px; margin: 0; font-size: 48px; line-height: 1.05; letter-spacing: -.035em; }
+    .cover-lede { max-width: 980px; margin: 18px 0 0; color: #eeeaff; font-size: 19px; line-height: 1.45; }
+    .cover-panels { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(300px, .75fr); gap: 18px; margin-top: 34px; }
+    .cover-panel { padding: 20px 22px; border: 1px solid rgba(255, 255, 255, .22); border-radius: 15px; background: rgba(16, 8, 54, .22); }
+    .cover-panel h2 { margin: 0 0 8px; font-size: 13px; letter-spacing: .02em; }
+    .cover-panel p { margin: 0; color: #e8e3ff; font-size: 13px; line-height: 1.55; }
+    .cover-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; height: 100%; }
+    .cover-stat { display: flex; flex-direction: column; justify-content: center; padding-left: 15px; border-left: 1px solid rgba(255, 255, 255, .24); }
+    .cover-stat strong { font-size: 25px; line-height: 1; }
+    .cover-stat span { margin-top: 7px; color: #dcd5ff; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+    .cover-meta { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(180px, .8fr) minmax(150px, .6fr); gap: 22px; padding-top: 19px; border-top: 1px solid rgba(255, 255, 255, .24); }
+    .cover-meta div { min-width: 0; }
+    .cover-meta span { display: block; margin-bottom: 5px; color: #d2caff; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; }
+    .cover-meta code, .cover-meta time, .cover-meta strong { display: block; overflow-wrap: anywhere; color: white; font-family: inherit; font-size: 10px; font-weight: 600; line-height: 1.35; }
     main { width: min(1180px, calc(100% - 40px)); margin: 28px auto 60px; }
     .flow { margin: 0 0 28px; padding: 28px; break-before: page; border: 1px solid #d9dee8; border-radius: 18px; background: white; box-shadow: 0 12px 36px rgba(30, 40, 70, .08); }
-    .flow:first-child { break-before: auto; }
     .flow-header { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
     .flow h1 { margin: 0; font-size: 25px; }
     .flow-description { margin: 7px 0 0; color: #5c6678; }
@@ -177,27 +203,53 @@ export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]
     .node-detail p, .node-detail li { font-size: 12px; line-height: 1.45; }
     .node-detail ul { margin: 8px 0 0; padding-left: 18px; }
     .metadata { margin: 4px 0 8px !important; color: #667085; }
+    .archicode-attribution { width: min(1180px, calc(100% - 40px)); margin: 0 auto 18px; color: #7a8495; font-size: 10px; line-height: 1; text-align: right; }
     @media print {
-      @page { size: A4 landscape; margin: 10mm; }
-      body { background: white; }
-      .project-header { padding: 0 0 8mm; color: #17202a; background: none; }
-      .project-header p { color: #5c6678; }
+      @page { size: A4 landscape; margin: 10mm 10mm 15mm; }
+      * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      :root, body { background: white !important; }
+      .cover { width: auto; min-height: 176mm; margin: 0; padding: 12mm 13mm 10mm; break-after: page; border-radius: 0; box-shadow: none; }
+      .cover h1 { font-size: 38px; }
+      .cover-lede { font-size: 16px; }
+      .cover-panels { margin-top: 9mm; }
+      .cover-panel { padding: 5mm; }
+      .cover-meta { gap: 6mm; padding-top: 5mm; }
       main { width: auto; margin: 0; }
       .flow { padding: 0; border: 0; border-radius: 0; box-shadow: none; }
       .diagram { height: 145mm; min-height: 0; }
       .node-index { break-before: page; }
+      .archicode-attribution { display: none; }
     }
   </style>
 </head>
 <body>
-  <header class="project-header"><h1>${escapeHtml(bundle.project.name)}</h1>${bundle.project.description ? `<p>${escapeHtml(bundle.project.description)}</p>` : ""}<p class="export-meta">${flows.length} flow${flows.length === 1 ? "" : "s"} · Exported ${escapeHtml(generatedAt)}</p></header>
+  <section class="cover">
+    <div class="cover-brand"><span class="archicode-wordmark"><span class="archicode-mark">AC</span>ArchiCode</span><span>Architecture graph report</span></div>
+    <div class="cover-body">
+      <p class="cover-eyebrow">Project architecture</p>
+      <h1>${escapeHtml(bundle.project.name)}</h1>
+      <p class="cover-lede">${escapeHtml(projectDescription)}</p>
+      <div class="cover-panels">
+        <div class="cover-panel"><h2>About this document</h2><p>This report turns the selected ArchiCode canvas graphs into a shareable architecture document. Each flow is presented as a visual diagram, followed by a node index covering responsibilities, technology, and acceptance criteria where available.</p></div>
+        <div class="cover-panel cover-stats"><div class="cover-stat"><strong>${flows.length}</strong><span>flow${flows.length === 1 ? "" : "s"}</span></div><div class="cover-stat"><strong>${totalNodes}</strong><span>nodes</span></div><div class="cover-stat"><strong>${totalConnections}</strong><span>connections</span></div></div>
+      </div>
+    </div>
+    <div class="cover-meta"><div><span>Graph version</span><code>${escapeHtml(graphVersion)}</code></div><div><span>Exported</span><time>${escapeHtml(generatedAt)}</time></div><div><span>Generated with</span><strong>ArchiCode v${escapeHtml(normalizedVersion)}</strong></div></div>
+  </section>
   <main>${flows.map((flow) => `<section class="flow"><div class="flow-header"><div><h1>${escapeHtml(flow.name)}</h1>${flow.description ? `<p class="flow-description">${escapeHtml(flow.description)}</p>` : ""}</div><span class="flow-stats">${flow.nodes.length} nodes · ${flow.edges.length} connections</span></div>${flowDiagram(flow)}${nodeIndex(flow)}</section>`).join("")}</main>
+  <footer class="archicode-attribution">Created with ArchiCode v${escapeHtml(normalizedVersion)}</footer>
 </body>
 </html>`;
 }
 
-export async function exportProjectDocument(bundle: ProjectBundle, flowIds: string[], format: ProjectDocumentExportFormat, targetFilePath: string): Promise<void> {
-  const html = createProjectExportHtml(bundle, flowIds);
+export function createProjectExportPdfFooter(bundle: ProjectBundle, appVersion: string): string {
+  const graphVersion = bundle.project.graphVersion ?? computeGraphVersion(bundle.flows);
+  const shortGraphVersion = graphVersion.replace(/^sha256:/, "").slice(0, 12);
+  return `<div style="box-sizing:border-box;width:100%;padding:0 10mm;color:#7a8495;font-family:Arial,sans-serif;font-size:8px;display:flex;align-items:center;justify-content:space-between;"><span>Created with ArchiCode v${escapeHtml(normalizedAppVersion(appVersion))}</span><span>Graph ${escapeHtml(shortGraphVersion)}</span><span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>`;
+}
+
+export async function exportProjectDocument(bundle: ProjectBundle, flowIds: string[], format: ProjectDocumentExportFormat, targetFilePath: string, appVersion: string): Promise<void> {
+  const html = createProjectExportHtml(bundle, flowIds, appVersion);
   if (format === "html") {
     await writeFile(targetFilePath, html, "utf8");
     return;
@@ -213,9 +265,13 @@ export async function exportProjectDocument(bundle: ProjectBundle, flowIds: stri
     await writeFile(htmlPath, html, "utf8");
     await printWindow.loadFile(htmlPath);
     const pdf = await printWindow.webContents.printToPDF({
+      displayHeaderFooter: true,
+      headerTemplate: "<span></span>",
+      footerTemplate: createProjectExportPdfFooter(bundle, appVersion),
       printBackground: true,
       landscape: true,
       pageSize: "A4",
+      margins: { marginType: "custom", top: 0.4, bottom: 0.58, left: 0.4, right: 0.4 },
       preferCSSPageSize: true
     });
     await writeFile(targetFilePath, pdf);

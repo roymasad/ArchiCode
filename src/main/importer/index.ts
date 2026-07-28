@@ -3,12 +3,12 @@ import { codebaseReviewPartitionBudget } from "../../shared/schema";
 import { buildModuleGraph } from "./aggregate";
 import { buildContentInventory } from "./inventory";
 import { prepareModuleGraphForEmission } from "./emit";
-import { emitArchitectureAtlasOperations } from "./atlas";
+import { emitArchitectureAtlasOperations, type ReturnTypeOfArchitectureAtlas } from "./atlas";
 import { buildFileDependencyGraph } from "./fileGraph";
 import { parseFiles } from "./parsers";
 import { scanRepository } from "./scanner";
 import { CodebaseImportCancelledError, type ArchitectureLensPlan, type CodebaseImportInput, type CodebaseImportOutcome, type CodebaseImportPhaseTiming, type ImportAnnotations } from "./types";
-import { requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations, type ImportArchitectureValidationDiagnostics } from "./mapper";
+import { requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations, type ArchitectureSynthesisStatus, type ImportArchitectureValidationDiagnostics } from "./mapper";
 import { enforceSemanticTruthOnAtlasOperations, semanticTruthSafeguardsForOperations, type LensCompilationDiagnostics } from "./lensFlows";
 import { compareArchitectureCandidates, evaluateImportQuality } from "./quality";
 import { indexSemanticDocuments, semanticDocumentsForCode, semanticLinksForDocuments } from "../semanticIndex";
@@ -18,6 +18,16 @@ import { rememberGraphEvidenceForFlows } from "../storage/graphEvidenceLocalStat
 import { reviewArchitectureAtlasOperations, validateReviewedOperations, type ImportReviewLedger } from "./reviewer";
 import { projectStatePath, writeJson } from "../storage/persistence";
 import { createImportSourceReader } from "./sourceCache";
+import { assertHumanFlowQuality, describeOperationPresentationDifferences, enforceFinalImportQuality, evaluateHumanFlowQuality } from "./finalQuality";
+import {
+  checkpointReached,
+  importSettingsFingerprint,
+  readCompatibleImportCheckpoint,
+  repositoryContentFingerprint,
+  writeImportCheckpoint,
+  type ArchitectureProviderCallRecord,
+  type ImportCheckpointStage
+} from "./importCheckpoint";
 
 const IMPORTER_VERSION = "architecture-atlas-v3";
 
@@ -33,18 +43,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   const degraded: string[] = [];
   const progressSink = input.onProgress ?? (() => undefined);
   const phaseTimings: CodebaseImportPhaseTiming[] = [];
-  const architectureProviderCalls: Array<{
-    sequence: number;
-    purpose: "architecture-generation" | "architecture-repair" | "lens-repair" | "deep-node-refinement" | "final-edge-labeling";
-    startedAt: string;
-    completedAt: string;
-    durationMs: number;
-    status: "succeeded" | "failed";
-    responseChars?: number;
-    promptChars?: number;
-    stableContextChars?: number;
-    error?: string;
-  }> = [];
+  const architectureProviderCalls: ArchitectureProviderCallRecord[] = [];
   let architectureProviderSequence = 0;
   let activePhase: { phase: CodebaseImportPhaseTiming["phase"]; label: string; startedAt: string; startedAtMs: number } | undefined;
   const emitProgress = (progress: Parameters<NonNullable<CodebaseImportInput["onProgress"]>>[0]): void => {
@@ -70,12 +69,12 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     deadlineMs,
     shouldCancel
   });
-  if (scan.truncated) degraded.push("File scan hit the size or time limit; the map covers the files scanned so far.");
+  if (scan.truncated) throw new Error("Repository scanning hit its size or time limit. No partial graph was generated.");
   const structuralFallbackFiles = scan.stats.structuralFallbackFiles ?? 0;
   const structuralFallbackLimitation = structuralFallbackFiles
     ? `${structuralFallbackFiles} source files use languages without a native parser; hierarchy and generic literals are covered structurally, while symbol and call fidelity is lower.`
     : null;
-  if (structuralFallbackLimitation) degraded.push(structuralFallbackLimitation);
+  if (structuralFallbackLimitation) throw new Error(`${structuralFallbackLimitation} No structural-parser fallback graph was generated.`);
   assertNotCancelled();
 
   const sourceReader = createImportSourceReader(input.projectRoot);
@@ -90,7 +89,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   const parseSkipped = parsed.filter((file) => file.parseError?.startsWith("Skipped: import time budget")).length;
   if (parseSkipped) {
     const parsedCount = parsed.length - parseSkipped;
-    degraded.push(`Parsed ${Math.round((parsedCount / Math.max(1, parsed.length)) * 100)}% of source files within the time budget.`);
+    throw new Error(`Source parsing completed for only ${Math.round((parsedCount / Math.max(1, parsed.length)) * 100)}% of source files within the time budget. No partial graph was generated.`);
   }
 
   let semanticLinks: Array<{ source: string; target: string; score: number }> = [];
@@ -114,10 +113,10 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         })
       });
       semanticLinks = await semanticLinksForDocuments(input.projectRoot, semanticSet.documents.map((document) => document.key));
-      if (!semanticSet.coverage.complete) degraded.push(`Semantic coverage is incomplete: ${semanticSet.coverage.indexedFiles}/${semanticSet.coverage.eligibleFiles} eligible files indexed.`);
+      if (!semanticSet.coverage.complete) throw new Error(`Semantic coverage is incomplete: ${semanticSet.coverage.indexedFiles}/${semanticSet.coverage.eligibleFiles} eligible files indexed.`);
     } catch (error) {
       if (shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Semantic indexing was unavailable (${error instanceof Error ? error.message : String(error)}); structural analysis was used.`);
+      throw new Error(`Semantic indexing failed. ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   assertNotCancelled();
@@ -129,7 +128,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   });
   assertNotCancelled();
   if (fileGraph.resolutionRate < 0.85 && fileGraph.unresolved.length > 5) {
-    degraded.push(`Map built from ${Math.round(fileGraph.resolutionRate * 100)}% resolved internal imports (${fileGraph.unresolved.length} unresolved).`);
+    throw new Error(`Internal import resolution was insufficient: ${Math.round(fileGraph.resolutionRate * 100)}% resolved with ${fileGraph.unresolved.length} unresolved imports.`);
   }
 
   emitProgress({ phase: "cluster", label: "Clustering files into modules" });
@@ -137,9 +136,6 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   // Parsed source bytes are already in the per-import cache, so this adds no
   // second disk pass while avoiding alphabetical large-repository blind spots.
   const inventory = await buildContentInventory(input.projectRoot, scan, { sourceReader, fileGraph });
-  if (inventory.coverage?.excludedFiles) {
-    degraded.push(`Behavioral inventory inspected ${inventory.coverage.inspectedFiles}/${inventory.coverage.eligibleFiles} eligible source files using priority-and-directory-diverse sampling; ${inventory.coverage.excludedFiles} lower-priority files were excluded from bounded behavioral extraction.`);
-  }
   addHighConfidenceRuntimeEdges(fileGraph, inventory);
   const moduleGraph = buildModuleGraph({
     scan,
@@ -152,37 +148,89 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     semanticLinks
   });
 
-  let annotations: ImportAnnotations | null = null;
-  let lensPlans: ArchitectureLensPlan[] = [];
-  let analysis = "";
-  let finalGraph = moduleGraph;
-  let allowHierarchicalRefinement = true;
-  let architectureValidation: ImportArchitectureValidationDiagnostics | undefined;
-  let lensCompilation: LensCompilationDiagnostics[] = [];
+  emitProgress({ phase: "cluster", label: "Checking resumable import state" });
+  const repositoryFingerprint = await repositoryContentFingerprint(scan, sourceReader);
+  const settingsFingerprint = importSettingsFingerprint(input, IMPORTER_VERSION);
+  const savedCheckpoint = input.persistKnowledgeSnapshot
+    ? await readCompatibleImportCheckpoint({
+      projectRoot: input.projectRoot,
+      importerVersion: IMPORTER_VERSION,
+      repositoryFingerprint,
+      settingsFingerprint
+    })
+    : null;
+  let checkpointStage: ImportCheckpointStage | undefined = savedCheckpoint?.stage;
+  let annotations: ImportAnnotations | null = savedCheckpoint?.annotations ?? null;
+  let lensPlans: ArchitectureLensPlan[] = savedCheckpoint?.lensPlans ?? [];
+  let analysis = savedCheckpoint?.analysis ?? "";
+  let finalGraph = savedCheckpoint?.finalGraph ?? moduleGraph;
+  let allowHierarchicalRefinement = savedCheckpoint?.allowHierarchicalRefinement ?? true;
+  let architectureSynthesisStatus: ArchitectureSynthesisStatus | "not-requested" =
+    savedCheckpoint?.architectureSynthesisStatus ?? (input.callProvider ? "complete" : "not-requested");
+  let architectureValidation: ImportArchitectureValidationDiagnostics | undefined = savedCheckpoint?.architectureValidation;
+  let lensCompilation: LensCompilationDiagnostics[] = savedCheckpoint?.lensCompilation ?? [];
   let compiledLensRepair: {
     requestedLensIds: ArchitectureLensPlan["id"][];
     replacementLensIds: ArchitectureLensPlan["id"][];
     validation: ImportArchitectureValidationDiagnostics;
-  } | undefined;
+  } | undefined = savedCheckpoint?.compiledLensRepair;
+  let titlesBeforeHierarchicalRefinement = new Map<string, string>(
+    Object.entries(savedCheckpoint?.titlesBeforeHierarchicalRefinement ?? {})
+  );
+  if (savedCheckpoint) {
+    architectureProviderCalls.push(...(savedCheckpoint.architectureProviderCalls ?? []));
+    architectureProviderSequence = architectureProviderCalls.reduce((max, call) => Math.max(max, call.sequence), 0);
+    degraded.push(...(savedCheckpoint.degraded ?? []));
+    emitProgress({
+      phase: "annotate",
+      label: `Resuming codebase import after ${savedCheckpoint.stage}`,
+      detail: "Repository contents and import settings match the saved checkpoint; completed stages will not be repeated."
+    });
+  }
+  const hasReached = (stage: ImportCheckpointStage): boolean =>
+    checkpointStage ? checkpointReached(checkpointStage, stage) : false;
+  const persistCheckpoint = async (
+    stage: ImportCheckpointStage,
+    atlas?: ReturnTypeOfArchitectureAtlas,
+    operations?: CodebaseImportOutcome["operations"]
+  ): Promise<void> => {
+    checkpointStage = stage;
+    await writeImportCheckpoint(input.projectRoot, {
+      version: 1,
+      importerVersion: IMPORTER_VERSION,
+      stage,
+      updatedAt: new Date().toISOString(),
+      repositoryFingerprint,
+      settingsFingerprint,
+      annotations,
+      lensPlans,
+      analysis,
+      finalGraph,
+      allowHierarchicalRefinement,
+      titlesBeforeHierarchicalRefinement: Object.fromEntries(titlesBeforeHierarchicalRefinement),
+      architectureSynthesisStatus,
+      architectureValidation,
+      lensCompilation,
+      compiledLensRepair,
+      architectureProviderCalls,
+      degraded,
+      atlas,
+      operations
+    }, input.persistKnowledgeSnapshot ?? false);
+  };
   let callArchitectureProvider: CodebaseImportInput["callProvider"];
   if (input.callProvider) {
     callArchitectureProvider = async (prompt, options) => {
       const sequence = ++architectureProviderSequence;
       const purpose = prompt.includes("archicodeCompiledLensRepair")
         ? "lens-repair" as const
-        : prompt.includes("archicodeArchitectureRepair")
-          ? "architecture-repair" as const
         : prompt.includes("archicodeLensRepair")
           ? "lens-repair" as const
         : prompt.includes("archicodeEdgeLabels")
         ? "final-edge-labeling" as const
         : prompt.includes("archicodeHierarchy")
           ? "deep-node-refinement" as const
-          : prompt.includes("with a lenses array for these missing")
-            ? "lens-repair" as const
-            : prompt.includes("previous response")
-              ? "architecture-repair" as const
-              : "architecture-generation" as const;
+          : "architecture-generation" as const;
       const startedAtMs = Date.now();
       const startedAt = new Date(startedAtMs).toISOString();
       try {
@@ -216,6 +264,8 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         throw error;
       }
     };
+  }
+  if (input.callProvider && !hasReached("architecture-designed")) {
     emitProgress({ phase: "annotate", label: "Designing the functional architecture with the provider" });
     try {
       const result = await requestImportAnnotations({
@@ -229,28 +279,36 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         detail: input.detail,
         granularity: input.granularity,
         codebaseHints: input.codebaseHints,
-        callProvider: callArchitectureProvider,
+        provider: input.provider,
+        callProvider: callArchitectureProvider!,
         onProgress: (label, detail) => emitProgress({ phase: "annotate", label, detail })
       });
       annotations = result.annotations;
       lensPlans = result.lensPlans ?? [];
       analysis = result.analysis;
       allowHierarchicalRefinement = result.allowHierarchicalRefinement !== false;
+      architectureSynthesisStatus = result.synthesisStatus;
       architectureValidation = result.diagnostics;
+      if (architectureValidation?.evidenceBudget?.constrained) {
+        const evidence = architectureValidation.evidenceBudget;
+        degraded.push(
+          `The selected model context limited architecture generation to `
+          + `${evidence.selectedEvidenceCharacters.toLocaleString()} of ${evidence.fullEvidenceCharacters.toLocaleString()} repository-evidence characters `
+          + `(retained evidence items: architectural core ${Math.round(evidence.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidence.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidence.priorityCoverage.supplemental * 100)}%).`
+        );
+      }
       if (result.organizedGraph) {
         const organizedComparison = compareArchitectureCandidates(moduleGraph, result.organizedGraph, scan);
         if (organizedComparison.accepted) finalGraph = result.organizedGraph;
         else {
-          annotations = annotations ? { ...annotations, clusters: [], groups: [], edgeLabels: [] } : null;
-          allowHierarchicalRefinement = false;
-          degraded.push(`Provider architecture organization was rejected because it regressed architecture contracts (${organizedComparison.reasons.join("; ")}); the deterministic architecture was retained.`);
+          throw new Error(`Provider architecture organization regressed architecture contracts: ${organizedComparison.reasons.join("; ")}`);
         }
       }
-      if (result.degraded) degraded.push(result.degraded);
     } catch (error) {
       if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Provider annotation failed (${error instanceof Error ? error.message : String(error)}); deterministic names and summaries were used instead.`);
+      throw new Error(`Architecture synthesis failed. ${error instanceof Error ? error.message : String(error)}`);
     }
+    await persistCheckpoint("architecture-designed");
   }
   assertNotCancelled();
 
@@ -260,69 +318,70 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   if (annotations) {
     const mergeComparison = compareArchitectureCandidates(finalGraph, preparedModuleGraph, scan);
     if (!mergeComparison.accepted) {
-      annotations = {
-        ...annotations,
-        clusters: annotations.clusters.map(({ mergeInto: _mergeInto, ...cluster }) => cluster)
-      };
-      preparedModuleGraph = prepareModuleGraphForEmission(finalGraph, annotations);
-      degraded.push(`Provider merge proposals were rejected because they regressed architecture contracts (${mergeComparison.reasons.join("; ")}).`);
+      throw new Error(`Provider merge proposals regressed architecture contracts: ${mergeComparison.reasons.join("; ")}`);
     }
   }
-  const titlesBeforeHierarchicalRefinement = new Map(preparedModuleGraph.clusters.map((cluster) => [cluster.id, cluster.title]));
-  if (callArchitectureProvider && annotations && allowHierarchicalRefinement) {
-    try {
-      const hierarchical = await requestHierarchicalAnnotations({
-        moduleGraph: preparedModuleGraph,
-        annotations,
-        callProvider: callArchitectureProvider,
-        assertNotCancelled,
-        beforeArea: (title, index, total) => emitProgress({
-          phase: "annotate",
-          label: `Refining deep graph details (${index + 1}/${total})`,
-          detail: title,
-          itemsDone: index,
-          itemsTotal: total
-        })
-      });
-      if (hierarchical.clusters.length) {
-        const clusters = new Map(annotations.clusters.map((cluster) => [cluster.id, cluster]));
-        for (const cluster of hierarchical.clusters) clusters.set(cluster.id, cluster);
-        annotations = { ...annotations, clusters: [...clusters.values()] };
+  if (!hasReached("hierarchy-refined")) {
+    titlesBeforeHierarchicalRefinement = new Map(preparedModuleGraph.clusters.map((cluster) => [cluster.id, cluster.title]));
+    if (callArchitectureProvider && annotations && allowHierarchicalRefinement) {
+      try {
+        const hierarchical = await requestHierarchicalAnnotations({
+          moduleGraph: preparedModuleGraph,
+          annotations,
+          callProvider: callArchitectureProvider,
+          assertNotCancelled,
+          beforeArea: (title, index, total) => emitProgress({
+            phase: "annotate",
+            label: `Refining deep graph details (${index + 1}/${total})`,
+            detail: title,
+            itemsDone: index,
+            itemsTotal: total
+          })
+        });
+        if (hierarchical.clusters.length) {
+          const clusters = new Map(annotations.clusters.map((cluster) => [cluster.id, cluster]));
+          for (const cluster of hierarchical.clusters) clusters.set(cluster.id, cluster);
+          annotations = { ...annotations, clusters: [...clusters.values()] };
+        }
+      } catch (error) {
+        if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
+        throw new Error(`Hierarchical synthesis failed. ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (hierarchical.degraded) degraded.push(hierarchical.degraded);
-    } catch (error) {
-      if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Hierarchical synthesis was unavailable (${error instanceof Error ? error.message : String(error)}); deterministic deep-node descriptions were retained.`);
     }
+    await persistCheckpoint("hierarchy-refined");
   }
   assertNotCancelled();
-  if (callArchitectureProvider && annotations && allowHierarchicalRefinement && preparedModuleGraph.edges.length) {
-    emitProgress({ phase: "annotate", label: "Labeling finalized graph relationships" });
-    try {
-      const annotationById = new Map(annotations.clusters.map((cluster) => [cluster.id, cluster]));
-      const graphWithFinalTitles: typeof preparedModuleGraph = {
-        ...preparedModuleGraph,
-        clusters: preparedModuleGraph.clusters.map((cluster) => ({ ...cluster, title: annotationById.get(cluster.id)?.title || cluster.title }))
-      };
-      const changedClusterIds = graphWithFinalTitles.clusters
-        .filter((cluster) => titlesBeforeHierarchicalRefinement.get(cluster.id) !== cluster.title)
-        .map((cluster) => cluster.id);
-      const finalized = await requestDerivedEdgeLabels({ moduleGraph: graphWithFinalTitles, existingLabels: annotations.edgeLabels, changedClusterIds, callProvider: callArchitectureProvider });
-      if (finalized.edgeLabels.length) {
-        const labels = new Map(annotations.edgeLabels.map((edge) => [`${edge.source} ${edge.target}`, edge]));
-        for (const edge of finalized.edgeLabels) labels.set(`${edge.source} ${edge.target}`, edge);
-        annotations = { ...annotations, edgeLabels: [...labels.values()] };
+  if (!hasReached("architecture-refined")) {
+    if (callArchitectureProvider && annotations && allowHierarchicalRefinement && preparedModuleGraph.edges.length) {
+      emitProgress({ phase: "annotate", label: "Labeling finalized graph relationships" });
+      try {
+        const annotationById = new Map(annotations.clusters.map((cluster) => [cluster.id, cluster]));
+        const graphWithFinalTitles: typeof preparedModuleGraph = {
+          ...preparedModuleGraph,
+          clusters: preparedModuleGraph.clusters.map((cluster) => ({ ...cluster, title: annotationById.get(cluster.id)?.title || cluster.title }))
+        };
+        const changedClusterIds = graphWithFinalTitles.clusters
+          .filter((cluster) => titlesBeforeHierarchicalRefinement.get(cluster.id) !== cluster.title)
+          .map((cluster) => cluster.id);
+        const finalized = await requestDerivedEdgeLabels({ moduleGraph: graphWithFinalTitles, existingLabels: annotations.edgeLabels, changedClusterIds, callProvider: callArchitectureProvider });
+        if (finalized.edgeLabels.length) {
+          const labels = new Map(annotations.edgeLabels.map((edge) => [`${edge.source} ${edge.target}`, edge]));
+          for (const edge of finalized.edgeLabels) labels.set(`${edge.source} ${edge.target}`, edge);
+          annotations = { ...annotations, edgeLabels: [...labels.values()] };
+        }
+      } catch (error) {
+        if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
+        throw new Error(`Finalized-edge labeling failed. ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (finalized.degraded) degraded.push(finalized.degraded);
-    } catch (error) {
-      if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Finalized-edge labeling was unavailable (${error instanceof Error ? error.message : String(error)}); evidence-based labels were retained.`);
     }
+    await persistCheckpoint("architecture-refined");
   }
   assertNotCancelled();
 
   emitProgress({ phase: "emit", label: "Compiling graph flows against repository evidence" });
-  let atlas = emitArchitectureAtlasOperations({
+  let atlas = hasReached("review-ready") && savedCheckpoint?.atlas
+    ? savedCheckpoint.atlas
+    : emitArchitectureAtlasOperations({
     baseFlowId: input.flowId,
     moduleGraph: finalGraph,
     annotations,
@@ -333,60 +392,75 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     preparedModuleGraph,
     lensPlans,
     expectLensPlans: Boolean(input.callProvider)
-  });
-  const failedCompiledLenses = atlas.lensDiagnostics.filter((diagnostic) => diagnostic.fallbackUsed);
-  if (callArchitectureProvider && failedCompiledLenses.length) {
-    const attemptedLensIds = failedCompiledLenses.map((diagnostic) => diagnostic.lensId);
-    try {
-      const repaired = await requestCompiledLensRepairs({
-        projectRoot: input.projectRoot,
-        moduleGraph: finalGraph,
-        scan,
-        parsed,
-        fileGraph,
-        inventory,
-        levels: input.levels,
-        detail: input.detail,
-        granularity: input.granularity,
-        codebaseHints: input.codebaseHints,
-        callProvider: callArchitectureProvider,
-        onProgress: (label, detail) => emitProgress({ phase: "emit", label, detail }),
-        lensPlans,
-        failures: failedCompiledLenses
-      });
-      lensPlans = repaired.lensPlans;
-      compiledLensRepair = {
-        requestedLensIds: repaired.requestedLensIds,
-        replacementLensIds: repaired.replacementLensIds,
-        validation: repaired.diagnostics
-      };
-      if (repaired.degraded) degraded.push(repaired.degraded);
-    } catch (error) {
-      if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Targeted compiled-lens repair was unavailable (${error instanceof Error ? error.message : String(error)}); failed lenses use explicit deterministic fallbacks.`);
-    }
-    atlas = emitArchitectureAtlasOperations({
-      baseFlowId: input.flowId,
-      moduleGraph: finalGraph,
-      annotations,
-      projectName: path.basename(input.projectRoot),
-      codebaseHints: input.codebaseHints,
-      checkedAt: new Date().toISOString(),
-      globalLimitations: structuralFallbackLimitation ? [structuralFallbackLimitation] : [],
-      preparedModuleGraph,
-      lensPlans,
-      expectLensPlans: true,
-      repairAttemptedLensIds: attemptedLensIds
     });
+  let failedCompiledLenses = atlas.lensDiagnostics.filter((diagnostic) => diagnostic.publicationBlocked);
+  if (!hasReached("review-ready") && callArchitectureProvider && failedCompiledLenses.length) {
+    const failures: string[] = [];
+    for (let retry = 1; retry <= 3 && failedCompiledLenses.length; retry += 1) {
+      const attemptedLensIds = failedCompiledLenses.map((diagnostic) => diagnostic.lensId);
+      try {
+        const repaired = await requestCompiledLensRepairs({
+          projectRoot: input.projectRoot,
+          moduleGraph: finalGraph,
+          scan,
+          parsed,
+          fileGraph,
+          inventory,
+          levels: input.levels,
+          detail: input.detail,
+          granularity: input.granularity,
+          codebaseHints: input.codebaseHints,
+          provider: input.provider,
+          callProvider: callArchitectureProvider,
+          onProgress: (label, detail) => emitProgress({
+            phase: "emit",
+            label: `${label} (${retry}/3)`,
+            detail
+          }),
+          lensPlans,
+          failures: failedCompiledLenses
+        });
+        lensPlans = repaired.lensPlans;
+        compiledLensRepair = {
+          requestedLensIds: repaired.requestedLensIds,
+          replacementLensIds: repaired.replacementLensIds,
+          validation: repaired.diagnostics
+        };
+      } catch (error) {
+        if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
+        failures.push(`Retry ${retry}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      atlas = emitArchitectureAtlasOperations({
+        baseFlowId: input.flowId,
+        moduleGraph: finalGraph,
+        annotations,
+        projectName: path.basename(input.projectRoot),
+        codebaseHints: input.codebaseHints,
+        checkedAt: new Date().toISOString(),
+        globalLimitations: [],
+        preparedModuleGraph,
+        lensPlans,
+        expectLensPlans: true,
+        repairAttemptedLensIds: attemptedLensIds
+      });
+      failedCompiledLenses = atlas.lensDiagnostics.filter((diagnostic) => diagnostic.publicationBlocked);
+    }
+    if (failedCompiledLenses.length) {
+      throw new Error(`Architecture lens compilation failed after three full-quality retries. ${[
+        ...failures,
+        ...failedCompiledLenses.map((diagnostic) => `${diagnostic.lensId}: ${diagnostic.issues.join("; ")}`)
+      ].join(" ")}`);
+    }
   }
   lensCompilation = atlas.lensDiagnostics;
-  for (const diagnostic of lensCompilation.filter((item) => item.fallbackUsed)) {
-    degraded.push(`${diagnostic.lensId} lens used an explicit deterministic fallback after compilation${diagnostic.repairAttempted ? " and one targeted repair" : ""}: ${diagnostic.issues.join("; ")}.`);
-  }
+  if (lensCompilation.some((item) => item.publicationBlocked)) throw new Error("Architecture lens compilation remained blocked after retries.");
   let operations = enforceSemanticTruthOnAtlasOperations(atlas.operations, finalGraph);
+  const preReviewQuality = enforceFinalImportQuality(operations);
+  operations = preReviewQuality.operations;
   // The generated atlas must already be internally sound. Reviewer retries are for
   // proposed improvements, never for repairing an invalid starting graph.
   validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
+  if (!hasReached("review-ready")) await persistCheckpoint("review-ready", atlas);
   let review: ImportReviewLedger | undefined;
   if (input.callProvider && input.reviewEnabled !== false) {
     try {
@@ -401,17 +475,40 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         onProgress: emitProgress,
         shouldCancel,
         persistLedger: input.persistKnowledgeSnapshot,
-        maxUnits: input.reviewMaxUnits
+        maxUnits: input.reviewMaxUnits,
+        validateCandidateOperations: async (candidate, context) => {
+          const semanticallyHardened = enforceSemanticTruthOnAtlasOperations(candidate, finalGraph);
+          const semanticConflicts = describeOperationPresentationDifferences(candidate, semanticallyHardened);
+          if (semanticConflicts.length) {
+            throw new Error(`Semantic safeguards require a corrected patch: ${semanticConflicts.slice(0, 6).join("; ")}.`);
+          }
+          const candidateQuality = enforceFinalImportQuality(semanticallyHardened);
+          const presentationConflicts = describeOperationPresentationDifferences(semanticallyHardened, candidateQuality.operations);
+          if (presentationConflicts.length) {
+            throw new Error(`Presentation safeguards require a corrected patch: ${presentationConflicts.slice(0, 6).join("; ")}.`);
+          }
+          if (context.kind === "perspective") {
+            const blocking = evaluateHumanFlowQuality(candidate)
+              .filter((issue) => issue.flowId === context.flowId && issue.severity === "blocking");
+            if (blocking.length) {
+              throw new Error(`The proposed review patch does not yet make this flow publishable: ${blocking.map((issue) => issue.message).join("; ")}.`);
+            }
+          }
+        }
       });
-      operations = enforceSemanticTruthOnAtlasOperations(reviewed.operations, finalGraph);
+      if (reviewed.ledger.status !== "complete") {
+        throw new Error(`Selected architecture review did not complete safely (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} partitions).`);
+      }
+      operations = reviewed.operations;
       review = reviewed.ledger;
-      if (review.status === "partial") degraded.push(...review.limitations);
     } catch (error) {
       if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
-      degraded.push(`Agentic architecture review was unavailable (${error instanceof Error ? error.message : String(error)}); the validated pre-review atlas was retained.`);
+      throw new Error(`Agentic architecture review failed. ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const safeguards = semanticTruthSafeguardsForOperations(operations);
+  validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
+  assertHumanFlowQuality(operations);
+  const safeguards = [...semanticTruthSafeguardsForOperations(operations), ...preReviewQuality.safeguards];
   if (input.persistKnowledgeSnapshot) {
     const evidenceWrite = rememberGraphEvidenceForFlows(
       input.projectRoot,
@@ -444,7 +541,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     phaseTimings.push({ phase: activePhase.phase, label: activePhase.label, startedAt: activePhase.startedAt, completedAt: new Date(now).toISOString(), durationMs: now - activePhase.startedAtMs });
     activePhase = undefined;
   }
-  const quality = evaluateImportQuality(finalGraph, scan);
+  const quality = evaluateImportQuality(finalGraph, scan, operations);
   if (input.persistKnowledgeSnapshot) {
     const completedAtMs = Date.now();
     const completedAt = new Date(completedAtMs).toISOString();
@@ -466,6 +563,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       },
       phases: phaseTimings,
       architectureProvider: {
+        synthesisStatus: architectureSynthesisStatus,
         calls: architectureProviderCalls,
         validation: architectureValidation,
         lensCompilation,
@@ -481,6 +579,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         proposedEdits: review.proposedEdits,
         appliedEdits: review.appliedEdits,
         rejectedBatches: review.rejectedBatches,
+        rejectedBatchReasons: review.rejectedBatchReasons,
         reviewedSubjects: review.reviewedSubjectIds.length,
         totalSubjects: review.totalSubjects,
         reviewedSourceFiles: review.reviewedSourceFiles.length,
@@ -503,6 +602,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
           proposedEdits: unit.proposedEdits,
           appliedEdits: unit.appliedEdits,
           appliedChanges: unit.appliedChanges,
+          rejectedBatches: unit.rejectedBatches,
           findings: unit.findings,
           unresolved: unit.unresolved
         }))
@@ -535,6 +635,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       semanticEnabled: input.semanticEnabled ?? false
     }
   };
+  await persistCheckpoint("complete", atlas, operations);
 
   return {
     operations,
@@ -555,6 +656,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       phaseTimings,
       provenance,
       architectureProvider: {
+        synthesisStatus: architectureSynthesisStatus,
         calls: architectureProviderCalls,
         validation: architectureValidation,
         lensCompilation,

@@ -26,7 +26,12 @@ describe("import completion summary", () => {
           "runtime-part-1: Edge verification remains unresolved despite clear source evidence. This is likely a false negative in the static resolver.",
           "journey-part-1: No source-supplied evidence suggests a missing conceptual step or code subject. The existing inferred edges suffice.",
           "global-consistency: provider review could not produce a valid safe patch (Citation path was not included in raw source supplied to this review partition.)"
-        ]
+        ],
+        rejectedBatchReasons: [{
+          unitId: "data-part-1",
+          attempt: 2,
+          reasons: ["The proposed patch left the data lineage disconnected."]
+        }]
       }
     });
 
@@ -37,7 +42,8 @@ describe("import completion summary", () => {
       "3 source files use languages without a native parser; hierarchy and generic literals are covered structurally, while symbol and call fidelity is lower.",
       "runtime-part-1: Edge verification remains unresolved despite clear source evidence. This is likely a false negative in the static resolver."
     ]);
-    expect(sections.rejectedReviewSuggestions).toHaveLength(3);
+    expect(sections.rejectedReviewSuggestions).toHaveLength(4);
+    expect(sections.rejectedReviewSuggestions.join(" ")).toContain("data-part-1, attempt 2");
     expect(sections.informationalNotes).toHaveLength(2);
     expect(Object.values(sections).flat().join(" ")).not.toContain("No source-supplied evidence suggests");
     expect(countActionableReviewConcerns([
@@ -91,6 +97,8 @@ describe("import completion summary", () => {
       cycleCount: 0,
       architectureFitnessScore: 100,
       architectureCriticalIssues: 0,
+      humanUsefulnessScore: 100,
+      humanUsefulnessIssues: [],
       warnings: []
     };
     const common = {
@@ -102,12 +110,21 @@ describe("import completion summary", () => {
     };
     const light = estimateImportAccuracy({ ...common, reviewEffort: "light" });
     const deep = estimateImportAccuracy({ ...common, reviewEffort: "deep" });
+    const recovered = estimateImportAccuracy({ ...common, reviewEffort: "deep", architectureSynthesisStatus: "recovered" });
+    const topologyFallback = estimateImportAccuracy({ ...common, reviewEffort: "deep", architectureSynthesisStatus: "topology-fallback" });
 
     expect(light).toMatchObject({ score: 85, label: "Good" });
     expect(deep.score).toBeGreaterThan(light.score);
+    expect(recovered).toMatchObject({ score: 55, label: "Limited" });
+    expect(recovered.explanation).toContain("legacy degraded recovery");
+    expect(topologyFallback).toMatchObject({ score: 55, label: "Limited" });
+    expect(topologyFallback.explanation).toContain("not the quality of a provider-authored system design");
+    expect(topologyFallback.recommendation).toContain("Rerun architecture synthesis");
+    expect(topologyFallback.factors).toContainEqual({ label: "Architecture synthesis", value: "Code-topology fallback" });
     expect(deep.explanation).toContain("not a guarantee");
     expect(light.recommendation).toContain("verify critical implementation details");
     expect(light.factors).toContainEqual({ label: "Review depth ceiling", value: "Light · 85% max" });
+    expect(light.factors).toContainEqual({ label: "Human diagram usefulness", value: "100%" });
   });
 
   it("reserves the attention state for unrecovered failures", () => {

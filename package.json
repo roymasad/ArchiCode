@@ -1,8 +1,9 @@
 {
   "name": "archicode",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "A local visual-first Electron harness for designing and evolving apps with node-based LLM workflows.",
   "author": "Roy Massaad",
+  "homepage": "https://archicode.pixel-hat.com/",
   "license": "AGPL-3.0-only",
   "main": "out/main/index.js",
   "type": "module",
@@ -20,6 +21,7 @@
     "dist:mac": "npm run icons && npm run build && electron-builder --mac",
     "dist:win": "npm run icons && npm run build && electron-builder --win",
     "dist:store": "npm run icons && npm run build && electron-builder --win appx --x64",
+    "dist:linux": "npm run icons && npm run build && electron-builder --linux AppImage deb --x64",
     "preview": "electron-vite preview",
     "test": "vitest run",
     "test:live:deepseek": "vitest run --config vitest.live.config.ts",
@@ -97,7 +99,10 @@
       "displayName": "ArchiCode"
     },
     "linux": {
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "category": "Development",
+      "synopsis": "Visual, graph-native software engineering with AI agents.",
+      "maintainer": "Roy Massaad"
     },
     "nsis": {
       "oneClick": false,

@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { CodebaseMappingGranularity } from "../../shared/schema";
-import type { ContentInventory } from "./inventory";
+import { rankArchitectureInteractions, type ContentInventory } from "./inventory";
 import type {
   CodebaseImportDetail,
   CodebaseImportLevels,
@@ -12,6 +12,7 @@ import type {
   RepoScan
 } from "./types";
 import { enrichModuleGraph } from "./insights";
+import { buildObservedArchitectureEvidence } from "./architectureEvidence";
 import { rankClusterSymbolRefs } from "./symbolRanking";
 
 // Only plural/workspace-style roots are assumed to contain independently useful
@@ -321,12 +322,12 @@ export function buildModuleGraph(input: {
     symbols: clusterSymbols(cluster.files),
     symbolRefs: clusterSymbolRefs(cluster.files),
     routes: [...new Set(cluster.files.flatMap((file) => routesByFile.get(file) ?? []))].slice(0, 20),
-    interactions: cluster.files.flatMap((file) => interactionsByFile.get(file) ?? []).slice(0, 30)
+    interactions: rankArchitectureInteractions(cluster.files.flatMap((file) => interactionsByFile.get(file) ?? [])).slice(0, 30)
   }));
 
   appendCatalogClusters(moduleClusters, input.inventory, levelCount);
   const edges = aggregateEdges(moduleClusters, fileGraph);
-  return enrichModuleGraph({
+  const graph: ModuleGraph = {
     clusters: moduleClusters,
     edges,
     levels,
@@ -334,7 +335,15 @@ export function buildModuleGraph(input: {
     entrypoints: input.inventory?.entrypoints ?? [],
     semanticLinks: input.semanticLinks ?? [],
     behavioralContracts: input.inventory?.behavioralContracts ?? []
-  }, scan);
+  };
+  graph.architectureEvidence = buildObservedArchitectureEvidence({
+    graph,
+    parsed,
+    fileGraph,
+    inventory: input.inventory,
+    scan
+  });
+  return enrichModuleGraph(graph, scan);
 }
 
 /** Deterministic catalog placement: a catalog cluster under the owner of its source file, items one tier deeper when room allows. */

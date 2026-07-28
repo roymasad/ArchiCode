@@ -251,11 +251,13 @@ describe("renderer UI system", () => {
 
   it("starts codebase imports with the recommended mapping defaults", () => {
     const wizard = readFileSync(resolve(repoRoot, "src/renderer/src/components/CodebaseOnboardingWizard.tsx"), "utf8");
+    const onboardingState = readFileSync(resolve(repoRoot, "src/renderer/src/store/codebaseOnboardingState.ts"), "utf8");
 
-    expect(wizard).toContain('useState<CodebaseOnboardingLevel>("2")');
-    expect(wizard).toContain('useState<CodebaseOnboardingDetail>("balanced")');
-    expect(wizard).toContain('useState<CodebaseOnboardingReviewEffort>("balanced")');
-    expect(wizard).toContain('useState<CodebaseOnboardingGranularity>("module")');
+    expect(wizard).toContain("useState<CodebaseOnboardingSelections>(defaultCodebaseOnboardingSelections)");
+    expect(onboardingState).toContain('levels: "2"');
+    expect(onboardingState).toContain('detail: "balanced"');
+    expect(onboardingState).toContain('reviewEffort: "balanced"');
+    expect(onboardingState).toContain('granularity: "module"');
   });
 
   it("shows local semantic cache context in the node Advanced tab", () => {
@@ -877,6 +879,7 @@ describe("renderer UI system", () => {
     expect(toolbar).toContain('{ phase: "review", label: t("Build/runtime review") }');
     expect(toolbar).toContain('{ phase: "verifying", label: t("Verification") }');
     expect(toolbar).toContain('{ phase: "summarizing", label: t("Context summary") }');
+    expect(toolbar).toContain('{ phase: "importing", label: t("Architecture import") }');
     expect(toolbar).toContain("llm-profile-group-grid");
     expect(toolbar).toContain("llm-profile-card-help");
     expect(toolbar).toContain("<HelpCircle size={14}");
@@ -1725,6 +1728,7 @@ describe("renderer UI system", () => {
     const panel = readResearchPanelSource();
     const preload = readFileSync(resolve(repoRoot, "src/preload/index.ts"), "utf8");
     const main = readFileSync(resolve(repoRoot, "src/main/index.ts"), "utf8");
+    const persistence = readFileSync(resolve(repoRoot, "src/main/storage/persistence.ts"), "utf8");
     const providers = readFileSync(resolve(repoRoot, "src/main/providers.ts"), "utf8");
     const research = readFileSync(resolve(repoRoot, "src/main/research.ts"), "utf8")
       + readFileSync(resolve(repoRoot, "src/main/research/contextAssembly.ts"), "utf8")
@@ -1736,7 +1740,7 @@ describe("renderer UI system", () => {
     expect(preload).toContain("archicode:open-project-path");
     expect(main).toContain("resolveProjectLocalPath");
     expect(main).toContain("shell.showItemInFolder");
-    expect(main).toContain("Path is outside the project folder.");
+    expect(persistence).toContain("Path is outside the project folder.");
     expect(providers).toContain("archicode://project-file/src/main/index.ts");
     expect(research).toContain("projectFileLinks");
     expect(research).toContain("archicode://project-file/{projectRelativePath}");

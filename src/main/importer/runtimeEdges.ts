@@ -90,6 +90,15 @@ export function addHighConfidenceRuntimeEdges(graph: FileDependencyGraph, invent
     }
   }
 
+  for (const publisher of inventory.interactions.filter((item) => item.kind === "message-publish")) {
+    for (const consumer of inventory.interactions.filter((item) => item.kind === "message-consume")) {
+      if (publisher.target !== consumer.target) continue;
+      const before = graph.edges.length;
+      addRuntimeEdge(graph, edgeByKey, publisher, consumer, "event", `event:${publisher.target}`);
+      if (graph.edges.length > before) added += 1;
+    }
+  }
+
   const urlByFactory = new Map(inventory.interactions.filter((item) => item.kind === "http-url" && item.reference).map((item) => [item.reference as string, item.target]));
   const calls = inventory.interactions.filter((item) => item.kind === "http-call").map((item) => {
     if (!item.target.startsWith("@uri:")) return item;

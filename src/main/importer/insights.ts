@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { FileRole, GraphProjection, ModuleCluster, ModuleGraph, RepoScan } from "./types";
 import { clusterHasDurablePersistenceEvidence } from "./semanticTruth";
+import { withArchitectureFindings } from "./architectureEvidence";
 
 function isSystemEntrypoint(file: string, cluster: ModuleCluster): boolean {
   const basename = path.posix.basename(file).toLowerCase();
@@ -11,7 +12,7 @@ function isSystemEntrypoint(file: string, cluster: ModuleCluster): boolean {
 }
 
 function isArchitecturalBoundaryInteraction(interaction: NonNullable<ModuleCluster["interactions"]>[number]): boolean {
-  if (!["http-route", "http-call", "http-url", "ipc-handle", "ipc-send", "platform-host"].includes(interaction.kind)) return false;
+  if (!["http-route", "http-call", "http-url", "ipc-handle", "ipc-send", "platform-host", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"].includes(interaction.kind)) return false;
   // Framework development helpers are observable network calls, but they are
   // not a product process/trust boundary and should not displace one.
   return !/(?:^|\/)(?:__|@vite)|open-in-editor/i.test(interaction.target);
@@ -301,6 +302,7 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     clusters,
     insights: { stronglyConnectedComponents: cycles, dependencyCommunities: communities, hubs, boundaryEdges, repositoryBoundaries: boundaries, roleCounts }
   };
+  const evidenceGraph = withArchitectureFindings(withMetrics);
   const rootsContainingEntrypoints = new Set(clusters.filter((cluster) => cluster.tier === 1
     && cluster.files.some((file) => entrypoints.has(file)))
     .map((cluster) => cluster.id));
@@ -311,6 +313,10 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       || ["production", "migration", "mixed"].includes(cluster.role ?? "mixed")
       || (cluster.languages.length > 0 && !["test", "fixture", "generated", "docs", "tooling"].includes(cluster.role ?? "mixed"))))
     .map((cluster) => cluster.id);
+  const externalBoundaryClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
+    .filter((subject) => ["external-system", "data-store", "message-broker"].includes(subject.kind))
+    .flatMap((subject) => subject.relatedClusterIds)
+    .filter((clusterId) => clusters.find((cluster) => cluster.id === clusterId)?.tier === 1));
   // System Context is a process/trust/deployable boundary view, not a duplicate
   // of every top-level functional area. When a provider emits many roots, retain
   // the roots with entrypoints and observed runtime contracts, then use
@@ -322,6 +328,7 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     return (cluster.files.some((file) => entrypoints.has(file) && isSystemEntrypoint(file, cluster)) ? 1_000 : 0)
       + (interactions.some((interaction) => ["http-route", "ipc-handle", "platform-host"].includes(interaction.kind)) ? 800 : 0)
       + (interactions.some((interaction) => ["http-call", "http-url", "ipc-send"].includes(interaction.kind)) ? 650 : 0)
+      + (externalBoundaryClusterIds.has(clusterId) ? 700 : 0)
       + Math.round((cluster.metrics?.centrality ?? 0) * 100)
       + (cluster.role === "production" ? 25 : 0);
   };
@@ -331,9 +338,12 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
   const evidencedSystemBoundaries = systemPool.filter((clusterId) => {
     const cluster = byId.get(clusterId);
     return Boolean(cluster && (cluster.files.some((file) => entrypoints.has(file) && isSystemEntrypoint(file, cluster))
-      || cluster.interactions?.some(isArchitecturalBoundaryInteraction)));
+      || cluster.interactions?.some(isArchitecturalBoundaryInteraction)
+      || externalBoundaryClusterIds.has(clusterId)));
   });
-  const systemCandidates = evidencedSystemBoundaries.length >= 2
+  const hasObservedExternalBoundaries = (evidenceGraph.architectureEvidence?.subjects ?? [])
+    .some((subject) => ["external-system", "data-store", "message-broker"].includes(subject.kind));
+  const systemCandidates = evidencedSystemBoundaries.length >= 2 || (evidencedSystemBoundaries.length >= 1 && hasObservedExternalBoundaries)
     ? evidencedSystemBoundaries
     : [...new Set([...evidencedSystemBoundaries, ...systemPool, ...tierOne])];
   const system = systemCandidates
@@ -367,11 +377,13 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       && !["asset", "generated", "fixture", "docs"].includes(cluster.role ?? "mixed"))
     .map((cluster) => cluster.id);
   const runtimeRelations = new Set(["calls", "runtime-load", "ipc", "http", "hosts", "shared-data"]);
+  const runtimeInteractionKinds = new Set(["http-call", "http-url", "http-route", "ipc-handle", "ipc-send", "platform-host", "shared-write", "shared-read", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"]);
   const runtimeSeeds = deepestMatches(new Set(clusters
     .filter((cluster) => hasRoleForArchitecture(cluster)
       && (cluster.files.some((file) => entrypoints.has(file))
         || Boolean(cluster.routes?.length)
-        || Boolean(cluster.interactions?.some((interaction) => interaction.kind !== "event-publish" && interaction.kind !== "event-subscribe"))))
+        || Boolean(cluster.interactions?.some((interaction) => runtimeInteractionKinds.has(interaction.kind)))
+        || externalBoundaryClusterIds.has(rootFor(cluster))))
     .map((cluster) => cluster.id)), clusters);
   for (const edge of graph.edges) {
     if ((edge.relationKinds ?? []).some((kind) => runtimeRelations.has(kind)) || (edge.kinds ?? []).includes("dynamic")) {
@@ -394,8 +406,11 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
   // Deliberately avoid generic terms such as "data" and "model". They routinely tag
   // static media, view models, and test data as persistence architecture.
   const dataPattern = /(?:^|[\/_\-.])(db|database|storage|stores?|state|repositories|persistence|entities|schemas?|migrations?|cache)(?:[\/_\-.]|$)|\b(database|storage|repository|persistence|schema|migration|sqlite|postgres|mysql|mongodb?|redis|prisma|sequelize|typeorm|coredata|firestore|dynamodb|realm|pinia|redux|mobx)\b/i;
+  const observedDataClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
+    .filter((subject) => subject.kind === "data-store")
+    .flatMap((subject) => subject.relatedClusterIds));
   const dataSeeds = deepestMatches(new Set(clusters
-    .filter((cluster) => hasRoleForArchitecture(cluster) && (cluster.role === "migration" || dataPattern.test(clusterSearchText(cluster))))
+    .filter((cluster) => hasRoleForArchitecture(cluster) && (cluster.role === "migration" || dataPattern.test(clusterSearchText(cluster)) || observedDataClusterIds.has(cluster.id)))
     .map((cluster) => cluster.id)), clusters);
   const durableDataSeeds = new Set([...dataSeeds].filter((clusterId) => {
     const cluster = byId.get(clusterId);
@@ -410,17 +425,88 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     (dataSeeds.has(edge.source) || dataSeeds.has(edge.target)) && meaningfulDataEdge(edge)
   );
   const infrastructurePattern = /(?:^|[\/_\-.])(infra|infrastructure|deploy|deployment|docker|kubernetes|k8s|helm|terraform|pulumi|cloudformation|serverless|wrangler|cloudflare|nginx|gateway|ci|cd)(?:[\/_\-.]|$)|\b(aws|azure|gcp|firebase|vercel|netlify|load.?balancer)\b/i;
+  const observedInfrastructureClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
+    .filter((subject) => ["cloud", "observability", "message broker"].includes(subject.properties?.Category ?? ""))
+    .flatMap((subject) => subject.relatedClusterIds));
   const infrastructureSeeds = deepestMatches(new Set(clusters
     .filter((cluster) => !["test", "fixture", "generated", "asset", "docs"].includes(cluster.role ?? "mixed")
-      && infrastructurePattern.test(clusterSearchText(cluster)))
+      && (infrastructurePattern.test(clusterSearchText(cluster)) || observedInfrastructureClusterIds.has(cluster.id)))
     .map((cluster) => cluster.id)), clusters);
   const infrastructure = connectedArchitectureSubjects(infrastructureSeeds, withMetrics, clusters, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target));
-  const health = [...new Set([...cyclicIds, ...hubs])];
+  const architectureEvidence = evidenceGraph.architectureEvidence ?? { subjects: [], relationships: [] };
+  const findingClusterIds = architectureEvidence.subjects
+    .filter((subject) => subject.kind === "architecture-finding")
+    .flatMap((subject) => subject.relatedClusterIds);
+  const health = [...new Set(findingClusterIds.length ? findingClusterIds : [...cyclicIds, ...hubs])].slice(0, 18);
+  const tierOneIds = new Set(clusters.filter((cluster) => cluster.tier === 1).map((cluster) => cluster.id));
+  const traceSeeds = architectureEvidence.subjects
+    .filter((subject) => subject.kind === "runtime-entrypoint" || subject.kind === "public-interface")
+    .map((subject) => ({
+      subject,
+      clusterId: subject.relatedClusterIds.find((clusterId) => tierOneIds.has(clusterId))
+    }))
+    .filter((item): item is { subject: typeof item.subject; clusterId: string } => Boolean(item.clusterId))
+    .slice(0, 6);
+  const traceRelationKinds = new Set(["calls", "runtime-load", "ipc", "http", "hosts", "event", "shared-data"]);
+  const traceClusterIds = new Set<string>();
+  const tracePairKeys = new Set<string>();
+  for (const seed of traceSeeds) {
+    const pending: Array<{ clusterId: string; depth: number }> = [{ clusterId: seed.clusterId, depth: 0 }];
+    const visited = new Set<string>();
+    while (pending.length && visited.size < 7) {
+      const current = pending.shift() as { clusterId: string; depth: number };
+      if (visited.has(current.clusterId)) continue;
+      visited.add(current.clusterId);
+      traceClusterIds.add(current.clusterId);
+      if (current.depth >= 3) continue;
+      const nextEdges = evidenceGraph.edges
+        .filter((edge) => edge.source === current.clusterId
+          && tierOneIds.has(edge.target)
+          && ((edge.relationKinds ?? []).some((kind) => traceRelationKinds.has(kind)) || (edge.kinds ?? []).includes("dynamic")))
+        .sort((left, right) => (right.occurrences ?? right.importCount) - (left.occurrences ?? left.importCount))
+        .slice(0, 3);
+      for (const edge of nextEdges) {
+        tracePairKeys.add(`${edge.source}\u0000${edge.target}`);
+        pending.push({ clusterId: edge.target, depth: current.depth + 1 });
+      }
+    }
+  }
+  const tracePairs = [...tracePairKeys].map((key) => {
+    const [source, target] = key.split("\u0000");
+    return { source, target };
+  });
+  const traceSubjectIds = new Set(traceSeeds
+    .filter((seed) => traceClusterIds.has(seed.clusterId))
+    .map((seed) => seed.subject.id));
+  for (const subject of architectureEvidence.subjects) {
+    if (!["external-system", "data-store", "message-broker", "message-channel"].includes(subject.kind)) continue;
+    if (subject.relatedClusterIds.some((clusterId) => traceClusterIds.has(clusterId))) traceSubjectIds.add(subject.id);
+  }
+  const evidenceSelection = (
+    clusterIds: string[],
+    subjectPredicate: (subject: (typeof architectureEvidence.subjects)[number]) => boolean
+  ): { evidenceSubjectIds: string[]; evidenceRelationshipIds: string[] } => {
+    const selectedClusters = new Set(clusterIds);
+    const evidenceSubjectIds = architectureEvidence.subjects
+      .filter((subject) => subjectPredicate(subject) && subject.relatedClusterIds.some((clusterId) => selectedClusters.has(clusterId)))
+      .sort((left, right) => right.confidence - left.confidence || right.evidence.length - left.evidence.length || left.id.localeCompare(right.id))
+      .slice(0, 12)
+      .map((subject) => subject.id);
+    const selectedSubjects = new Set(evidenceSubjectIds);
+    const evidenceRelationshipIds = architectureEvidence.relationships
+      .filter((relationship) => {
+        const sourceSelected = selectedSubjects.has(relationship.source) || selectedClusters.has(relationship.source);
+        const targetSelected = selectedSubjects.has(relationship.target) || selectedClusters.has(relationship.target);
+        return sourceSelected && targetSelected;
+      })
+      .map((relationship) => relationship.id);
+    return { evidenceSubjectIds, evidenceRelationshipIds };
+  };
   const projections = [
-    projection("system", "System Context", "What are the major systems and boundaries?", "Top-level process, trust, deployable, and repository boundaries; internal functional areas remain in their dedicated lenses.", ["entrypoints", "runtime and trust boundaries", "repository manifests", "top-level hierarchy"], "high", system, withMetrics),
-    projection("functional", "Product Capabilities", "What does the product do, and where are those responsibilities owned?", "Production responsibilities with support-only material de-emphasized.", ["production file roles", "functional clustering", "symbols", "source-observed behavioral contracts"], "medium", functional, withMetrics),
-    ...(userJourney.length ? [projection("user-journey", "User Journeys & UX", "How do user-facing routes and interactions traverse the system?", "Route- and UI-bearing components with their direct production collaborators. This is code-observed interaction structure, not a claimed product specification.", ["routes", "UI symbols and paths", "direct dependencies", "ordered source-observed behavioral contracts"], "exploratory", userJourney, withMetrics)] : []),
-    ...(runtime.length ? [projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints and evidence-bearing runtime relationships such as calls, dynamic loads, IPC, HTTP, and platform hosting.", ["entrypoints", "runtime relation kinds", "routes and interactions"], "medium", runtime, withMetrics, (edge) => (edge.relationKinds ?? []).some((kind) => runtimeRelations.has(kind)) || (edge.kinds ?? []).includes("dynamic"))] : []),
+    projection("system", "System Context", "What are the major systems and boundaries?", "Top-level process, trust, deployable, and external boundaries; internal functional areas remain in their dedicated lenses.", ["entrypoints", "runtime and trust boundaries", "external service evidence", "repository manifests"], "high", system, evidenceGraph),
+    projection("functional", "Product Capabilities", "What does the product expose or enable, and where are those responsibilities owned?", "User, API, CLI, and library-facing capabilities grounded in observable interfaces and source behavior.", ["public routes and entrypoints", "exported public surface", "production responsibilities", "source-observed behavioral contracts"], "medium", functional, evidenceGraph),
+    ...(userJourney.length ? [projection("user-journey", "User Journeys & UX", "How do user-facing routes and interactions traverse the system?", "Route- and UI-bearing components with their direct production collaborators. This is code-observed interaction structure, not a claimed product specification.", ["routes", "UI symbols and paths", "direct dependencies", "ordered source-observed behavioral contracts"], "exploratory", userJourney, evidenceGraph)] : []),
+    ...(runtime.length ? [projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints, public runtime contracts, external services, and evidence-bearing communication relationships.", ["entrypoints", "runtime relation kinds", "public routes", "external SDK and endpoint evidence"], "medium", runtime, evidenceGraph, (edge) => (edge.relationKinds ?? []).some((kind) => runtimeRelations.has(kind)) || (edge.kinds ?? []).includes("dynamic"))] : []),
     ...(data.length ? [projection(
       "data",
       hasDurableData ? "Data Ownership & Persistence" : "Data Ownership & Runtime State",
@@ -433,13 +519,36 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
         : ["application-state signals", "named data operations", "no durable persistence sink observed"],
       "medium",
       data,
-      withMetrics,
+      evidenceGraph,
       (edge) => (dataSeeds.has(edge.source) || dataSeeds.has(edge.target)) && meaningfulDataEdge(edge)
     )] : []),
-    ...(infrastructure.length ? [projection("infrastructure", "Cloud & Infrastructure", "How is the system deployed, hosted, and connected to managed infrastructure?", "Deployment, cloud, container, gateway, and delivery components detected in the repository.", ["infrastructure paths and symbols", "cloud dependencies", "deployment configuration"], "medium", infrastructure, withMetrics, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target))] : []),
-    projection("code", "Modules & Components", "How is the implementation decomposed?", "Top-level implementation areas with module/component drill-downs and their static dependencies.", ["hierarchical file membership", "symbols", "static imports"], "high", code, withMetrics),
-    projection("dependency-health", "Dependency Health", "Where are coupling, hubs, and cycles likely to make change risky?", "High-coupling hubs and cyclic dependency groups; an engineering risk lens, not a defect claim.", ["dependency centrality", "strongly connected components"], "high", health, withMetrics)
+    ...(infrastructure.length ? [projection("infrastructure", "Cloud & Infrastructure", "How is the system deployed, hosted, and connected to managed infrastructure?", "Deployment, cloud, container, gateway, delivery, and managed external-service evidence detected in the repository.", ["infrastructure paths and symbols", "cloud SDK usage", "deployment configuration"], "medium", infrastructure, evidenceGraph, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target))] : []),
+    ...(tracePairs.length ? [projection("execution-traces", "Entrypoint & Request Traces", "Where does observed execution travel after entering the system?", "Bounded call/runtime paths from source-observed entrypoints and routes. Import-only reachability is deliberately excluded.", ["entrypoints and routes", "resolved calls", "runtime contracts", "maximum three architecture hops"], "high", [...traceClusterIds], evidenceGraph, (edge) => tracePairKeys.has(`${edge.source}\u0000${edge.target}`))] : []),
+    projection("code", "Modules & Components", "How is the implementation decomposed?", "Top-level implementation areas with module/component drill-downs and their static dependencies.", ["hierarchical file membership", "symbols", "static imports"], "high", code, evidenceGraph),
+    projection("dependency-health", "Dependency Health", "Where are coupling, hubs, and cycles likely to make change risky?", "Named, evidence-backed dependency cycles and high-coupling hotspots connected to the affected implementation areas.", ["dependency centrality", "strongly connected components", "source-located import evidence"], "high", health, evidenceGraph)
   ];
+  Object.assign(projections.find((item) => item.id === "system") ?? {}, evidenceSelection(system, (subject) =>
+    ["external-system", "data-store", "message-broker", "actor"].includes(subject.kind)
+  ));
+  Object.assign(projections.find((item) => item.id === "functional") ?? {}, evidenceSelection(functional, (subject) =>
+    subject.kind === "public-interface" || subject.kind === "runtime-entrypoint"
+  ));
+  Object.assign(projections.find((item) => item.id === "runtime") ?? {}, evidenceSelection(runtime, (subject) =>
+    ["external-system", "message-broker", "message-channel", "runtime-entrypoint", "public-interface"].includes(subject.kind)
+      || (subject.kind === "data-store" && subject.properties?.Category !== "data entity")
+  ));
+  Object.assign(projections.find((item) => item.id === "data") ?? {}, evidenceSelection(data, (subject) =>
+    subject.kind === "data-store"
+  ));
+  Object.assign(projections.find((item) => item.id === "infrastructure") ?? {}, evidenceSelection(infrastructure, (subject) =>
+    ["external-system", "message-broker"].includes(subject.kind) && ["cloud", "observability", "message broker"].includes(subject.properties?.Category ?? "")
+  ));
+  Object.assign(projections.find((item) => item.id === "dependency-health") ?? {}, evidenceSelection(health, (subject) =>
+    subject.kind === "architecture-finding"
+  ));
+  Object.assign(projections.find((item) => item.id === "execution-traces") ?? {}, evidenceSelection([...traceClusterIds], (subject) =>
+    traceSubjectIds.has(subject.id)
+  ));
   for (const item of projections) {
     if (item.id === "functional" || item.id === "user-journey" || item.id === "data") item.behavioralContracts = graph.behavioralContracts ?? [];
   }
@@ -457,6 +566,6 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       return [`${cluster.files.length} owned files`, cluster.symbols.length ? `${cluster.symbols.length} exported symbols` : "static dependency evidence"];
     });
   }
-  withMetrics.projections = projections;
-  return withMetrics;
+  evidenceGraph.projections = projections;
+  return evidenceGraph;
 }

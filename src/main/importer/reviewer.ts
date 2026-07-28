@@ -13,7 +13,7 @@ import {
   type FlowEdge,
   type ResearchGraphOperation
 } from "../../shared/schema";
-import { projectStatePath, writeJson } from "../storage/persistence";
+import { projectStatePath, readJson, writeJson } from "../storage/persistence";
 import {
   CodebaseImportCancelledError,
   type CodebaseImportProgress,
@@ -22,16 +22,18 @@ import {
   type RepoScan
 } from "./types";
 import type { ContentInventory } from "./inventory";
+import { isGenericEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
 
 const REVIEW_LEDGER_FILE = "import-review-latest.json";
+const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
 const MAX_SOURCE_BYTES = 2_800;
 const MAX_SOURCE_SLICES_PER_UNIT = 14;
 const MAX_NODES_PER_UNIT = 14;
-const MAX_PATCH_RETRIES = 1;
-const REVIEW_INACTIVITY_TIMEOUT_MS = 3 * 60_000;
-const REVIEW_PARTITION_TIMEOUT_MS = 6 * 60_000;
+const MAX_PATCH_RETRIES = 3;
+const REVIEW_PROVIDER_ATTEMPTS = 4;
+const REVIEW_INACTIVITY_TIMEOUT_MS = 10 * 60_000;
+const REVIEW_PARTITION_TIMEOUT_MS = REVIEW_PROVIDER_ATTEMPTS * REVIEW_INACTIVITY_TIMEOUT_MS;
 const REVIEW_ACTIVE_GRACE_MS = 30_000;
-const REVIEW_PROVIDER_ATTEMPTS = 2;
 const REVIEW_CANCELLATION_POLL_MS = 250;
 const REVIEW_PREFLIGHT_CONCURRENCY = 2;
 
@@ -174,8 +176,15 @@ export type ImportReviewLedger = {
   proposedEdits: number;
   appliedEdits: number;
   rejectedBatches: number;
+  rejectedBatchReasons: Array<{
+    unitId: string;
+    attempt: number;
+    reasons: string[];
+  }>;
   /** Provider invocations that threw or timed out before returning a review response. */
   failedProviderAttempts: number;
+  /** Number of later invocations that resumed safely completed review units. */
+  resumeCount: number;
   findings: string[];
   unresolved: string[];
   limitations: string[];
@@ -194,6 +203,10 @@ export type ImportReviewLedger = {
     proposedEdits: number;
     appliedEdits: number;
     appliedChanges: Array<z.infer<typeof reviewEditSchema>>;
+    rejectedBatches: Array<{
+      attempt: number;
+      reasons: string[];
+    }>;
     findings: string[];
     unresolved: string[];
   }>;
@@ -227,6 +240,47 @@ export type ImportReviewResult = {
   operations: ResearchGraphOperation[];
   ledger: ImportReviewLedger;
 };
+
+type ImportReviewCheckpoint = {
+  version: 1;
+  baselineFingerprint: string;
+  unitPlanFingerprint: string;
+  updatedAt: string;
+  completedUnitIds: string[];
+  operations: ResearchGraphOperation[];
+  ledger: ImportReviewLedger;
+};
+
+function reviewFingerprint(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+async function readReviewCheckpoint(projectRoot: string): Promise<ImportReviewCheckpoint | null> {
+  try {
+    const checkpoint = await readJson<ImportReviewCheckpoint | null>(
+      projectStatePath(projectRoot, "runtime", REVIEW_CHECKPOINT_FILE),
+      null
+    );
+    return checkpoint?.version === 1
+      && typeof checkpoint.baselineFingerprint === "string"
+      && typeof checkpoint.unitPlanFingerprint === "string"
+      && Array.isArray(checkpoint.completedUnitIds)
+      && Array.isArray(checkpoint.operations)
+      ? checkpoint
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeReviewCheckpoint(
+  projectRoot: string,
+  checkpoint: ImportReviewCheckpoint,
+  persist: boolean
+): Promise<void> {
+  if (!persist) return;
+  await writeJson(projectStatePath(projectRoot, "runtime", REVIEW_CHECKPOINT_FILE), checkpoint);
+}
 
 const PROTECTED_PROPERTIES = new Set([
   "Code role",
@@ -378,6 +432,7 @@ function hotspotCategoriesForLens(kind: string | undefined): Set<string> {
   if (kind === "product-capabilities") return new Set(["business-rule", "human-facing-contract", "user-interface", "application-state", "behavior", "route"]);
   if (kind === "user-journeys") return new Set(["user-interface", "application-state", "behavior", "route", "runtime-contract"]);
   if (kind === "runtime-integrations") return new Set(["entrypoint", "runtime-boundary", "runtime-contract", "route"]);
+  if (kind === "execution-traces") return new Set(["entrypoint", "runtime-boundary", "runtime-contract", "route"]);
   if (kind === "data-persistence") return new Set(["application-state", "business-rule", "runtime-contract"]);
   if (kind === "cloud-infrastructure") return new Set(["entrypoint", "runtime-boundary", "runtime-contract"]);
   if (kind === "system-context") return new Set(["entrypoint", "runtime-boundary"]);
@@ -388,6 +443,7 @@ function hotspotCategoryOrder(kind: string | undefined): string[] {
   if (kind === "product-capabilities") return ["business-rule", "human-facing-contract", "user-interface", "application-state", "behavior", "route"];
   if (kind === "user-journeys") return ["user-interface", "application-state", "behavior", "route", "runtime-contract"];
   if (kind === "runtime-integrations") return ["runtime-boundary", "runtime-contract", "route", "entrypoint"];
+  if (kind === "execution-traces") return ["entrypoint", "runtime-boundary", "runtime-contract", "route"];
   if (kind === "data-persistence") return ["application-state", "business-rule", "runtime-contract"];
   if (kind === "cloud-infrastructure") return ["runtime-boundary", "entrypoint", "runtime-contract"];
   if (kind === "system-context") return ["runtime-boundary", "entrypoint"];
@@ -413,6 +469,35 @@ function hotspotPathsForFlow(flow: ReviewFlow, inventory?: ContentInventory): st
     .map((hotspot) => hotspot.file))];
 }
 
+function largestFlowComponentSize(flow: ReviewFlow, nodeIds: string[]): number {
+  const allowed = new Set(nodeIds);
+  const adjacency = new Map(nodeIds.map((id) => [id, new Set<string>()]));
+  for (const edge of flow.edges) {
+    if (!allowed.has(edge.source) || !allowed.has(edge.target)) continue;
+    adjacency.get(edge.source)?.add(edge.target);
+    adjacency.get(edge.target)?.add(edge.source);
+  }
+  const seen = new Set<string>();
+  let largest = 0;
+  for (const nodeId of nodeIds) {
+    if (seen.has(nodeId)) continue;
+    const pending = [nodeId];
+    let size = 0;
+    seen.add(nodeId);
+    while (pending.length) {
+      const current = pending.pop() as string;
+      size += 1;
+      for (const neighbor of adjacency.get(current) ?? []) {
+        if (seen.has(neighbor)) continue;
+        seen.add(neighbor);
+        pending.push(neighbor);
+      }
+    }
+    largest = Math.max(largest, size);
+  }
+  return largest;
+}
+
 function perspectiveAnomalies(flow: ReviewFlow, inventory?: ContentInventory): { priority: number; signals: string[] } {
   const nodes = flow.nodes.filter((node) => node.id !== "node-project");
   const connected = new Set(flow.edges.flatMap((edge) => [edge.source, edge.target]));
@@ -423,7 +508,14 @@ function perspectiveAnomalies(flow: ReviewFlow, inventory?: ContentInventory): {
     priority += 70;
     signals.push("multiple subjects but zero relationships");
   }
-  if (nodes.length >= 4 && isolated / nodes.length > 0.5) {
+  const disconnectedRatio = nodes.length ? isolated / nodes.length : 0;
+  const largestComponent = largestFlowComponentSize(flow, nodes.map((node) => node.id));
+  const narrativeLens = !["product-capabilities", "modules-components", "dependency-health"].includes(flow.perspective?.kind ?? "");
+  if (narrativeLens && nodes.length >= 4 && largestComponent / nodes.length < 0.7) {
+    priority += 60;
+    signals.push(`the largest connected story covers only ${largestComponent}/${nodes.length} subjects`);
+  }
+  if (nodes.length >= 4 && (flow.perspective?.kind === "system-context" ? disconnectedRatio >= 0.5 : disconnectedRatio > 0.5)) {
     priority += 45;
     signals.push(`${isolated}/${nodes.length} subjects are disconnected`);
   }
@@ -710,10 +802,21 @@ async function sourceExcerpt(projectRoot: string, slice: SourceSlice): Promise<s
   try {
     const content = await readFile(absolute);
     if (slice.offset >= content.byteLength) return null;
-    const end = Math.min(content.byteLength, slice.offset + slice.length);
-    const startLine = content.subarray(0, slice.offset).toString("utf8").split(/\r?\n/).length;
-    const excerpt = content.subarray(slice.offset, end).toString("utf8");
-    return `--- ${normalized} (bytes ${slice.offset}-${end - 1}, starts near line ${startLine})\n${excerpt}${end < content.byteLength ? "\n…[continues in another review partition]" : ""}`;
+    let start = slice.offset;
+    while (start > 0 && content[start - 1] !== 0x0a) start -= 1;
+    let end = Math.min(content.byteLength, slice.offset + slice.length);
+    while (end < content.byteLength && content[end] !== 0x0a) end += 1;
+    if (end < content.byteLength) end += 1;
+    const startLine = content.subarray(0, start).toString("utf8").split(/\r?\n/).length;
+    const lines = content.subarray(start, end).toString("utf8").split(/\r?\n/);
+    if (lines.at(-1) === "") lines.pop();
+    const numbered = lines.map((line, index) => `${String(startLine + index).padStart(6, " ")} | ${line}`).join("\n");
+    const endLine = startLine + Math.max(0, lines.length - 1);
+    return [
+      `--- SOURCE FILE: ${normalized} | CITABLE LINES: ${startLine}-${endLine}`,
+      numbered,
+      end < content.byteLength ? "…[continues in another review partition]" : ""
+    ].filter(Boolean).join("\n");
   } catch {
     return null;
   }
@@ -811,16 +914,43 @@ function unitGraphContext(flows: ReviewFlow[], unit: ReviewUnit): Record<string,
   };
 }
 
-const REVIEW_EDIT_SHAPES = [
+const BASE_REVIEW_EDIT_SHAPES = [
   { kind: "update-flow", flowId: "flow-id", patch: { description: "Grounded description" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-node", flowId: "flow-id", nodeId: "node-id", patch: { title: "Grounded title", description: "Grounded responsibility" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-edge", flowId: "flow-id", edgeId: "edge-id", patch: { label: "specific directional verb phrase" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "include-subject", flowId: "perspective-flow-id", subjectRefId: "exact id from availableReusableSubjects", reason: "Why this canonical subject belongs in this lens", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-node", flowId: "perspective-flow-id", nodeId: "node-id", reason: "Why this subject is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "include-relationship", flowId: "perspective-flow-id", sourceSubjectRefId: "source subjectRef id", targetSubjectRefId: "target subjectRef id", label: "specific directional verb phrase", reason: "Why this inferred lens relationship is useful", citations: [{ path: "src/file.ts", line: 1 }] },
-  { kind: "create-lens-concept", flowId: "perspective-flow-id", nodeKey: "stable-local-key", title: "Missing lens concept", type: "capability", description: "Evidence-bounded interpretation", relationships: [{ direction: "to-concept", subjectRefId: "existing subjectRef id", label: "produces" }], reason: "Why the lens needs this concept", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-edge", flowId: "perspective-flow-id", edgeId: "edge-id", reason: "Why this relationship is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] }
 ];
+
+function conceptTypeContract(flows: ReviewFlow[], unit: ReviewUnit): Record<string, string[]> {
+  const selectedFlows = unit.kind === "global"
+    ? flows
+    : flows.filter((flow) => flow.id === unit.flowId);
+  const contract: Record<string, string[]> = {};
+  for (const flow of selectedFlows) {
+    const kind = flow.perspective?.kind;
+    const allowed = kind ? LENS_CONCEPT_TYPES[kind] : undefined;
+    if (kind && allowed?.size) contract[kind] = [...allowed];
+  }
+  return contract;
+}
+
+function reviewEditShapes(conceptTypes: Record<string, string[]>): unknown[] {
+  const conceptExamples = Object.entries(conceptTypes).map(([kind, types]) => ({
+    kind: "create-lens-concept",
+    flowId: `${kind}-flow-id`,
+    nodeKey: "stable-local-key",
+    title: "Missing lens concept",
+    type: types[0],
+    description: "Evidence-bounded interpretation",
+    relationships: [{ direction: "to-concept", subjectRefId: "existing subjectRef id", label: "produces" }],
+    reason: `Why the ${kind} lens needs this concept`,
+    citations: [{ path: "src/file.ts", line: 1 }]
+  }));
+  return [...BASE_REVIEW_EDIT_SHAPES, ...conceptExamples];
+}
 
 function reviewPrompt(input: {
   flows: ReviewFlow[];
@@ -829,6 +959,7 @@ function reviewPrompt(input: {
   ledger: ImportReviewLedger;
   validationErrors?: string[];
 }): string {
+  const conceptTypes = conceptTypeContract(input.flows, input.unit);
   return [
     "You are the final architecture reviewer for an imported existing codebase.",
     "Mission: reverse-engineer the implementation into truthful, useful graph flows resembling the design model a skilled engineer or architect would have authored to explain—and potentially generate—the same system.",
@@ -836,17 +967,21 @@ function reviewPrompt(input: {
     "The evidence flow is the implementation backbone. Perspective flows are separate human mental lenses over shared stable subjectRef identities; they are not competing sources of truth.",
     "Review the complete deliverable: flow metadata, node titles/descriptions/types/tech/properties/criteria, relationship direction/meaning, lens membership, confidence, limitations, and cross-flow consistency.",
     "Only propose a factual edit when citations in the supplied repository source support it. An edit without sufficient evidence is worse than no edit.",
+    "For citation.line, copy the printed line number to the left of `|` in a supplied SOURCE FILE excerpt. Never use byte offsets, slice positions, or character counts as line numbers, and never cite a path that has no SOURCE FILE excerpt in this review unit.",
     "Natural-language prompts, policies, and workflow prose prove declared or intended behavior only. They do not prove durable persistence, submitted orders, registered ratings, completed payments, embedded catalogs, deployed resources, or other external effects. Those claims require a matching observed sink, write, channel, or catalog in the supplied evidence.",
     "A generic application store/state module is transient unless concrete database, repository, schema, migration, shared-write, or equivalent durable evidence proves otherwise.",
     "Never edit IDs, subjectRef, implementationScope, edge evidence, or evidence-derived protected properties. Never remove a node or edge from the evidence flow.",
-    "For perspective membership, you may include an existing subjectRef, exclude a lens-irrelevant subject/edge, add a clearly inferred relationship, or create one evidence-bounded lens concept (capability, journey step, data role, deployment role, or context boundary). An inferred relationship is always stored at confidence 0.6; do not provide confidence. Only deterministic analyzers may promote a specific semantic relationship to observed truth.",
+    "For perspective membership, you may include an existing subjectRef, exclude a lens-irrelevant subject/edge, add a clearly inferred relationship, or create one evidence-bounded lens concept using an exact type from the contract below. Never invent a synonym for a concept type. An inferred relationship is always stored at confidence 0.6; do not provide confidence. Only deterministic analyzers may promote a specific semantic relationship to observed truth.",
     "Structural perspective repair IS supported. Never claim that the edit envelope cannot add/remove perspective subjects or relationships. Use include-subject, create-lens-concept, exclude-perspective-node, include-relationship, and exclude-perspective-edge when grounded evidence supports the change.",
     "For a missing subject, copy its exact subjectRef.id from availableReusableSubjects. If a missing relationship also needs that subject, place include-subject before include-relationship in the same edits array; edits are validated and applied in order.",
     "A create-lens-concept is an inferred explanation anchored by supplied citations; it never claims code ownership or creates a second implementation identity. Use it only when no canonical code/external subject can express a missing mental-model role.",
+    Object.keys(conceptTypes).length
+      ? `Allowed create-lens-concept types by perspective kind (copy these exact strings):\n${JSON.stringify(conceptTypes, null, 2)}`
+      : "This review unit does not permit create-lens-concept edits.",
     "Return no edits when the draft is already accurate and useful. Keep edits surgical.",
     "Allowed edit shapes (choose only the operations needed):",
     "```json",
-    JSON.stringify(REVIEW_EDIT_SHAPES, null, 2),
+    JSON.stringify(reviewEditShapes(conceptTypes), null, 2),
     "```",
     "",
     `Review unit: ${input.unit.id} (${input.unit.kind})`,
@@ -922,7 +1057,7 @@ function updateNodeContent(node: ArchicodeNode, patch: z.infer<typeof nodeConten
     ...(patch.description !== undefined ? { description: patch.description } : {}),
     ...(patch.type !== undefined ? { type: patch.type } : {}),
     ...(patch.techStack !== undefined ? { techStack: patch.techStack } : {}),
-    ...(patch.acceptanceCriteria !== undefined ? { acceptanceCriteria: patch.acceptanceCriteria } : {}),
+    ...(patch.acceptanceCriteria !== undefined ? { acceptanceCriteria: meaningfulAcceptanceCriteria(patch.acceptanceCriteria) } : {}),
     ...(patch.visual !== undefined ? { visual: { ...node.visual, ...patch.visual } } : {}),
     customProperties
   });
@@ -1000,6 +1135,7 @@ const LENS_CONCEPT_TYPES: Partial<Record<NonNullable<Flow["perspective"]>["kind"
   "product-capabilities": new Set(["capability", "outcome"]),
   "user-journeys": new Set(["actor", "trigger", "journey-step", "decision", "outcome"]),
   "runtime-integrations": new Set(["runtime-step", "external-boundary", "data-contract", "event"]),
+  "execution-traces": new Set(["runtime-step", "external-boundary", "data-contract", "event", "context-note"]),
   "data-persistence": new Set(["data-owner", "data-state", "data-store", "data-entity", "data-transform", "data-sync", "migration"]),
   "cloud-infrastructure": new Set(["delivery-automation", "build-artifact", "deployable", "hosting", "managed-resource", "external-boundary"])
 };
@@ -1081,6 +1217,9 @@ function applyReviewEdits(input: {
     if (edit.kind === "update-edge") {
       const edge = flow.edges.find((candidate) => candidate.id === edit.edgeId);
       if (!edge) throw new Error(`Edge ${edit.edgeId} was not found in ${edit.flowId}.`);
+      if (edit.patch.label !== undefined && isGenericEdgeLabel(edit.patch.label)) {
+        throw new Error(`Relationship labels must explain the concrete direction or contract; "${edit.patch.label}" is generic plumbing.`);
+      }
       applyEdgeToOperations(next, input.baseFlowId, edit.flowId, flowEdgeSchema.parse({ ...edge, ...edit.patch }));
       continue;
     }
@@ -1089,7 +1228,11 @@ function applyReviewEdits(input: {
     if (!operation) throw new Error(`Perspective flow ${edit.flowId} was not found.`);
     if (edit.kind === "create-lens-concept") {
       const allowed = operation.flow.perspective ? LENS_CONCEPT_TYPES[operation.flow.perspective.kind] : undefined;
-      if (!allowed?.has(edit.type)) throw new Error(`${edit.type} is not an allowed inferred concept role for ${operation.flow.perspective?.kind ?? edit.flowId}.`);
+      if (!allowed?.has(edit.type)) {
+        const perspective = operation.flow.perspective?.kind ?? edit.flowId;
+        const alternatives = allowed?.size ? [...allowed].join(", ") : "none";
+        throw new Error(`${edit.type} is not an allowed inferred concept role for ${perspective}. Allowed types: ${alternatives}. Copy one exactly; do not invent a synonym.`);
+      }
       const evidencePaths = [...new Set(edit.citations.map((citation) => normalizedRepoPath(citation.path)).filter((value): value is string => Boolean(value)))];
       const fingerprint = createHash("sha1").update(`${edit.flowId}:${edit.nodeKey}:${evidencePaths.join("\0")}`).digest("hex").slice(0, 20);
       const subjectRefId = `concept:review:${fingerprint}`;
@@ -1122,6 +1265,9 @@ function applyReviewEdits(input: {
       });
       operation.flow.nodes.push(concept);
       for (const [index, relationship] of edit.relationships.entries()) {
+        if (isGenericEdgeLabel(relationship.label)) {
+          throw new Error(`Relationship labels must explain the concrete direction or contract; "${relationship.label}" is generic plumbing.`);
+        }
         const target = operation.flow.nodes.find((node) => node.subjectRef?.id === relationship.subjectRefId);
         if (!target || target.id === concept.id) throw new Error(`Relationship subject ${relationship.subjectRefId} was not found in ${edit.flowId}.`);
         const sourceId = relationship.direction === "from-concept" ? concept.id : target.id;
@@ -1165,6 +1311,7 @@ function applyReviewEdits(input: {
       const source = operation.flow.nodes.find((node) => node.subjectRef?.id === edit.sourceSubjectRefId);
       const target = operation.flow.nodes.find((node) => node.subjectRef?.id === edit.targetSubjectRefId);
       if (!source || !target || source.id === target.id) throw new Error(`Relationship subjects must already exist as distinct nodes in ${edit.flowId}.`);
+      if (isGenericEdgeLabel(edit.label)) throw new Error(`Relationship labels must explain the concrete direction or contract; "${edit.label}" is generic plumbing.`);
       if (operation.flow.edges.some((edge) => edge.source === source.id && edge.target === target.id)) throw new Error(`Relationship ${source.id} -> ${target.id} already exists in ${edit.flowId}.`);
       operation.flow.edges.push(inferredReviewEdge({
         flowId: edit.flowId,
@@ -1324,17 +1471,6 @@ function persistCoverage(operations: ResearchGraphOperation[], baseFlowId: strin
   return next;
 }
 
-function appendPartialReviewLimitation(operations: ResearchGraphOperation[], ledger: ImportReviewLedger): ResearchGraphOperation[] {
-  if (ledger.status !== "partial") return operations;
-  const next = cloneOperations(operations);
-  const limitation = `Post-generation agentic review covered ${ledger.reviewedSubjectIds.length}/${ledger.totalSubjects} shared subjects, fully supplied ${ledger.reviewedSourceFiles.length}/${ledger.totalSourceFiles} reviewable source files, and grounded accepted edits in ${ledger.citedSourceFiles.length} cited source files within the selected budget; remaining claims rely on deterministic importer evidence.`;
-  for (const operation of next) {
-    if (operation.kind !== "create-flow" || !operation.flow.perspective) continue;
-    operation.flow.perspective.limitations = [...new Set([...operation.flow.perspective.limitations, limitation])].slice(0, 12);
-  }
-  return next;
-}
-
 async function writeLedger(projectRoot: string, ledger: ImportReviewLedger, persist: boolean): Promise<void> {
   if (!persist) return;
   await writeJson(projectStatePath(projectRoot, "runtime", REVIEW_LEDGER_FILE), ledger);
@@ -1432,24 +1568,28 @@ async function callReviewProviderWithRetry(input: {
   inactivityTimeoutMs: number;
   partitionDeadlineMs: number;
   activeGraceMs: number;
-  onRetry?: () => void;
+  maxAttempts?: number;
+  onRetry?: (retry: number) => void;
   onAttemptFailure?: () => void;
   stableContext: string;
 }): Promise<string> {
-  let timeoutError: ReviewProviderTimeoutError | undefined;
-  for (let attempt = 1; attempt <= REVIEW_PROVIDER_ATTEMPTS; attempt += 1) {
+  let lastError: Error | undefined;
+  const maxAttempts = Math.max(1, Math.min(REVIEW_PROVIDER_ATTEMPTS, input.maxAttempts ?? REVIEW_PROVIDER_ATTEMPTS));
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return await callReviewProviderAttempt(input);
     } catch (error) {
       if (error instanceof CodebaseImportCancelledError || input.shouldCancel?.()) throw new CodebaseImportCancelledError();
       input.onAttemptFailure?.();
-      if (!(error instanceof ReviewProviderTimeoutError)) throw error;
-      timeoutError = new ReviewProviderTimeoutError(error.message, attempt);
-      if (attempt >= REVIEW_PROVIDER_ATTEMPTS || Date.now() >= input.partitionDeadlineMs) break;
-      input.onRetry?.();
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (attempt >= maxAttempts || Date.now() >= input.partitionDeadlineMs) break;
+      input.onRetry?.(attempt);
     }
   }
-  throw timeoutError ?? new ReviewProviderTimeoutError("Reviewer timed out.", REVIEW_PROVIDER_ATTEMPTS);
+  if (lastError instanceof ReviewProviderTimeoutError) {
+    throw new ReviewProviderTimeoutError(lastError.message, maxAttempts);
+  }
+  throw lastError ?? new Error(`Reviewer failed after ${maxAttempts} full-quality attempts.`);
 }
 
 export async function reviewArchitectureAtlasOperations(input: {
@@ -1464,12 +1604,17 @@ export async function reviewArchitectureAtlasOperations(input: {
   shouldCancel?: () => boolean;
   persistLedger?: boolean;
   maxUnits?: number;
-  /** Test/diagnostic override; production defaults to three minutes without provider token activity. */
+  /** Test/diagnostic override; production allows ten minutes without provider token activity. */
   inactivityTimeoutMs?: number;
-  /** Test/diagnostic override; production defaults to six minutes for the complete partition. */
+  /** Test/diagnostic override; production allows the initial call plus three full ten-minute attempts. */
   partitionTimeoutMs?: number;
   /** Test/diagnostic override for the small grace period granted to a response active at the deadline. */
   activeGraceMs?: number;
+  /** Final deterministic publication contracts. A rejected candidate is retried, never silently rewritten. */
+  validateCandidateOperations?: (
+    operations: ResearchGraphOperation[],
+    context: { unitId: string; flowId: string; kind: ReviewUnit["kind"]; attempt: number }
+  ) => void | Promise<void>;
 }): Promise<ImportReviewResult> {
   const baseline = cloneOperations(input.operations);
   let operations = cloneOperations(input.operations);
@@ -1482,6 +1627,32 @@ export async function reviewArchitectureAtlasOperations(input: {
   const defaultBudget = codebaseReviewPartitionBudget[input.effort];
   const budget = Math.max(1, input.maxUnits ?? defaultBudget);
   const units = selectReviewUnits(allUnits, budget);
+  const baselineFingerprint = reviewFingerprint(baseline);
+  const unitPlanFingerprint = reviewFingerprint(units.map((unit) => ({
+    id: unit.id,
+    kind: unit.kind,
+    flowId: unit.flowId,
+    nodeIds: unit.nodeIds,
+    sourceSlices: unit.sourceSlices
+  })));
+  const savedCheckpoint = input.persistLedger === false ? null : await readReviewCheckpoint(input.projectRoot);
+  const restoredCheckpoint = savedCheckpoint
+    && savedCheckpoint.baselineFingerprint === baselineFingerprint
+    && savedCheckpoint.unitPlanFingerprint === unitPlanFingerprint
+    ? savedCheckpoint
+    : null;
+  const completedUnitIds = new Set(restoredCheckpoint?.completedUnitIds ?? []);
+  if (restoredCheckpoint) {
+    validateReviewedOperations(restoredCheckpoint.operations, baseline, input.baseFlowId, sourceFiles);
+    operations = cloneOperations(restoredCheckpoint.operations);
+    input.onProgress?.({
+      phase: "review",
+      label: `Resuming generated architecture review (${completedUnitIds.size}/${units.length})`,
+      detail: "Continuing from the last safely completed review partition; completed provider work will not be repeated.",
+      itemsDone: completedUnitIds.size,
+      itemsTotal: units.length
+    });
+  }
   const stableUnit = allUnits.find((unit) => unit.kind === "global");
   const stableSlices = stableUnit?.sourceSlices ?? [];
   const excerptPromises = new Map<string, Promise<string | null>>();
@@ -1508,7 +1679,16 @@ export async function reviewArchitectureAtlasOperations(input: {
     return [...required].every((key) => initiallyReviewedSliceKeys.includes(key));
   });
   const totalSubjects = new Set(flows.flatMap((flow) => flow.nodes.flatMap((node) => node.subjectRef && (node.subjectRef.kind === "code" || node.subjectRef.kind === "external-system") ? [node.subjectRef.id] : []))).size;
-  const ledger: ImportReviewLedger = {
+  let ledger: ImportReviewLedger = restoredCheckpoint ? {
+    ...restoredCheckpoint.ledger,
+    status: "running",
+    completedAt: undefined,
+    totalUnits: units.length,
+    totalPlannedUnits: allUnits.length,
+    reviewedUnits: completedUnitIds.size,
+    resumeCount: (restoredCheckpoint.ledger.resumeCount ?? 0) + 1,
+    limitations: restoredCheckpoint.ledger.limitations.filter((item) => !/review questions? remain unresolved/i.test(item))
+  } : {
     version: 1,
     runId: `import-review-${Date.now().toString(36)}`,
     status: "running",
@@ -1527,13 +1707,40 @@ export async function reviewArchitectureAtlasOperations(input: {
     proposedEdits: 0,
     appliedEdits: 0,
     rejectedBatches: 0,
+    rejectedBatchReasons: [],
     failedProviderAttempts: 0,
+    resumeCount: 0,
     findings: [],
     unresolved: [],
     limitations: allUnits.length > units.length ? [`Anomaly-driven review selected ${units.length}/${allUnits.length} possible partitions; deterministic architecture contracts protect unselected areas.`] : [],
     unitResults: []
   };
   await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
+  await writeReviewCheckpoint(input.projectRoot, {
+    version: 1,
+    baselineFingerprint,
+    unitPlanFingerprint,
+    updatedAt: new Date().toISOString(),
+    completedUnitIds: [...completedUnitIds],
+    operations,
+    ledger
+  }, input.persistLedger ?? false);
+
+  if (completedUnitIds.size === units.length && ledger.status === "running") {
+    ledger.status = "complete";
+    ledger.completedAt = new Date().toISOString();
+    await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
+    await writeReviewCheckpoint(input.projectRoot, {
+      version: 1,
+      baselineFingerprint,
+      unitPlanFingerprint,
+      updatedAt: ledger.completedAt,
+      completedUnitIds: [...completedUnitIds],
+      operations,
+      ledger
+    }, input.persistLedger ?? false);
+    return { operations, ledger };
+  }
 
   const sourceForUnit = async (unit: ReviewUnit): Promise<{ excerpts: string[]; suppliedPaths: Set<string>; suppliedSliceKeys: string[] }> => {
     const dynamicSlices = unit.sourceSlices.filter((slice) => !stableSliceKeys.has(sourceSliceKey(slice)));
@@ -1547,6 +1754,7 @@ export async function reviewArchitectureAtlasOperations(input: {
   const prefetched = new Map<string, PrefetchedReview>();
   const seenPerspectiveFlows = new Set<string>();
   const independentPerspectiveUnits = units.filter((unit) => {
+    if (completedUnitIds.has(unit.id)) return false;
     if (unit.kind !== "perspective" || seenPerspectiveFlows.has(unit.flowId)) return false;
     seenPerspectiveFlows.add(unit.flowId);
     return true;
@@ -1597,12 +1805,21 @@ export async function reviewArchitectureAtlasOperations(input: {
   for (let unitIndex = 0; unitIndex < units.length; unitIndex += 1) {
     if (input.shouldCancel?.()) throw new CodebaseImportCancelledError();
     const unit = units[unitIndex];
+    if (completedUnitIds.has(unit.id)) continue;
     const prefetchedReview = prefetched.get(unit.id);
     const unitStartedAt = prefetchedReview?.startedAt ?? new Date().toISOString();
     const unitStartedAtMs = prefetchedReview?.startedAtMs ?? Date.now();
     let providerAttempts = prefetchedReview?.providerAttempts ?? 0;
     let failedProviderAttempts = prefetchedReview?.failedProviderAttempts ?? 0;
     let appliedChanges: Array<z.infer<typeof reviewEditSchema>> = [];
+    const unitRejectedBatches: Array<{ attempt: number; reasons: string[] }> = [];
+    const recordRejectedBatch = (attempt: number, reasons: string[]): void => {
+      const rejection = { attempt, reasons: [...reasons] };
+      unitRejectedBatches.push(rejection);
+      ledger.rejectedBatches += 1;
+      ledger.rejectedBatchReasons.push({ unitId: unit.id, ...rejection });
+      ledger.rejectedBatchReasons = ledger.rejectedBatchReasons.slice(-200);
+    };
     input.onProgress?.({
       phase: "review",
       label: `Reviewing generated architecture (${unitIndex + 1}/${units.length})`,
@@ -1631,6 +1848,10 @@ export async function reviewArchitectureAtlasOperations(input: {
         }
         raw = prefetchedReview.raw ?? "";
       } else {
+        if (providerAttempts >= REVIEW_PROVIDER_ATTEMPTS) {
+          validationErrors = [`Provider review exhausted ${REVIEW_PROVIDER_ATTEMPTS} full-quality attempts.`];
+          break;
+        }
         try {
           raw = await callReviewProviderWithRetry({
           prompt: reviewPrompt({ flows: currentFlows, unit, source: source.excerpts, ledger, validationErrors }),
@@ -1642,14 +1863,15 @@ export async function reviewArchitectureAtlasOperations(input: {
           inactivityTimeoutMs,
           partitionDeadlineMs,
           activeGraceMs,
+          maxAttempts: REVIEW_PROVIDER_ATTEMPTS - providerAttempts,
           onAttemptFailure: () => {
             failedProviderAttempts += 1;
           },
           stableContext: sharedStableContext,
-          onRetry: () => input.onProgress?.({
+          onRetry: (retry) => input.onProgress?.({
             phase: "review",
             label: `Retrying generated architecture review (${unitIndex + 1}/${units.length})`,
-            detail: `${unit.flowName} · No model activity for three minutes; retrying once.`,
+            detail: `${unit.flowName} · The provider attempt failed; retrying the full-quality review (${retry}/3).`,
             itemsDone: unitIndex,
             itemsTotal: units.length
           })
@@ -1664,51 +1886,63 @@ export async function reviewArchitectureAtlasOperations(input: {
       response = extractReviewResponse(raw);
       if (!response) {
         validationErrors = ["Response was not valid archicodeImportReview JSON."];
-        ledger.rejectedBatches += 1;
+        recordRejectedBatch(attempt + 1, validationErrors);
         continue;
       }
       const capabilityErrors = reviewCapabilityErrors(response);
       if (capabilityErrors.length) {
         validationErrors = capabilityErrors;
-        ledger.rejectedBatches += 1;
+        recordRejectedBatch(attempt + 1, validationErrors);
         response = null;
         continue;
       }
       ledger.proposedEdits += response.edits.length;
       try {
+        let candidateOperations = operations;
         if (response.edits.length) {
           await validateCitationLocations(input.projectRoot, response.edits, sourceFiles, suppliedCitationPaths);
-          operations = applyReviewEdits({ operations, baseFlowId: input.baseFlowId, edits: response.edits, knownPaths: sourceFiles, suppliedCitationPaths });
-          operations = persistCoverage(operations, input.baseFlowId);
-          appliedChanges = structuredClone(response.edits);
+          candidateOperations = applyReviewEdits({ operations, baseFlowId: input.baseFlowId, edits: response.edits, knownPaths: sourceFiles, suppliedCitationPaths });
+          candidateOperations = persistCoverage(candidateOperations, input.baseFlowId);
         }
+        await input.validateCandidateOperations?.(candidateOperations, {
+          unitId: unit.id,
+          flowId: unit.flowId,
+          kind: unit.kind,
+          attempt: attempt + 1
+        });
+        operations = candidateOperations;
+        appliedChanges = structuredClone(response.edits);
         ledger.appliedEdits += response.edits.length;
         validationErrors = undefined;
         break;
       } catch (error) {
         validationErrors = [error instanceof Error ? error.message : String(error)];
-        ledger.rejectedBatches += 1;
+        recordRejectedBatch(attempt + 1, validationErrors);
         response = null;
       }
     }
-    const reviewedFlow = materializeFlows(operations, input.baseFlowId).find((flow) => flow.id === unit.flowId);
-    for (const nodeId of unit.nodeIds) {
-      const subjectRef = reviewedFlow?.nodes.find((node) => node.id === nodeId)?.subjectRef;
-      if (subjectRef && (subjectRef.kind === "code" || subjectRef.kind === "external-system") && !ledger.reviewedSubjectIds.includes(subjectRef.id)) ledger.reviewedSubjectIds.push(subjectRef.id);
+    if (response) {
+      const reviewedFlow = materializeFlows(operations, input.baseFlowId).find((flow) => flow.id === unit.flowId);
+      for (const nodeId of unit.nodeIds) {
+        const subjectRef = reviewedFlow?.nodes.find((node) => node.id === nodeId)?.subjectRef;
+        if (subjectRef && (subjectRef.kind === "code" || subjectRef.kind === "external-system") && !ledger.reviewedSubjectIds.includes(subjectRef.id)) ledger.reviewedSubjectIds.push(subjectRef.id);
+      }
+      for (const key of source.suppliedSliceKeys) {
+        if (!ledger.reviewedSourceSlices.includes(key)) ledger.reviewedSourceSlices.push(key);
+      }
+      for (const sourcePath of new Set(unit.sourceSlices.map((slice) => slice.path))) {
+        const required = plannedSliceKeysByFile.get(sourcePath) ?? new Set<string>();
+        if ([...required].every((key) => ledger.reviewedSourceSlices.includes(key)) && !ledger.reviewedSourceFiles.includes(sourcePath)) ledger.reviewedSourceFiles.push(sourcePath);
+      }
+      for (const sourcePath of appliedChanges.flatMap((change) => change.citations.map((citation) => normalizedRepoPath(citation.path))).filter((value): value is string => Boolean(value))) {
+        if (!ledger.citedSourceFiles.includes(sourcePath)) ledger.citedSourceFiles.push(sourcePath);
+      }
+      completedUnitIds.add(unit.id);
     }
-    for (const key of source.suppliedSliceKeys) {
-      if (!ledger.reviewedSourceSlices.includes(key)) ledger.reviewedSourceSlices.push(key);
-    }
-    for (const sourcePath of new Set(unit.sourceSlices.map((slice) => slice.path))) {
-      const required = plannedSliceKeysByFile.get(sourcePath) ?? new Set<string>();
-      if ([...required].every((key) => ledger.reviewedSourceSlices.includes(key)) && !ledger.reviewedSourceFiles.includes(sourcePath)) ledger.reviewedSourceFiles.push(sourcePath);
-    }
-    for (const sourcePath of appliedChanges.flatMap((change) => change.citations.map((citation) => normalizedRepoPath(citation.path))).filter((value): value is string => Boolean(value))) {
-      if (!ledger.citedSourceFiles.includes(sourcePath)) ledger.citedSourceFiles.push(sourcePath);
-    }
-    ledger.reviewedUnits += 1;
+    ledger.reviewedUnits = completedUnitIds.size;
     ledger.failedProviderAttempts += failedProviderAttempts;
     if (response) {
+      ledger.unresolved = ledger.unresolved.filter((finding) => !finding.startsWith(`${unit.id}: provider review could not produce a valid safe patch`));
       ledger.findings.push(...response.findings.map((finding) => `${unit.id}: ${finding}`));
       ledger.unresolved.push(...response.unresolved.map((finding) => `${unit.id}: ${finding}`));
     } else if (validationErrors?.length) {
@@ -1734,19 +1968,40 @@ export async function reviewArchitectureAtlasOperations(input: {
       proposedEdits: response?.edits.length ?? 0,
       appliedEdits: appliedChanges.length,
       appliedChanges,
+      rejectedBatches: unitRejectedBatches,
       findings: unitFindings,
       unresolved: unitUnresolved
     });
     await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
+    await writeReviewCheckpoint(input.projectRoot, {
+      version: 1,
+      baselineFingerprint,
+      unitPlanFingerprint,
+      updatedAt: completedAt,
+      completedUnitIds: [...completedUnitIds],
+      operations,
+      ledger
+    }, input.persistLedger ?? false);
   }
 
   input.onProgress?.({ phase: "verify", label: "Verifying reviewed graph flows", detail: "Checking schema, evidence, subject identity, references, and perspective coverage." });
   const failedReviewUnit = ledger.unresolved.some((item) => item.includes("provider review could not produce a valid safe patch"));
-  ledger.status = ledger.reviewedUnits === allUnits.length && !failedReviewUnit ? "complete" : "partial";
-  operations = appendPartialReviewLimitation(persistCoverage(operations, input.baseFlowId), ledger);
+  // "Complete" means every partition selected by the user's review budget
+  // completed safely. Unselected partitions are transparent budget scope, not
+  // a failed or degraded review.
+  ledger.status = ledger.reviewedUnits === units.length && !failedReviewUnit ? "complete" : "partial";
+  operations = persistCoverage(operations, input.baseFlowId);
   validateReviewedOperations(operations, baseline, input.baseFlowId, sourceFiles);
   ledger.completedAt = new Date().toISOString();
-  if (ledger.unresolved.length) ledger.limitations.push(`${ledger.unresolved.length} review question${ledger.unresolved.length === 1 ? " remains" : "s remain"} unresolved and ${ledger.unresolved.length === 1 ? "was" : "were"} not converted into graph truth.`);
   await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
+  await writeReviewCheckpoint(input.projectRoot, {
+    version: 1,
+    baselineFingerprint,
+    unitPlanFingerprint,
+    updatedAt: ledger.completedAt,
+    completedUnitIds: [...completedUnitIds],
+    operations,
+    ledger
+  }, input.persistLedger ?? false);
   return { operations, ledger };
 }

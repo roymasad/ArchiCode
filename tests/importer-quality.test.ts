@@ -376,7 +376,7 @@ describe("importer architecture quality", () => {
     }
   });
 
-  it("builds evidence-bounded Product and ordered Journey fallbacks from behavioral contracts", () => {
+  it("blocks Product and Journey publication when provider-authored lenses are missing", () => {
     const cluster: ModuleGraph["clusters"][number] = {
       id: "cluster-server", path: "server.js", title: "Server", unit: "area", tier: 1,
       files: ["server.js"], ownedFiles: ["server.js"], loc: 80, languages: ["javascript"],
@@ -396,13 +396,15 @@ describe("importer architecture quality", () => {
       ]
     };
     const atlas = emitArchitectureAtlasOperations({ baseFlowId: "flow-main", moduleGraph: graph, annotations: null, projectName: "demo", codebaseHints: [], checkedAt: "2026-07-14T00:00:00.000Z", expectLensPlans: true });
-    const product = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "product-capabilities");
-    const journey = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "user-journeys");
-    expect(product?.kind === "create-flow" ? product.flow.nodes.map((node) => node.title) : []).toEqual(expect.arrayContaining(["Show menu and recommend dishes", "Capture and confirm order", "Collect rating and feedback"]));
-    expect(product?.kind === "create-flow" ? product.flow.nodes.filter((node) => node.id !== "node-project").every((node) => node.flags.length === 0 && node.subjectRef?.kind === "concept") : false).toBe(true);
-    expect(journey?.kind === "create-flow" ? journey.flow.nodes.some((node) => node.type === "actor") : false).toBe(true);
-    expect(journey?.kind === "create-flow" ? journey.flow.nodes.some((node) => node.type === "outcome") : false).toBe(true);
-    expect(journey?.kind === "create-flow" ? journey.flow.edges.every((edge) => edge.evidence?.relationKinds.includes("user-flow")) : false).toBe(true);
+    expect(atlas.lensDiagnostics).toEqual([
+      expect.objectContaining({ lensId: "functional", status: "missing-plan", publicationBlocked: true }),
+      expect.objectContaining({ lensId: "user-journey", status: "missing-plan", publicationBlocked: true })
+    ]);
+    expect(atlas.operations.flatMap((operation) =>
+      operation.kind === "create-flow"
+        ? operation.flow.nodes.filter((node) => node.id !== "node-project" && node.subjectRef?.kind === "concept")
+        : []
+    )).toEqual([]);
   });
 
   it("keeps real app and runtime boundaries in System Context ahead of nested indexes and development helpers", () => {
@@ -493,7 +495,7 @@ describe("importer architecture quality", () => {
       }]
     });
 
-    expect(atlas.lensDiagnostics).toEqual([expect.objectContaining({ status: "compiled", fallbackUsed: false, emittedNodes: 4, emittedEdges: 3 })]);
+    expect(atlas.lensDiagnostics).toEqual([expect.objectContaining({ status: "compiled", publicationBlocked: false, emittedNodes: 4, emittedEdges: 3 })]);
     const flow = atlas.operations.find((operation) => operation.kind === "create-flow");
     expect(flow?.kind === "create-flow" ? flow.flow.nodes.filter((node) => node.id !== "node-project").map((node) => node.type) : [])
       .toEqual(["data-entity", "data-store", "data-transform", "data-sync"]);
@@ -533,11 +535,11 @@ describe("importer architecture quality", () => {
       }]
     });
 
-    expect(atlas.lensDiagnostics[0]).toMatchObject({ status: "rejected", fallbackUsed: true, resolvedNodes: 2, emittedEdges: 1 });
+    expect(atlas.lensDiagnostics[0]).toMatchObject({ status: "rejected", publicationBlocked: true, resolvedNodes: 2, emittedEdges: 1 });
     expect(atlas.lensDiagnostics[0].droppedNodes).toContainEqual({ id: "outcome", reason: "no evidenceMembers resolved to canonical code subjects" });
     expect(atlas.lensDiagnostics[0].issues).toContain("the compiled journey has no outcome");
     const flow = atlas.operations.find((operation) => operation.kind === "create-flow");
-    expect(flow?.kind === "create-flow" ? flow.flow.perspective?.limitations.join(" ") : "").toContain("explicitly degraded fallback");
+    expect(flow?.kind === "create-flow" ? flow.flow.perspective?.limitations.join(" ") : "").toContain("not eligible for publication");
   });
 
   it("collapses near-identical overlapping runtime subjects without changing canonical evidence", () => {

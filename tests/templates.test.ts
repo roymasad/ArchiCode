@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { inferCommandSettings } from "../src/main/storage/commandInference";
-import { createProject, ensureEmptyCodebaseProject, ensureFixtureProject, loadProject, migrateDefaultPhaseModelPolicies, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateProjectSettings } from "../src/main/storage/projectStore";
+import { createProject, ensureEmptyCodebaseProject, ensureFixtureProject, loadProject, migrateDefaultPhaseModelPolicies, migrateInitialArchitectureImportDefault, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateProjectSettings } from "../src/main/storage/projectStore";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, type ProjectSettings } from "../src/shared/schema";
 import { createProjectFromTemplate, projectTemplates } from "../src/shared/templates";
@@ -480,7 +480,10 @@ describe("project templates", () => {
       ...bundle.project.settings,
       providers: bundle.project.settings.providers.map((provider) =>
         provider.id === "openai-compatible"
-          ? { ...provider, phaseModelPolicies: legacyPolicies }
+          ? {
+              ...provider,
+              phaseModelPolicies: legacyPolicies as unknown as ProjectSettings["providers"][number]["phaseModelPolicies"]
+            }
           : provider
       )
     });
@@ -491,6 +494,7 @@ describe("project templates", () => {
     expect(provider?.phaseModelPolicies.coding.maxOutputTokens).toBe(defaultPhaseModelPolicies.coding.maxOutputTokens);
     expect(provider?.phaseModelPolicies.planning.maxOutputTokens).toBe(defaultPhaseModelPolicies.planning.maxOutputTokens);
     expect(provider?.phaseModelPolicies.summarizing.maxOutputTokens).toBe(8000);
+    expect(provider?.phaseModelPolicies.importing).toEqual(defaultPhaseModelPolicies.importing);
     expect(provider?.phaseModelPolicies.brainstorming.maxOutputTokens).toBe(24000);
   });
 
@@ -537,6 +541,52 @@ describe("project templates", () => {
     expect(migrated.phaseModelPolicies.brainstorming.maxOutputTokens).toBe(24000);
     expect(customized.phaseModelPolicies.brainstorming.maxOutputTokens).toBe(18000);
     expect(customSummary.phaseModelPolicies.summarizing.maxOutputTokens).toBe(6000);
+  });
+
+  it("migrates the initial high architecture-import default once without replacing customized profiles", () => {
+    const provider = createSeedProject("/tmp/archicode").project.settings.providers[0]!;
+    const initialHighDefault = {
+      ...provider,
+      phaseModelPolicies: {
+        ...provider.phaseModelPolicies,
+        importing: {
+          ...provider.phaseModelPolicies.importing,
+          reasoningMode: "high" as const,
+          maxOutputTokens: 32000
+        }
+      }
+    };
+    const customized = {
+      ...initialHighDefault,
+      phaseModelPolicies: {
+        ...initialHighDefault.phaseModelPolicies,
+        importing: {
+          ...initialHighDefault.phaseModelPolicies.importing,
+          modelOverride: "gpt-import"
+        }
+      }
+    };
+    const initialMediumDefault = {
+      ...provider,
+      phaseModelPolicies: {
+        ...provider.phaseModelPolicies,
+        importing: {
+          ...provider.phaseModelPolicies.importing,
+          reasoningMode: "medium" as const,
+          maxOutputTokens: 32000
+        }
+      }
+    };
+
+    const [migrated, preserved, migratedMedium] = migrateInitialArchitectureImportDefault([initialHighDefault, customized, initialMediumDefault]);
+
+    expect(migrated?.phaseModelPolicies.importing.reasoningMode).toBe("medium");
+    expect(migrated?.phaseModelPolicies.importing.maxOutputTokens).toBe(48000);
+    expect(migratedMedium?.phaseModelPolicies.importing.maxOutputTokens).toBe(48000);
+    expect(preserved?.phaseModelPolicies.importing).toMatchObject({
+      reasoningMode: "high",
+      modelOverride: "gpt-import"
+    });
   });
 
   it("infers npm commands from package scripts without preapproving them", async () => {

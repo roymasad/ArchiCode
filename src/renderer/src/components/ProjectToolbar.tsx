@@ -149,6 +149,7 @@ const phaseProfileDescriptions: Record<LlmPhase, string> = {
   review: "Used to review build and runtime results, logs, and implementation outcomes.",
   verifying: "Used for final verification decisions after implementation or debugging work.",
   summarizing: "Used to compact long run and chat context into a smaller durable summary.",
+  importing: "Used to reverse-engineer an existing codebase into its initial architecture and system-design flows.",
   brainstorming: "Used by the main Archi Research chat. A chat-specific model selection overrides this model choice for that chat."
 };
 
@@ -186,7 +187,8 @@ const phaseProfileGroups: Array<{
     profiles: [
       { phase: "review", label: t("Build/runtime review") },
       { phase: "verifying", label: t("Verification") },
-      { phase: "summarizing", label: t("Context summary") }
+      { phase: "summarizing", label: t("Context summary") },
+      { phase: "importing", label: t("Architecture import") }
     ]
   }
 ];

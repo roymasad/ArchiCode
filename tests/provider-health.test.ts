@@ -6,12 +6,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
 import { buildAnthropicCompatibleBody, buildAnthropicResearchBody } from "../src/main/providers/anthropic";
-import { activeLocalProviderProcesses, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
+import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
 import { buildOpenAICompatibleBody, buildOpenAIResearchChatCompletionsBody, buildOpenAIResponsesBody, buildOpenAIResearchResponsesBody } from "../src/main/providers/openai";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, defaultSubagentModelPolicies } from "../src/shared/schema";
 import type { ResearchChatMessage } from "../src/shared/schema";
 import { researchPersonalityPrompt } from "../src/shared/researchPersonality";
+import { resolveProviderModelContextWindow } from "../src/shared/providerCapabilities";
 
 function streamingChatCompletionResponse(text: string): Response {
   const encoder = new TextEncoder();
@@ -375,10 +376,10 @@ describe("provider health checks", () => {
       localProfile: "reviewer"
     };
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "read-only" }, "planning", "Plan it")).toEqual([
-      "--print", "Plan it", "--print-timeout", "5m", "--mode", "plan", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
+      "--print", "Plan it", "--print-timeout", "10m", "--mode", "plan", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
     ]);
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "workspace-write" }, "coding", "Build it")).toEqual([
-      "--print", "Build it", "--print-timeout", "5m", "--mode", "accept-edits", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
+      "--print", "Build it", "--print-timeout", "10m", "--mode", "accept-edits", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
     ]);
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "danger-full-access" }, "coding", "Build it")).not.toContain("--sandbox");
   });
@@ -562,7 +563,10 @@ if (args.join(" ") === "--version") process.stdout.write("1.1.4\\n");
 else if (args.join(" ") === "models") process.stdout.write("Gemini 3.5 Flash (High)\\nClaude Sonnet 4.6 (Thinking)\\n");
 else if (args.includes("--print")) {
   const prompt = args[args.indexOf("--print") + 1] || "";
-  if (!prompt.includes("Antigravity test")) process.exitCode = 2;
+  if (prompt.includes("Focused import review")) {
+    if (prompt.includes("ArchiCode Research chat") || prompt.includes("archicode_update_memory") || !prompt.includes("Do not use tools")) process.exitCode = 3;
+    else process.stdout.write('{"archicodeImportReview":{"summary":"checked","findings":[],"edits":[],"unresolved":[]}}\\n');
+  } else if (!prompt.includes("Antigravity test")) process.exitCode = 2;
   else process.stdout.write("Antigravity answer\\n");
 } else process.exitCode = 1;
 `, "utf8");
@@ -587,9 +591,69 @@ else if (args.includes("--print")) {
         projectRoot: root,
         phase: "planning"
       })).resolves.toBe("Antigravity answer");
+      await expect(callProvider(provider, "Immutable repository evidence", "Focused import review", {
+        projectRoot: root,
+        phase: "importing",
+        bareExtraction: true
+      })).resolves.toContain('"archicodeImportReview"');
     } finally {
       process.env.PATH = previousPath;
     }
+  });
+
+  it("keeps focused importer tasks isolated across API request formats", () => {
+    const openAiProvider = {
+      ...createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "openai-compatible")!,
+      model: "gpt-5.6-sol"
+    };
+    const anthropicProvider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "anthropic-compatible")!;
+    const context = "IMMUTABLE REPOSITORY EVIDENCE";
+    const task = "archicodeImportReview: review one bounded partition";
+    const openAiPolicy = resolvePhaseModelPolicy(openAiProvider, "importing");
+    const anthropicPolicy = resolvePhaseModelPolicy(anthropicProvider, "importing");
+    const chatBody = buildOpenAICompatibleBody(
+      openAiProvider,
+      context,
+      task,
+      false,
+      "importing",
+      openAiPolicy,
+      inferModelCapabilityProfile(openAiProvider, openAiPolicy.modelOverride),
+      "",
+      undefined,
+      true
+    );
+    const responsesBody = buildOpenAIResponsesBody(
+      openAiProvider,
+      context,
+      task,
+      false,
+      "importing",
+      openAiPolicy,
+      inferModelCapabilityProfile(openAiProvider, openAiPolicy.modelOverride),
+      "",
+      undefined,
+      true
+    );
+    const anthropicBody = buildAnthropicCompatibleBody(
+      anthropicProvider,
+      context,
+      task,
+      false,
+      "importing",
+      anthropicPolicy,
+      inferModelCapabilityProfile(anthropicProvider, anthropicPolicy.modelOverride),
+      "",
+      undefined,
+      true
+    );
+    const serialized = [chatBody, responsesBody, anthropicBody].map((body) => JSON.stringify(body)).join("\n");
+
+    expect(serialized).toContain(context);
+    expect(serialized.match(new RegExp(task, "g"))).toHaveLength(3);
+    expect(serialized).toContain("Do not use tools");
+    expect(serialized).not.toContain("SEMANTIC RESEARCH MEMORY");
+    expect(serialized).not.toContain("ArchiCode's scoped research assistant");
   });
 
   it("builds one-shot OpenCode args with a composite phase model", () => {
@@ -983,7 +1047,32 @@ process.exit(2);
 
     expect(policy.maxOutputTokens).toBe(24_000);
     expect(body.max_output_tokens).toBe(24_000);
+    expect(resolvePhaseModelPolicy(known, "importing").maxOutputTokens).toBe(24_000);
+    expect(resolvePhaseModelPolicy(seed, "importing").maxOutputTokens).toBe(48_000);
     expect(resolvePhaseModelPolicy(seed, "coding").maxOutputTokens).toBe(64_000);
+  });
+
+  it("resolves the import context window with an explicit, auditable source", () => {
+    const seed = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "openai-compatible")!;
+    const detected = {
+      ...seed,
+      model: "large-model",
+      contextWindowTokens: undefined,
+      detectedContextWindowTokens: 96_000,
+      detectedModelCapabilities: {
+        "large-model": { contextWindowTokens: 250_000 }
+      }
+    };
+    expect(resolveProviderModelContextWindow(detected)).toEqual({ tokens: 250_000, source: "detected-model" });
+    expect(resolveProviderModelContextWindow({ ...detected, contextWindowTokens: 300_000 })).toEqual({ tokens: 300_000, source: "configured" });
+    expect(resolveProviderModelContextWindow({ ...detected, detectedModelCapabilities: {} })).toEqual({ tokens: 96_000, source: "detected-provider" });
+    expect(resolveProviderModelContextWindow({ ...detected, detectedModelCapabilities: {}, detectedContextWindowTokens: undefined })).toEqual({ tokens: 128_000, source: "default" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      model: "gemini-3.6-flash-medium",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 1_000_000, source: "known-model" });
   });
 
   it("lets detected model capabilities override the fallback image heuristic", () => {
@@ -1372,18 +1461,128 @@ process.exit(2);
     expect(body.output_config).toBeUndefined();
   });
 
-  it("does not pass fake temperature or reasoning flags to Codex Local", () => {
+  it("passes Codex reasoning as an in-memory config override without fake flags", () => {
     const provider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "codex-local")!;
     const args = buildCodexLocalArgs(provider, { phase: "coding" }, "/tmp/out.txt");
     const profile = inferModelCapabilityProfile(provider);
 
     expect(args).not.toContain("--temperature");
     expect(args).not.toContain("--reasoning");
+    expect(args).toEqual(expect.arrayContaining(["--config", 'model_reasoning_effort="medium"']));
     expect(args).toContain("--ask-for-approval");
     expect(args).toContain("mcp_servers.archicode.enabled=false");
     expect(args.indexOf("--ask-for-approval")).toBeLessThan(args.indexOf("exec"));
     expect(args.indexOf("mcp_servers.archicode.enabled=false")).toBeLessThan(args.indexOf("exec"));
     expect(profile.reasoningField).toBe("prompt-only");
+  });
+
+  it("keeps architecture import separate, medium-reasoning, and eligible for ten minutes of inactivity", () => {
+    const seed = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "codex-local")!;
+    const provider = {
+      ...seed,
+      phaseModelPolicies: {
+        ...seed.phaseModelPolicies,
+        brainstorming: {
+          ...seed.phaseModelPolicies.brainstorming,
+          modelOverride: "gpt-chat"
+        },
+        importing: {
+          ...seed.phaseModelPolicies.importing,
+          modelOverride: "gpt-import"
+        }
+      }
+    };
+    const args = buildCodexLocalResearchArgs(provider, {
+      phase: "importing",
+      projectRoot: "/tmp/archicode",
+      webSearchEnabled: false,
+      scopeContext: "{}",
+      messages: []
+    }, "/tmp/import-out.txt");
+
+    expect(args).toEqual(expect.arrayContaining([
+      "--config",
+      'model_reasoning_effort="medium"',
+      "--model",
+      "gpt-import"
+    ]));
+    expect(args).not.toContain("gpt-chat");
+    expect(LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS).toBe(10 * 60 * 1000);
+  });
+
+  it("routes the dedicated architecture-import model through every local CLI adapter", () => {
+    const seed = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "codex-local")!;
+    const provider = {
+      ...seed,
+      phaseModelPolicies: {
+        ...seed.phaseModelPolicies,
+        importing: {
+          ...seed.phaseModelPolicies.importing,
+          modelOverride: "import-model"
+        }
+      }
+    };
+    const researchOptions = {
+      phase: "importing" as const,
+      projectRoot: "/tmp/archicode",
+      webSearchEnabled: false,
+      scopeContext: "{}",
+      messages: []
+    };
+
+    expect(buildClaudeLocalResearchArgs({ ...provider, kind: "claude-local" }, researchOptions)).toEqual(
+      expect.arrayContaining(["--model", "import-model"])
+    );
+    expect(buildOpenCodeLocalArgs({ ...provider, kind: "opencode-local" }, researchOptions)).toEqual(
+      expect.arrayContaining(["--model", "import-model"])
+    );
+    expect(buildAntigravityLocalArgs({ ...provider, kind: "antigravity-local" }, "importing", "Import")).toEqual(
+      expect.arrayContaining(["--print-timeout", "10m", "--model", "import-model"])
+    );
+    expect(buildKimiLocalArgs({ ...provider, kind: "kimi-local" }, "importing", "Import")).toEqual(
+      expect.arrayContaining(["--model", "import-model"])
+    );
+    expect(buildGrokLocalArgs({ ...provider, kind: "grok-local" }, "importing", "Import")).toEqual(
+      expect.arrayContaining(["--model", "import-model", "--reasoning-effort", "medium"])
+    );
+  });
+
+  it("routes the dedicated architecture-import policy through both API adapters", async () => {
+    const openAiProvider = {
+      ...createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "openai-compatible")!,
+      model: "gpt-5.6-sol"
+    };
+    const anthropicProvider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "anthropic-compatible")!;
+    const options = {
+      phase: "importing" as const,
+      scopeContext: "{}",
+      webSearchEnabled: false,
+      messages: []
+    };
+    const openAiBody = await buildOpenAIResearchResponsesBody(
+      openAiProvider,
+      "Import",
+      options,
+      resolvePhaseModelPolicy(openAiProvider, "importing")
+    );
+    const anthropicBody = await buildAnthropicResearchBody(
+      anthropicProvider,
+      "Import",
+      options,
+      resolvePhaseModelPolicy(anthropicProvider, "importing")
+    );
+
+    expect(openAiBody).toMatchObject({
+      model: "gpt-5.6-sol",
+      max_output_tokens: 48000,
+      reasoning: { effort: "medium" }
+    });
+    expect(String(openAiBody.instructions)).toContain("- phase: importing");
+    expect(anthropicBody).toMatchObject({
+      max_tokens: 48000,
+      output_config: { effort: "medium" }
+    });
+    expect(JSON.stringify(anthropicBody.system)).toContain("- phase: importing");
   });
 
   it("attaches image inputs to Codex Local invocations instead of passing paths only as text", () => {

@@ -187,6 +187,139 @@ describe("agentic importer architecture review", () => {
     }
   });
 
+  it("shows citation-safe source line numbers instead of byte offsets", async () => {
+    const input = await fixture();
+    const prompts: string[] = [];
+    await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      callProvider: async (prompt, options) => {
+        prompts.push(prompt, options?.stableContext ?? "");
+        return response([]);
+      }
+    });
+
+    const supplied = prompts.join("\n");
+    expect(supplied).toContain("SOURCE FILE: src/core.ts | CITABLE LINES: 1-1");
+    expect(supplied).toContain("     1 | export function loadAccount()");
+    expect(supplied).not.toContain("(bytes ");
+    expect(supplied).toContain("Never use byte offsets, slice positions, or character counts as line numbers");
+  });
+
+  it("resumes only unfinished review partitions from a durable checkpoint", async () => {
+    const input = await fixture();
+    let firstRunCalls = 0;
+    const first = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 2,
+      persistLedger: true,
+      callProvider: async () => {
+        firstRunCalls += 1;
+        return firstRunCalls === 1 ? response([]) : "invalid review response";
+      }
+    });
+
+    expect(first.ledger.status).toBe("partial");
+    expect(first.ledger.reviewedUnits).toBe(1);
+    expect(firstRunCalls).toBe(5);
+
+    let resumedCalls = 0;
+    const progress: string[] = [];
+    const resumed = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 2,
+      persistLedger: true,
+      onProgress: (item) => progress.push(item.label),
+      callProvider: async () => {
+        resumedCalls += 1;
+        return response([]);
+      }
+    });
+
+    expect(resumedCalls).toBe(1);
+    expect(resumed.ledger.status).toBe("complete");
+    expect(resumed.ledger.reviewedUnits).toBe(2);
+    expect(resumed.ledger.resumeCount).toBe(1);
+    expect(progress.some((label) => label.includes("Resuming generated architecture review (1/2)"))).toBe(true);
+  });
+
+  it("lists exact runtime concept roles and completes that partition after checkpoint resume", async () => {
+    const input = await fixture();
+    const runtime = input.operations.find((operation) => operation.kind === "create-flow");
+    if (!runtime || runtime.kind !== "create-flow" || !runtime.flow.perspective) throw new Error("Expected perspective fixture.");
+    runtime.flow.id = "flow-base--runtime-integrations";
+    runtime.flow.name = "Runtime & Integration Flows";
+    runtime.flow.perspective.kind = "runtime-integrations";
+    runtime.flow.perspective.question = "How does execution cross runtime boundaries?";
+
+    const invalidConcept = {
+      kind: "create-lens-concept",
+      flowId: runtime.flow.id,
+      nodeKey: "settings-channel",
+      title: "Settings Channel",
+      type: "channel",
+      description: "Carries settings into the runtime.",
+      relationships: [{ direction: "to-concept", subjectRefId: "code:core", label: "is handled by" }],
+      reason: "The runtime lens needs the observed settings channel.",
+      citations: [{ path: "src/core.ts", line: 1, fact: "exports loadAccount" }]
+    };
+    const firstPrompts: string[] = [];
+    const first = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      callProvider: async (prompt) => {
+        firstPrompts.push(prompt);
+        return response([invalidConcept]);
+      }
+    });
+
+    expect(first.ledger.status).toBe("partial");
+    expect(first.ledger.reviewedUnits).toBe(0);
+    expect(firstPrompts).toHaveLength(4);
+    expect(firstPrompts[0]).toContain('"runtime-integrations": [');
+    expect(firstPrompts[0]).toContain('"runtime-step"');
+    expect(firstPrompts[0]).toContain('"external-boundary"');
+    expect(firstPrompts[0]).not.toContain('"type": "capability"');
+    expect(firstPrompts[1]).toContain("Allowed types: runtime-step, external-boundary, data-contract, event");
+
+    let resumedCalls = 0;
+    const resumed = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      callProvider: async (prompt) => {
+        resumedCalls += 1;
+        expect(prompt).toContain('"type": "runtime-step"');
+        return response([{
+          ...invalidConcept,
+          type: "runtime-step"
+        }]);
+      }
+    });
+
+    expect(resumedCalls).toBe(1);
+    expect(resumed.ledger.status).toBe("complete");
+    expect(resumed.ledger.reviewedUnits).toBe(1);
+    expect(resumed.ledger.resumeCount).toBe(1);
+    const reviewedRuntime = resumed.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--runtime-integrations");
+    expect(reviewedRuntime?.kind).toBe("create-flow");
+    if (reviewedRuntime?.kind === "create-flow") {
+      expect(reviewedRuntime.flow.nodes.some((node) => node.type === "runtime-step" && node.title === "Settings Channel")).toBe(true);
+    }
+  });
+
   it("preflights independent anomalous lens flows concurrently but applies them safely in order", async () => {
     const input = await fixture();
     const product = input.operations.find((operation) => operation.kind === "create-flow");
@@ -236,12 +369,53 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(result.ledger.appliedEdits).toBe(0);
-    expect(result.ledger.rejectedBatches).toBe(2);
+    expect(result.ledger.rejectedBatches).toBe(4);
+    expect(result.ledger.rejectedBatchReasons).toHaveLength(4);
+    expect(result.ledger.unitResults[0].rejectedBatches[0].reasons.join(" ")).toContain("does not exist");
     expect(result.ledger.unresolved[0]).toContain("could not produce a valid safe patch");
     const reviewedCore = result.operations.find((operation) => operation.kind === "create-node" && operation.flowId === "flow-base" && operation.node.id === "node-core");
     expect(reviewedCore).toEqual(baselineCore);
     const perspective = result.operations.find((operation) => operation.kind === "create-flow");
-    if (perspective?.kind === "create-flow") expect(perspective.flow.perspective?.limitations.join(" ")).toContain("remaining claims rely on deterministic importer evidence");
+    if (perspective?.kind === "create-flow") expect(perspective.flow.perspective?.limitations.join(" ")).not.toContain("remaining claims rely on deterministic importer evidence");
+  });
+
+  it("retries a deterministic publication-gate rejection without retaining the rejected mutation", async () => {
+    const input = await fixture();
+    let calls = 0;
+    const result = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      callProvider: async () => {
+        calls += 1;
+        return calls === 1 ? response([{
+          kind: "update-node",
+          flowId: "flow-base",
+          nodeId: "node-core",
+          patch: {
+            title: "Rejected Candidate",
+            description: "A validly cited but deterministically rejected candidate."
+          },
+          reason: "Exercise the publication gate.",
+          citations: [{ path: "src/core.ts", line: 1, fact: "exports loadAccount" }]
+        }]) : response([]);
+      },
+      validateCandidateOperations: (candidate) => {
+        const core = candidate.find((operation) =>
+          operation.kind === "create-node" && operation.flowId === "flow-base" && operation.node.id === "node-core");
+        if (core?.kind === "create-node" && core.node.title === "Rejected Candidate") {
+          throw new Error("Human publication gate rejected this candidate.");
+        }
+      }
+    });
+
+    expect(calls).toBe(2);
+    expect(result.ledger.rejectedBatches).toBe(1);
+    expect(result.ledger.rejectedBatchReasons[0].reasons).toContain("Human publication gate rejected this candidate.");
+    const core = result.operations.find((operation) =>
+      operation.kind === "create-node" && operation.flowId === "flow-base" && operation.node.id === "node-core");
+    expect(core?.kind === "create-node" ? core.node.title : undefined).toBe("Core");
   });
 
   it("rejects citations to real repository files whose raw source was not supplied to that partition", async () => {
@@ -271,7 +445,7 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(result.ledger.appliedEdits).toBe(0);
-    expect(result.ledger.rejectedBatches).toBe(2);
+    expect(result.ledger.rejectedBatches).toBe(4);
     expect(result.ledger.unresolved.join(" ")).toContain("was not included in raw source supplied to this review partition");
     expect(result.ledger.citedSourceFiles).not.toContain("src/extra-14.ts");
   });
@@ -559,11 +733,12 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(calls).toBeGreaterThan(4);
-    expect(result.ledger.reviewedUnits).toBe(result.ledger.totalUnits);
+    expect(result.ledger.reviewedUnits).toBe(0);
+    expect(result.ledger.status).toBe("partial");
     expect(result.ledger.failedProviderAttempts).toBe(calls);
     expect(result.ledger.rejectedBatches).toBe(0);
     expect(result.ledger.unresolved.filter((item) => item.includes("provider review could not produce a valid safe patch"))).toHaveLength(result.ledger.totalUnits);
-    expect(result.ledger.limitations.some((item) => /review questions remain unresolved and were not converted into graph truth/.test(item))).toBe(true);
+    expect(result.ledger.limitations.some((item) => /review questions remain unresolved and were not converted into graph truth/.test(item))).toBe(false);
     expect(result.ledger.limitations.some((item) => item.includes("consecutive units"))).toBe(false);
   });
 
