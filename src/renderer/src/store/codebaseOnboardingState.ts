@@ -4,6 +4,7 @@ import type {
   CodebaseOnboarding,
   CodebaseOnboardingDetail,
   CodebaseOnboardingGranularity,
+  CodebaseImportResumeCandidate,
   CodebaseOnboardingLevel,
   CodebaseOnboardingReviewEffort
 } from "./types";
@@ -90,14 +91,42 @@ export function shouldRestoreCodebaseOnboarding(
 
 export function restoreCodebaseOnboarding(
   bundle: ProjectBundle,
-  codebaseHints: string[] = []
+  codebaseHints: string[] = [],
+  resume: CodebaseImportResumeCandidate | null = null
 ): CodebaseOnboarding | null {
   if (!shouldRestoreCodebaseOnboarding(bundle, codebaseOnboardingSkippedForSession(bundle.rootPath))) {
     return null;
   }
+  if (resume?.settings) {
+    saveCodebaseOnboardingSelections(bundle.rootPath, resume.settings);
+  }
+  const reviewProgress = resume
+    && resume.completedReviewUnits !== undefined
+    && resume.totalReviewUnits !== undefined
+    ? `${resume.completedReviewUnits}/${resume.totalReviewUnits} review sections completed.`
+    : null;
+  const directResumeDetail = resume?.hasDirectAnalysisResume
+    ? "Saved repository analysis will be reused; only unfinished AI work will run."
+    : "This older checkpoint will reuse its AI work, but repository preparation must run once to upgrade it.";
   return {
     rootPath: bundle.rootPath,
     codebaseHints,
-    mapping: null
+    mapping: resume
+      ? {
+          status: "Import paused — ready to resume",
+          detail: [reviewProgress, directResumeDetail].filter(Boolean).join(" "),
+          step: resume.stage === "analysis-ready" ? 5
+            : resume.stage === "architecture-designed" ? 5
+              : resume.stage === "hierarchy-refined" || resume.stage === "architecture-refined" ? 6
+                : resume.stage === "review-ready" ? 7
+                  : 9,
+          totalSteps: 10,
+          itemsDone: resume.completedReviewUnits,
+          itemsTotal: resume.totalReviewUnits,
+          resumable: true,
+          paused: true,
+          error: null
+        }
+      : null
   };
 }

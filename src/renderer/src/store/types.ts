@@ -220,10 +220,32 @@ export type CodebaseOnboarding = {
     itemsTotal?: number;
     /** A compatible durable importer checkpoint exists for this run. */
     resumable?: boolean;
+    /** Saved work is available, but no importer process is currently running. */
+    paused?: boolean;
     completedAtMs?: number;
     result?: CodebaseMappingSummary;
     error: string | null;
   } | null;
+};
+
+export type CodebaseImportResumeCandidate = {
+  stage:
+    | "analysis-ready"
+    | "architecture-designed"
+    | "hierarchy-refined"
+    | "architecture-refined"
+    | "review-ready"
+    | "complete";
+  updatedAt: string;
+  completedReviewUnits?: number;
+  totalReviewUnits?: number;
+  hasDirectAnalysisResume: boolean;
+  settings?: {
+    levels: CodebaseOnboardingLevel;
+    detail: CodebaseOnboardingDetail;
+    granularity: CodebaseOnboardingGranularity;
+    reviewEffort: CodebaseOnboardingReviewEffort;
+  };
 };
 
 export type ProjectSettingsRequest = {

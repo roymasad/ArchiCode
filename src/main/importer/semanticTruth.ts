@@ -8,6 +8,12 @@ const EXTERNAL_EFFECT_KINDS = new Set(["http-call", "ipc-send", "event-publish",
 const EFFECT_SYMBOL_PATTERN = /\b(?:submit|publish|send|dispatch|register|persist|save|charge|refund|deploy|book|finali[sz]|signal|terminate|kill|renice|setpriority)\w*\b/i;
 const EFFECT_TERM_PATTERN = /^(?:submit|publish|send|dispatch|register|persist|save|charg|refund|deploy|book|final|complet|write|commit|signal|terminate|kill|renice|priorit)$/i;
 const UNSUPPORTED_COMPLETION_PATTERN = /\b(?:persist(?:s|ed|ing|ence|ent)?|register(?:s|ed|ing)?|submit(?:s|ted|ting)?|dispatch(?:es|ed|ing)?|publish(?:es|ed|ing)?|deploy(?:s|ed|ing)?|book(?:s|ed|ing)?|paid|(?:order|payment|booking|registration|deployment|transaction)\s+(?:is\s+)?completed|finali[sz](?:e|es|ed|ing))\b/i;
+// Registration is also a common in-process initialization operation. Treating
+// every use of "register" as a completed external outcome corrupts truthful
+// descriptions such as registering a program name, callback, signal handler,
+// or command. These objects describe runtime wiring rather than a durable user
+// or business outcome, regardless of language or framework.
+const INTERNAL_REGISTRATION_PATTERN = /\bregister(?:s|ed|ing)?\s+(?:(?:its|the|a|an)\s+)?(?:program(?:\s+(?:name|identity))?|callback|handler|listener|hook|signal|command|option|route|type|component|plugin|provider)\b/gi;
 const SEMANTIC_BOUNDARY_PATTERN = /\s*Repository evidence does not (?:prove durable persistence or completion outside the observed (?:conversation\/workflow|process)|show this concept as a durable dataset or completed external write)\.?/gi;
 const DURABLE_EDGE_VERB_PATTERN = /\b(?:persist(?:s|ed|ing)?|sav(?:e|es|ed|ing)|stor(?:e|es|ed|ing)|writ(?:e|es|ten|ing)|commit(?:s|ted|ting)?)\b/i;
 const TERM_STOPWORDS = new Set([
@@ -114,6 +120,11 @@ function withoutSemanticBoundary(value: string): string {
   return value.replace(SEMANTIC_BOUNDARY_PATTERN, " ").replace(/\s+/g, " ").trim();
 }
 
+function containsUnsupportedCompletionClaim(value: string): boolean {
+  const withoutInternalRegistration = value.replace(INTERNAL_REGISTRATION_PATTERN, "runtime initialization");
+  return UNSUPPORTED_COMPLETION_PATTERN.test(withoutInternalRegistration);
+}
+
 function preserveInitialCase(original: string, replacement: string): string {
   return /^[A-Z]/.test(original) ? replacement[0].toUpperCase() + replacement.slice(1) : replacement;
 }
@@ -170,7 +181,7 @@ export function normalizeSemanticLensClaim(input: {
   // Our own truth boundary mentions words such as "persistence" and
   // "completion". Exclude that boundary from the next pass so enforcing after
   // provider review is idempotent instead of appending/rephrasing it again.
-  const unsafeCompletion = UNSUPPORTED_COMPLETION_PATTERN.test(withoutSemanticBoundary(`${input.title} ${input.description}`));
+  const unsafeCompletion = containsUnsupportedCompletionClaim(withoutSemanticBoundary(`${input.title} ${input.description}`));
   const promptDefined = relevantContracts.length > 0;
   const corrections: string[] = [];
   let title = input.title.trim();

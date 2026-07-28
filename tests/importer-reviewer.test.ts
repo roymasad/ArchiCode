@@ -559,7 +559,7 @@ describe("agentic importer architecture review", () => {
             kind: "include-subject",
             flowId: "flow-base--product-capabilities",
             subjectRefId: "code:ui",
-            patch: { title: "Account Screen" },
+            patch: { title: "View Account Details", type: "capability" },
             reason: "The UI is a canonical implementation subject needed to show the capability consumer.",
             citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
           },
@@ -580,10 +580,71 @@ describe("agentic importer architecture review", () => {
     const reviewed = result.operations.find((operation) => operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
     expect(reviewed?.kind).toBe("create-flow");
     if (reviewed?.kind === "create-flow") {
-      expect(reviewed.flow.nodes.some((item) => item.subjectRef?.id === "code:ui" && item.title === "Account Screen")).toBe(true);
+      expect(reviewed.flow.nodes.some((item) => item.subjectRef?.id === "code:ui" && item.title === "View Account Details" && item.type === "capability")).toBe(true);
       expect(reviewed.flow.edges.some((edge) => edge.label === "loads account details from" && edge.evidence?.origin === "inferred")).toBe(true);
       expect(reviewed.flow.perspective?.coverage).toEqual({ subjects: 2, relations: 1, observedRelations: 0, inferredRelations: 1 });
     }
+  });
+
+  it("rejects a reviewer-added canonical subject that does not take a valid perspective role", async () => {
+    const input = await fixture();
+    const perspective = input.operations.find((operation) => operation.kind === "create-flow");
+    if (!perspective || perspective.kind !== "create-flow") throw new Error("Expected perspective fixture.");
+    const ui = perspective.flow.nodes.find((item) => item.subjectRef?.id === "code:ui");
+    if (!ui) throw new Error("Expected UI subject.");
+    perspective.flow.nodes = perspective.flow.nodes.filter((item) => item.id !== ui.id);
+    const baseline = structuredClone(input.operations);
+    const reviewed = structuredClone(baseline);
+    const reviewedFlow = reviewed.find((operation) => operation.kind === "create-flow");
+    if (!reviewedFlow || reviewedFlow.kind !== "create-flow") throw new Error("Expected reviewed perspective.");
+    reviewedFlow.flow.nodes.push(ui);
+    reviewedFlow.flow.edges.push({
+      id: "edge-ui-core-review",
+      source: ui.id,
+      target: "node-core",
+      label: "loads account details from",
+      lineStyle: "dashed"
+    });
+
+    expect(() => validateReviewedOperations(
+      reviewed,
+      baseline,
+      "flow-base",
+      new Set(input.scan.files.map((file) => file.relPath))
+    )).toThrow("does not fit the product-capabilities perspective");
+  });
+
+  it("deterministically removes legacy Modules hierarchy before reviewing a resumed checkpoint", async () => {
+    const input = await fixture();
+    const modules = input.operations.find((operation) => operation.kind === "create-flow");
+    if (!modules || modules.kind !== "create-flow" || !modules.flow.perspective) throw new Error("Expected perspective fixture.");
+    modules.flow.name = "Modules & Components";
+    modules.flow.perspective.kind = "modules-components";
+    modules.flow.groups = [{ id: "group-core", name: "Core hierarchy" }];
+    modules.flow.nodes = modules.flow.nodes.map((item) =>
+      item.id === "node-project" ? item : { ...item, groupId: "group-core" }
+    );
+    const progressLabels: string[] = [];
+    const result = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      requiredFlowIssues: [{
+        flowId: modules.flow.id,
+        issues: ["the module view recreates an ownership hierarchy instead of showing peer implementation collaborators"]
+      }],
+      onProgress: (progress) => progressLabels.push(progress.label),
+      callProvider: async () => response([])
+    });
+
+    const reviewed = result.operations.find((operation) => operation.kind === "create-flow" && operation.flow.id === modules.flow.id);
+    if (!reviewed || reviewed.kind !== "create-flow") throw new Error("Expected reviewed Modules flow.");
+    expect(reviewed.flow.groups).toEqual([]);
+    expect(reviewed.flow.subflows).toEqual([]);
+    expect(reviewed.flow.nodes.every((item) => !item.groupId && !item.subflowId)).toBe(true);
+    expect(progressLabels).toContain("Updating resumed module collaboration view");
+    expect(result.ledger.status).toBe("complete");
   });
 
   it("creates an evidence-bounded lens concept without inventing canonical code ownership", async () => {
@@ -674,19 +735,31 @@ describe("agentic importer architecture review", () => {
           });
         }
         expect(prompt).toContain("incorrectly claimed that structural perspective repair is unsupported");
-        return response([{
-          kind: "include-subject",
-          flowId: "flow-base--product-capabilities",
-          subjectRefId: "code:ui",
-          reason: "The canonical UI subject is required by the capability flow.",
-          citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
-        }]);
+        return response([
+          {
+            kind: "include-subject",
+            flowId: "flow-base--product-capabilities",
+            subjectRefId: "code:ui",
+            patch: { type: "capability" },
+            reason: "The canonical UI subject is required by the capability flow.",
+            citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
+          },
+          {
+            kind: "include-relationship",
+            flowId: "flow-base--product-capabilities",
+            sourceSubjectRefId: "code:ui",
+            targetSubjectRefId: "code:core",
+            label: "loads account details from",
+            reason: "The missing capability belongs in the existing product story.",
+            citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
+          }
+        ]);
       }
     });
 
     expect(perspectiveAttempts).toBe(2);
     expect(result.ledger.rejectedBatches).toBe(1);
-    expect(result.ledger.appliedEdits).toBe(1);
+    expect(result.ledger.appliedEdits).toBe(2);
     const reviewed = result.operations.find((operation) => operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
     if (reviewed?.kind === "create-flow") expect(reviewed.flow.nodes.some((item) => item.subjectRef?.id === "code:ui")).toBe(true);
   });

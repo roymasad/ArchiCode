@@ -1,17 +1,17 @@
 import path from "node:path";
 import { codebaseReviewPartitionBudget } from "../../shared/schema";
 import { buildModuleGraph } from "./aggregate";
-import { buildContentInventory } from "./inventory";
+import { buildContentInventory, type ContentInventory } from "./inventory";
 import { prepareModuleGraphForEmission } from "./emit";
 import { emitArchitectureAtlasOperations, type ReturnTypeOfArchitectureAtlas } from "./atlas";
 import { buildFileDependencyGraph } from "./fileGraph";
 import { parseFiles } from "./parsers";
 import { scanRepository } from "./scanner";
-import { CodebaseImportCancelledError, type ArchitectureLensPlan, type CodebaseImportInput, type CodebaseImportOutcome, type CodebaseImportPhaseTiming, type ImportAnnotations } from "./types";
+import { CodebaseImportCancelledError, type ArchitectureLensPlan, type CodebaseImportInput, type CodebaseImportOutcome, type CodebaseImportPhaseTiming, type FileDependencyGraph, type ImportAnnotations, type ModuleGraph, type ParsedFile } from "./types";
 import { requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations, type ArchitectureSynthesisStatus, type ImportArchitectureValidationDiagnostics } from "./mapper";
 import { enforceSemanticTruthOnAtlasOperations, semanticTruthSafeguardsForOperations, type LensCompilationDiagnostics } from "./lensFlows";
 import { compareArchitectureCandidates, evaluateImportQuality } from "./quality";
-import { indexSemanticDocuments, semanticDocumentsForCode, semanticLinksForDocuments } from "../semanticIndex";
+import { indexSemanticCode, semanticLinksForDocuments } from "../semanticIndex";
 import { addHighConfidenceRuntimeEdges } from "./runtimeEdges";
 import { buildCodeKnowledgeSnapshot, writeCodeKnowledgeSnapshot } from "./knowledgeSnapshot";
 import { rememberGraphEvidenceForFlows } from "../storage/graphEvidenceLocalState";
@@ -21,6 +21,7 @@ import { createImportSourceReader } from "./sourceCache";
 import { assertHumanFlowQuality, describeOperationPresentationDifferences, enforceFinalImportQuality, evaluateHumanFlowQuality } from "./finalQuality";
 import {
   checkpointReached,
+  IMPORTER_VERSION,
   importSettingsFingerprint,
   readCompatibleImportCheckpoint,
   repositoryContentFingerprint,
@@ -28,8 +29,6 @@ import {
   type ArchitectureProviderCallRecord,
   type ImportCheckpointStage
 } from "./importCheckpoint";
-
-const IMPORTER_VERSION = "architecture-atlas-v3";
 
 export async function runCodebaseImport(input: CodebaseImportInput): Promise<CodebaseImportOutcome> {
   const importStartedAtMs = Date.now();
@@ -78,77 +77,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   assertNotCancelled();
 
   const sourceReader = createImportSourceReader(input.projectRoot);
-  emitProgress({ phase: "parse", label: "Parsing source files", itemsTotal: scan.files.filter((file) => file.language).length });
-  const parsed = input.analysisSeed?.parsed ?? await parseFiles(input.projectRoot, scan.files, {
-    onProgress: (done, total) => emitProgress({ phase: "parse", label: "Parsing source files", itemsDone: done, itemsTotal: total }),
-    deadlineMs,
-    shouldCancel,
-    sourceReader
-  });
-  assertNotCancelled();
-  const parseSkipped = parsed.filter((file) => file.parseError?.startsWith("Skipped: import time budget")).length;
-  if (parseSkipped) {
-    const parsedCount = parsed.length - parseSkipped;
-    throw new Error(`Source parsing completed for only ${Math.round((parsedCount / Math.max(1, parsed.length)) * 100)}% of source files within the time budget. No partial graph was generated.`);
-  }
-
-  let semanticLinks: Array<{ source: string; target: string; score: number }> = [];
-  if (input.semanticEnabled) {
-    emitProgress({ phase: "semantic", label: "Building the local semantic map" });
-    try {
-      const semanticSet = await semanticDocumentsForCode(input.projectRoot, scan, parsed, { sourceReader });
-      assertNotCancelled();
-      await indexSemanticDocuments(input.projectRoot, semanticSet.documents, {
-        replaceKinds: ["code-file"],
-        coverage: semanticSet.coverage,
-        cancelled: shouldCancel,
-        onProgress: (progress) => emitProgress({
-          phase: "semantic",
-          label: progress.message,
-          detail: progress.reused !== undefined && progress.documentTotal !== undefined
-            ? `${(progress.phase === "embedding" || progress.phase === "loading-model" ? progress.completed : progress.documentTotal - progress.reused).toLocaleString()} / ${(progress.documentTotal - progress.reused).toLocaleString()} changed chunks · ${progress.reused.toLocaleString()} reused · ${semanticSet.coverage.eligibleFiles.toLocaleString()} source files covered`
-            : undefined,
-          itemsDone: progress.completed,
-          itemsTotal: progress.total
-        })
-      });
-      semanticLinks = await semanticLinksForDocuments(input.projectRoot, semanticSet.documents.map((document) => document.key));
-      if (!semanticSet.coverage.complete) throw new Error(`Semantic coverage is incomplete: ${semanticSet.coverage.indexedFiles}/${semanticSet.coverage.eligibleFiles} eligible files indexed.`);
-    } catch (error) {
-      if (shouldCancel()) throw new CodebaseImportCancelledError();
-      throw new Error(`Semantic indexing failed. ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  assertNotCancelled();
-
-  emitProgress({ phase: "resolve", label: "Resolving import statements" });
-  const fileGraph = await buildFileDependencyGraph(input.projectRoot, scan, parsed, {
-    onProgress: (done, total) => emitProgress({ phase: "resolve", label: "Resolving import statements", itemsDone: done, itemsTotal: total }),
-    shouldCancel
-  });
-  assertNotCancelled();
-  if (fileGraph.resolutionRate < 0.85 && fileGraph.unresolved.length > 5) {
-    throw new Error(`Internal import resolution was insufficient: ${Math.round(fileGraph.resolutionRate * 100)}% resolved with ${fileGraph.unresolved.length} unresolved imports.`);
-  }
-
-  emitProgress({ phase: "cluster", label: "Clustering files into modules" });
-  // Rank the bounded behavioral inventory with the resolved dependency graph.
-  // Parsed source bytes are already in the per-import cache, so this adds no
-  // second disk pass while avoiding alphabetical large-repository blind spots.
-  const inventory = await buildContentInventory(input.projectRoot, scan, { sourceReader, fileGraph });
-  addHighConfidenceRuntimeEdges(fileGraph, inventory);
-  const moduleGraph = buildModuleGraph({
-    scan,
-    parsed,
-    fileGraph,
-    levels: input.levels,
-    detail: input.detail,
-    granularity: input.granularity,
-    inventory,
-    semanticLinks
-  });
-
-  emitProgress({ phase: "cluster", label: "Checking resumable import state" });
+  emitProgress({ phase: "scan", label: "Verifying saved import state" });
   const repositoryFingerprint = await repositoryContentFingerprint(scan, sourceReader);
   const settingsFingerprint = importSettingsFingerprint(input, IMPORTER_VERSION);
   const savedCheckpoint = input.persistKnowledgeSnapshot
@@ -159,6 +88,100 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       settingsFingerprint
     })
     : null;
+  const restoredAnalysis = savedCheckpoint?.analysisArtifacts;
+  let parsed: ParsedFile[];
+  let fileGraph: FileDependencyGraph;
+  let inventory: ContentInventory;
+  let moduleGraph: ModuleGraph;
+
+  if (restoredAnalysis) {
+    parsed = restoredAnalysis.parsed;
+    fileGraph = {
+      ...restoredAnalysis.fileGraph,
+      externalsByFile: new Map(
+        Array.isArray(restoredAnalysis.fileGraph.externalsByFile)
+          ? restoredAnalysis.fileGraph.externalsByFile
+          : []
+      )
+    };
+    inventory = restoredAnalysis.inventory;
+    moduleGraph = restoredAnalysis.moduleGraph;
+    emitProgress({
+      phase: checkpointReached(savedCheckpoint.stage, "review-ready") ? "review" : "annotate",
+      label: `Resuming codebase import after ${savedCheckpoint.stage}`,
+      detail: "Repository contents and import settings match the saved checkpoint. Restored deterministic analysis; parsing, semantic indexing, import resolution, and clustering will not be repeated.",
+      resumable: true
+    });
+  } else {
+    emitProgress({ phase: "parse", label: "Parsing source files", itemsTotal: scan.files.filter((file) => file.language).length });
+    parsed = input.analysisSeed?.parsed ?? await parseFiles(input.projectRoot, scan.files, {
+      onProgress: (done, total) => emitProgress({ phase: "parse", label: "Parsing source files", itemsDone: done, itemsTotal: total }),
+      deadlineMs,
+      shouldCancel,
+      sourceReader
+    });
+    assertNotCancelled();
+    const parseSkipped = parsed.filter((file) => file.parseError?.startsWith("Skipped: import time budget")).length;
+    if (parseSkipped) {
+      const parsedCount = parsed.length - parseSkipped;
+      throw new Error(`Source parsing completed for only ${Math.round((parsedCount / Math.max(1, parsed.length)) * 100)}% of source files within the time budget. No partial graph was generated.`);
+    }
+
+    let semanticLinks: Array<{ source: string; target: string; score: number }> = [];
+    if (input.semanticEnabled) {
+      emitProgress({ phase: "semantic", label: "Building the local semantic map" });
+      try {
+        const semanticSet = await indexSemanticCode(input.projectRoot, scan, parsed, {
+          sourceReader,
+          cancelled: shouldCancel,
+          onProgress: (progress) => emitProgress({
+            phase: "semantic",
+            label: progress.message,
+            detail: progress.reused !== undefined && progress.documentTotal !== undefined
+              ? `${(progress.phase === "embedding" || progress.phase === "loading-model" ? progress.completed : progress.documentTotal - progress.reused).toLocaleString()} / ${(progress.documentTotal - progress.reused).toLocaleString()} changed chunks · ${progress.reused.toLocaleString()} reused`
+              : undefined,
+            itemsDone: progress.completed,
+            itemsTotal: progress.total
+          })
+        });
+        assertNotCancelled();
+        semanticLinks = await semanticLinksForDocuments(input.projectRoot, semanticSet.documentKeys);
+        if (!semanticSet.coverage.complete) throw new Error(`Semantic coverage is incomplete: ${semanticSet.coverage.indexedFiles}/${semanticSet.coverage.eligibleFiles} eligible files indexed.`);
+      } catch (error) {
+        if (shouldCancel()) throw new CodebaseImportCancelledError();
+        throw new Error(`Semantic indexing failed. ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    assertNotCancelled();
+
+    emitProgress({ phase: "resolve", label: "Resolving import statements" });
+    fileGraph = await buildFileDependencyGraph(input.projectRoot, scan, parsed, {
+      onProgress: (done, total) => emitProgress({ phase: "resolve", label: "Resolving import statements", itemsDone: done, itemsTotal: total }),
+      shouldCancel
+    });
+    assertNotCancelled();
+    if (fileGraph.resolutionRate < 0.85 && fileGraph.unresolved.length > 5) {
+      throw new Error(`Internal import resolution was insufficient: ${Math.round(fileGraph.resolutionRate * 100)}% resolved with ${fileGraph.unresolved.length} unresolved imports.`);
+    }
+
+    emitProgress({ phase: "cluster", label: "Clustering files into modules" });
+    // Rank the bounded behavioral inventory with the resolved dependency graph.
+    // Parsed source bytes are already in the per-import cache, so this adds no
+    // second disk pass while avoiding alphabetical large-repository blind spots.
+    inventory = await buildContentInventory(input.projectRoot, scan, { sourceReader, fileGraph, parsed });
+    addHighConfidenceRuntimeEdges(fileGraph, inventory);
+    moduleGraph = buildModuleGraph({
+      scan,
+      parsed,
+      fileGraph,
+      levels: input.levels,
+      detail: input.detail,
+      granularity: input.granularity,
+      inventory,
+      semanticLinks
+    });
+  }
+
   let checkpointStage: ImportCheckpointStage | undefined = savedCheckpoint?.stage;
   let annotations: ImportAnnotations | null = savedCheckpoint?.annotations ?? null;
   let lensPlans: ArchitectureLensPlan[] = savedCheckpoint?.lensPlans ?? [];
@@ -181,12 +204,14 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     architectureProviderCalls.push(...(savedCheckpoint.architectureProviderCalls ?? []));
     architectureProviderSequence = architectureProviderCalls.reduce((max, call) => Math.max(max, call.sequence), 0);
     degraded.push(...(savedCheckpoint.degraded ?? []));
-    emitProgress({
-      phase: "annotate",
-      label: `Resuming codebase import after ${savedCheckpoint.stage}`,
-      detail: "Repository contents and import settings match the saved checkpoint; completed stages will not be repeated.",
-      resumable: true
-    });
+    if (!restoredAnalysis) {
+      emitProgress({
+        phase: checkpointReached(savedCheckpoint.stage, "review-ready") ? "review" : "annotate",
+        label: `Resuming codebase import after ${savedCheckpoint.stage}`,
+        detail: "Repository contents and import settings match the saved checkpoint. This older checkpoint is being upgraded once so future resumes can restore deterministic analysis directly.",
+        resumable: true
+      });
+    }
   }
   const hasReached = (stage: ImportCheckpointStage): boolean =>
     checkpointStage ? checkpointReached(checkpointStage, stage) : false;
@@ -215,11 +240,31 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       compiledLensRepair,
       architectureProviderCalls,
       degraded,
+      analysisArtifacts: {
+        parsed,
+        fileGraph: {
+          ...fileGraph,
+          externalsByFile: [...fileGraph.externalsByFile.entries()]
+        },
+        inventory,
+        moduleGraph
+      },
+      resumeSettings: {
+        levels: input.levels,
+        detail: input.detail,
+        granularity: input.granularity,
+        reviewEffort: input.reviewEffort ?? "balanced"
+      },
       atlas,
       operations
     }, input.persistKnowledgeSnapshot ?? false);
     return input.persistKnowledgeSnapshot === true;
   };
+  if (savedCheckpoint && !restoredAnalysis) {
+    // Upgrade older checkpoints after their one required compatibility rebuild.
+    // The stage is unchanged; no model work is repeated or silently accepted.
+    await persistCheckpoint(savedCheckpoint.stage, savedCheckpoint.atlas, savedCheckpoint.operations);
+  }
   if (input.callProvider && !hasReached("analysis-ready")) {
     const resumable = await persistCheckpoint("analysis-ready");
     if (resumable) {
@@ -519,7 +564,15 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         }
       });
       if (reviewed.ledger.status !== "complete") {
-        throw new Error(`Selected architecture review did not complete safely (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} partitions).`);
+        const failedPartitions = reviewed.ledger.unitResults
+          .filter((unit) => unit.unresolved.some((item) => /could not produce a valid safe patch/i.test(item)))
+          .slice(-3)
+          .map((unit) => `${unit.flowId}: ${unit.unresolved.at(-1)}`)
+          .filter((item): item is string => Boolean(item));
+        throw new Error(
+          `Selected architecture review did not complete safely (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} partitions).`
+          + (failedPartitions.length ? ` ${failedPartitions.join(" ")}` : "")
+        );
       }
       operations = reviewed.operations;
       review = reviewed.ledger;
@@ -567,7 +620,9 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     phaseTimings.push({ phase: activePhase.phase, label: activePhase.label, startedAt: activePhase.startedAt, completedAt: new Date(now).toISOString(), durationMs: now - activePhase.startedAtMs });
     activePhase = undefined;
   }
-  const quality = evaluateImportQuality(finalGraph, scan, operations);
+  // Report the graph people can actually explore after visibility and edge-density
+  // projection, not a richer internal graph that was never emitted to the canvas.
+  const quality = evaluateImportQuality(preparedModuleGraph, scan, operations);
   if (input.persistKnowledgeSnapshot) {
     const completedAtMs = Date.now();
     const completedAt = new Date(completedAtMs).toISOString();

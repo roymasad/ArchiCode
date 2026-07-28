@@ -6,6 +6,8 @@ import { evaluateHumanFlowQuality, evaluateHumanFlowQualityAssessments, type Hum
 
 export type ImportQualityReport = {
   sourceCoverage: number;
+  /** Human navigability of the canonical Codebase Structure flow. */
+  structureNavigability?: ArchitectureNavigability;
   uniqueClusterIds: boolean;
   typedEdgeRate: number;
   entrypointCoverage: number;
@@ -32,7 +34,94 @@ export type ArchitectureFitness = {
   score: number;
   criticalIssues: string[];
   warnings: string[];
+  navigability: ArchitectureNavigability;
 };
+
+export type ArchitectureNavigability = {
+  sourceFiles: number;
+  representedFiles: number;
+  leafCoveredFiles: number;
+  leafCoverage: number;
+  parentOnlyFiles: number;
+  unrepresentedFiles: number;
+  rootCount: number;
+  leafCount: number;
+  largestRootFiles: number;
+  largestRootShare: number;
+  largestLeafFiles: number;
+  largestLeafShare: number;
+  largestCatchAllFiles: number;
+  largestCatchAllShare: number;
+  crossRootRelationships: number;
+};
+
+const NON_ARCHITECTURE_SOURCE_ROLES = new Set(["test", "fixture", "generated", "asset", "docs", "tooling"]);
+
+function architectureSourceFiles(scan: RepoScan): string[] {
+  return scan.files
+    .filter((file) =>
+      Boolean(file.detectedLanguage ?? file.language)
+      && !NON_ARCHITECTURE_SOURCE_ROLES.has(file.role ?? "production")
+    )
+    .map((file) => file.relPath);
+}
+
+/** Measures whether Codebase Structure is actually explorable, not merely covered by broad ancestors. */
+export function evaluateArchitectureNavigability(graph: ModuleGraph, scan: RepoScan): ArchitectureNavigability {
+  const sourceFiles = architectureSourceFiles(scan);
+  const sourceSet = new Set(sourceFiles);
+  const byId = new Map(graph.clusters.map((cluster) => [cluster.id, cluster]));
+  const parentIds = new Set(graph.clusters.flatMap((cluster) =>
+    cluster.parentClusterId && cluster.files.some((file) => sourceSet.has(file))
+      ? [cluster.parentClusterId]
+      : []
+  ));
+  const roots = graph.clusters.filter((cluster) => cluster.tier === 1 && cluster.files.some((file) => sourceSet.has(file)));
+  const leaves = graph.clusters.filter((cluster) => !parentIds.has(cluster.id) && cluster.files.some((file) => sourceSet.has(file)));
+  const represented = new Set(graph.clusters.flatMap((cluster) => cluster.files.filter((file) => sourceSet.has(file))));
+  const leafCovered = new Set(leaves.flatMap((cluster) => cluster.files.filter((file) => sourceSet.has(file))));
+  const eligibleCount = sourceFiles.length;
+  const eligibleFilesIn = (cluster: ModuleGraph["clusters"][number]): number =>
+    new Set(cluster.files.filter((file) => sourceSet.has(file))).size;
+  const largestRootFiles = Math.max(0, ...roots.map(eligibleFilesIn));
+  const largestLeafFiles = Math.max(0, ...leaves.map(eligibleFilesIn));
+  const catchAllLeaves = leaves.filter((cluster) => /(?:^|[\s·/()_-])(?:other|miscellaneous|uncategorized|unassigned)(?:$|[\s·/()_-])/i.test(`${cluster.title} ${cluster.path}`));
+  const largestCatchAllFiles = Math.max(0, ...catchAllLeaves.map(eligibleFilesIn));
+
+  const rootFor = (clusterId: string): string | undefined => {
+    let current = byId.get(clusterId);
+    const seen = new Set<string>();
+    while (current?.parentClusterId && !seen.has(current.id)) {
+      seen.add(current.id);
+      current = byId.get(current.parentClusterId);
+    }
+    return current?.id;
+  };
+  const crossRootPairs = new Set<string>();
+  for (const edge of graph.edges) {
+    const sourceRoot = rootFor(edge.source);
+    const targetRoot = rootFor(edge.target);
+    if (sourceRoot && targetRoot && sourceRoot !== targetRoot) crossRootPairs.add(`${sourceRoot}\0${targetRoot}`);
+  }
+
+  return {
+    sourceFiles: eligibleCount,
+    representedFiles: represented.size,
+    leafCoveredFiles: leafCovered.size,
+    leafCoverage: eligibleCount ? leafCovered.size / eligibleCount : 1,
+    parentOnlyFiles: [...represented].filter((file) => !leafCovered.has(file)).length,
+    unrepresentedFiles: sourceFiles.filter((file) => !represented.has(file)).length,
+    rootCount: roots.length,
+    leafCount: leaves.length,
+    largestRootFiles,
+    largestRootShare: eligibleCount ? largestRootFiles / eligibleCount : 0,
+    largestLeafFiles,
+    largestLeafShare: eligibleCount ? largestLeafFiles / eligibleCount : 0,
+    largestCatchAllFiles,
+    largestCatchAllShare: eligibleCount ? largestCatchAllFiles / eligibleCount : 0,
+    crossRootRelationships: crossRootPairs.size
+  };
+}
 
 function projectionFor(graph: ModuleGraph, id: string) {
   return graph.projections?.find((projection) => projection.id === id);
@@ -84,6 +173,7 @@ export function mixedRuntimeBoundaryIssues(graph: ModuleGraph): string[] {
 export function evaluateArchitectureFitness(graph: ModuleGraph, scan: RepoScan): ArchitectureFitness {
   const criticalIssues: string[] = [];
   const warnings: string[] = [];
+  const navigability = evaluateArchitectureNavigability(graph, scan);
   const byId = new Map(graph.clusters.map((cluster) => [cluster.id, cluster]));
   const system = projectionFor(graph, "system");
   const functional = projectionFor(graph, "functional");
@@ -162,16 +252,35 @@ export function evaluateArchitectureFitness(graph: ModuleGraph, scan: RepoScan):
     }
   }
 
-  const sourceFiles = scan.files.filter((file) => file.detectedLanguage ?? file.language).map((file) => file.relPath);
-  const topLevelCoverage = new Set(graph.clusters.filter((cluster) => cluster.tier === 1).flatMap((cluster) => cluster.files));
-  const sourceCoverage = sourceFiles.length ? sourceFiles.filter((file) => topLevelCoverage.has(file)).length / sourceFiles.length : 1;
-  if (sourceCoverage < 0.98) criticalIssues.push(`Top-level evidence covers only ${Math.round(sourceCoverage * 100)}% of source files.`);
+  if (navigability.unrepresentedFiles) {
+    criticalIssues.push(`${navigability.unrepresentedFiles} architecture source files are absent from Codebase Structure.`);
+  }
+  if (graph.levels !== "1" && navigability.leafCoverage < 1) {
+    warnings.push(
+      `Codebase Structure drill-down reaches only ${Math.round(navigability.leafCoverage * 100)}% of architecture source files; `
+      + `${navigability.parentOnlyFiles} remain visible only through broad parent nodes.`
+    );
+  }
+  if (graph.levels !== "1" && navigability.sourceFiles >= 20 && navigability.largestCatchAllShare > 0.35) {
+    warnings.push(
+      `A catch-all Codebase Structure leaf contains ${navigability.largestCatchAllFiles}/${navigability.sourceFiles} architecture source files.`
+    );
+  } else if (graph.levels !== "1" && navigability.sourceFiles >= 20 && navigability.largestLeafShare > 0.6) {
+    warnings.push(
+      `The largest Codebase Structure leaf contains ${navigability.largestLeafFiles}/${navigability.sourceFiles} architecture source files.`
+    );
+  }
+  if (navigability.sourceFiles >= 20 && navigability.largestRootShare > 0.75) {
+    warnings.push(
+      `One Codebase Structure root contains ${navigability.largestRootFiles}/${navigability.sourceFiles} architecture source files.`
+    );
+  }
 
   const score = Math.max(0, 100
     - criticalIssues.length * 24
     - warnings.length * 6
-    - Math.round((1 - sourceCoverage) * 30));
-  return { score, criticalIssues, warnings };
+    - Math.round((1 - navigability.leafCoverage) * 30));
+  return { score, criticalIssues, warnings, navigability };
 }
 
 export function compareArchitectureCandidates(baseline: ModuleGraph, candidate: ModuleGraph, scan: RepoScan): {
@@ -183,8 +292,28 @@ export function compareArchitectureCandidates(baseline: ModuleGraph, candidate: 
   const baselineFitness = evaluateArchitectureFitness(baseline, scan);
   const candidateFitness = evaluateArchitectureFitness(candidate, scan);
   const newCritical = candidateFitness.criticalIssues.filter((issue) => !baselineFitness.criticalIssues.includes(issue));
+  const baselineNavigation = baselineFitness.navigability;
+  const candidateNavigation = candidateFitness.navigability;
+  const navigationRegressions = [
+    ...(candidate.levels !== "1"
+      && candidateNavigation.leafCoverage + 0.05 < baselineNavigation.leafCoverage
+      ? [
+          `Codebase Structure drill-down coverage fell from ${Math.round(baselineNavigation.leafCoverage * 100)}% `
+          + `to ${Math.round(candidateNavigation.leafCoverage * 100)}%`
+        ]
+      : []),
+    ...(baselineNavigation.crossRootRelationships >= 4
+      && candidateNavigation.crossRootRelationships <= Math.floor(baselineNavigation.crossRootRelationships / 4)
+      && candidateNavigation.largestRootFiles > baselineNavigation.largestRootFiles * 1.5
+      ? [
+          `Codebase Structure preserved only ${candidateNavigation.crossRootRelationships}/${baselineNavigation.crossRootRelationships} `
+          + "cross-area relationships while collapsing source ownership"
+        ]
+      : [])
+  ];
   const reasons = [
     ...newCritical.map((issue) => `introduced critical regression: ${issue}`),
+    ...navigationRegressions,
     ...(candidateFitness.criticalIssues.length > baselineFitness.criticalIssues.length ? ["increased the number of failed architecture contracts"] : []),
     // One non-critical warning costs six points. Permit that single warning so
     // a more useful functional hierarchy is not rejected merely for being less
@@ -208,15 +337,16 @@ export function evaluateImportQuality(
       - humanIssues.filter((issue) => issue.severity === "blocking").length * 30
       - humanIssues.filter((issue) => issue.severity === "warning").length * 8)
     : architectureFitness.score;
-  const sourceFiles = scan.files.filter((file) => file.detectedLanguage ?? file.language).map((file) => file.relPath);
-  const parserSupportedFiles = scan.files.filter((file) => file.language).length;
-  const tierOneFiles = new Set(graph.clusters.filter((cluster) => cluster.tier === 1).flatMap((cluster) => cluster.files));
-  const coveredSources = sourceFiles.filter((file) => tierOneFiles.has(file));
+  const sourceFiles = architectureSourceFiles(scan);
+  const sourceFileSet = new Set(sourceFiles);
+  const parserSupportedFiles = scan.files.filter((file) => sourceFileSet.has(file.relPath) && file.language).length;
+  const navigability = architectureFitness.navigability;
   const clusterIds = graph.clusters.map((cluster) => cluster.id);
   const typedEdges = graph.edges.filter((edge) => edge.kinds?.length || edge.relationKinds?.length);
   const coveredEntrypoints = graph.entrypoints.filter((entrypoint) => graph.clusters.some((cluster) => cluster.files.includes(entrypoint)));
   const report: ImportQualityReport = {
-    sourceCoverage: sourceFiles.length ? coveredSources.length / sourceFiles.length : 1,
+    sourceCoverage: navigability.leafCoverage,
+    structureNavigability: navigability,
     uniqueClusterIds: new Set(clusterIds).size === clusterIds.length,
     typedEdgeRate: graph.edges.length ? typedEdges.length / graph.edges.length : 1,
     entrypointCoverage: graph.entrypoints.length ? coveredEntrypoints.length / graph.entrypoints.length : 1,
@@ -240,7 +370,12 @@ export function evaluateImportQuality(
     // report; importer/clustering failures must not masquerade as code defects.
     warnings: [...architectureFitness.warnings]
   };
-  if (report.sourceCoverage < 1) report.warnings.push(`Only ${Math.round(report.sourceCoverage * 100)}% of source files are represented at the top level.`);
+  if (report.sourceCoverage < 1) {
+    report.warnings.push(
+      `Codebase Structure drill-down reaches ${Math.round(report.sourceCoverage * 100)}% of architecture source files`
+      + `${navigability.parentOnlyFiles ? `; ${navigability.parentOnlyFiles} remain parent-only` : ""}.`
+    );
+  }
   if (!report.uniqueClusterIds) report.warnings.push("Cluster IDs are not unique.");
   if (report.typedEdgeRate < 0.8) report.warnings.push(`Only ${Math.round(report.typedEdgeRate * 100)}% of module edges retain relationship types.`);
   if (report.entrypointCoverage < 1) report.warnings.push("Some detected entrypoints are not represented by a cluster.");

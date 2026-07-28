@@ -249,7 +249,7 @@ export function CodebaseOnboardingWizard() {
   const providerReady = Boolean(providerIsLlm && enabledProviderHealth?.ok);
   const mapping = codebaseOnboarding?.mapping ?? null;
   const completedSummary = mapping?.result ?? null;
-  const mappingInProgress = Boolean(mapping && !mapping.error && !completedSummary);
+  const mappingInProgress = Boolean(mapping && !mapping.paused && !mapping.error && !completedSummary);
   const elapsedLabel = completedSummary
     ? formatElapsedTime(completedSummary.durationMs)
     : mapping?.startedAtMs
@@ -412,12 +412,18 @@ export function CodebaseOnboardingWizard() {
               <Button type="button" variant="secondary" onClick={() => void cancelCodebaseOnboardingRun()}>{t("{{value1}} {{value2}}", { value1: t("Cancel import"), value2: " " })}</Button>
             ) : (
               <Button type="button" variant="secondary" onClick={dismissCodebaseOnboarding}>
-                {mapping?.error ? t("Close") : t("Skip for now")}
+                {mapping?.error || mapping?.resumable ? t("Close") : t("Skip for now")}
               </Button>
             )}
             <Button type="button" variant="primary" disabled={!providerReady || mappingInProgress} onClick={() => void startCodebaseOnboardingRun(selections)}>
               <Sparkles size={15} />
-              <span>{mapping?.error ? (mapping.resumable ? t("Resume import") : t("Try again")) : mappingInProgress ? t("Mapping codebase") : t("Generate map with AI")}</span>
+              <span>{mapping?.resumable && !mappingInProgress
+                ? t("Resume import")
+                : mapping?.error
+                  ? t("Try again")
+                  : mappingInProgress
+                    ? t("Mapping codebase")
+                    : t("Generate map with AI")}</span>
             </Button>
             </>}
           </div>

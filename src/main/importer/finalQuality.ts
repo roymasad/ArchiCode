@@ -12,10 +12,12 @@ type QualityCounters = {
   unresolvedDurabilityContradictions: number;
 };
 
+type QualityPerspective = NonNullable<Flow["perspective"]>["kind"] | "codebase-structure";
+
 export type HumanFlowQualityIssue = {
   flowId: string;
   flowName: string;
-  perspective: NonNullable<Flow["perspective"]>["kind"];
+  perspective: QualityPerspective;
   severity: "blocking" | "warning";
   message: string;
 };
@@ -23,7 +25,7 @@ export type HumanFlowQualityIssue = {
 export type HumanFlowQualityAssessment = {
   flowId: string;
   flowName: string;
-  perspective: NonNullable<Flow["perspective"]>["kind"];
+  perspective: QualityPerspective;
   question: string;
   status: "pass" | "warning" | "fail";
   score: number;
@@ -133,8 +135,11 @@ function addPerspectiveContractIssues(
       add("warning", "the capabilities are not connected to adjacent capabilities or the implementation that enables them");
     }
   }
-  if (kind === "modules-components" && nodes.length >= 12 && !flow.subflows.length && !flow.groups.length) {
-    add("blocking", "the module view is a flat inventory instead of a curated, navigable decomposition");
+  if (kind === "modules-components" && (flow.subflows.length || flow.groups.length)) {
+    add("blocking", "the module view recreates an ownership hierarchy instead of showing peer implementation collaborators");
+  }
+  if (kind === "modules-components" && nodes.length >= 4 && !edges.length) {
+    add("warning", "the module view names responsibilities but shows no observed collaboration between them");
   }
   if (kind === "dependency-health" && nodes.length >= 3) {
     const findings = nodes.filter((node) => nodeMatches(node, /\b(?:architecture-finding|finding|cycle|coupling|dependency-risk|risk)\b/i));
@@ -149,6 +154,60 @@ function subjectRefId(node: Pick<ArchicodeNode, "subjectRef"> | undefined): stri
   return node?.subjectRef?.id;
 }
 
+function codebaseStructureIssues(operations: ResearchGraphOperation[]): HumanFlowQualityIssue[] {
+  const evidenceFlow = operations.find((operation) =>
+    operation.kind === "update-flow"
+    && operation.patch.name === "Codebase Structure (Evidence)"
+  );
+  if (!evidenceFlow || evidenceFlow.kind !== "update-flow") return [];
+  const flowId = evidenceFlow.flowId;
+  const flowName = evidenceFlow.patch.name ?? "Codebase Structure (Evidence)";
+  const nodes = operations.flatMap((operation) =>
+    operation.kind === "create-node" && operation.flowId === flowId && operation.node.id !== "node-project"
+      ? [operation.node]
+      : []
+  );
+  const subflows = operations.flatMap((operation) =>
+    operation.kind === "create-subflow" && operation.flowId === flowId
+      ? [operation.subflow]
+      : []
+  );
+  const subflowIds = new Set(subflows.map((subflow) => subflow.id));
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const issues: HumanFlowQualityIssue[] = [];
+  const add = (severity: HumanFlowQualityIssue["severity"], message: string): void => {
+    issues.push({ flowId, flowName, perspective: "codebase-structure", severity, message });
+  };
+
+  if (!nodes.length) add("blocking", "the canonical code structure contains no implementation subjects");
+  const orphanedNodes = nodes.filter((node) => node.subflowId && !subflowIds.has(node.subflowId));
+  if (orphanedNodes.length) {
+    add("blocking", `${orphanedNodes.length} implementation subjects point to missing drill-down scopes`);
+  }
+  const orphanedSubflows = subflows.filter((subflow) => subflow.parentNodeId && !nodeIds.has(subflow.parentNodeId));
+  if (orphanedSubflows.length) {
+    add("blocking", `${orphanedSubflows.length} drill-down scopes are not anchored to a visible parent subject`);
+  }
+  const emptySubflows = subflows.filter((subflow) => !nodes.some((node) => node.subflowId === subflow.id));
+  if (emptySubflows.length) {
+    add("blocking", `${emptySubflows.length} advertised drill-down scopes contain no implementation subjects`);
+  }
+
+  const topLevelNodes = nodes.filter((node) => !node.subflowId);
+  const rootEdges = operations.flatMap((operation) =>
+    operation.kind === "create-edge"
+      && operation.flowId === flowId
+      && topLevelNodes.some((node) => node.id === operation.edge.source)
+      && topLevelNodes.some((node) => node.id === operation.edge.target)
+      ? [operation.edge]
+      : []
+  );
+  if (topLevelNodes.length >= 4 && !rootEdges.length) {
+    add("warning", "the top-level code areas have no visible observed relationships");
+  }
+  return issues;
+}
+
 function duplicateModulesIssues(operations: ResearchGraphOperation[]): HumanFlowQualityIssue[] {
   const evidenceFlowId = operations.find((operation) =>
     operation.kind === "update-flow"
@@ -161,42 +220,109 @@ function duplicateModulesIssues(operations: ResearchGraphOperation[]): HumanFlow
       : []
   ));
   const evidenceSubjects = new Set([...evidenceNodes.values()].flatMap((node) =>
-    node.id !== "node-project" && subjectRefId(node) ? [subjectRefId(node) as string] : []
+    node.id !== "node-project" && !node.subflowId && !node.groupId && subjectRefId(node) ? [subjectRefId(node) as string] : []
   ));
-  const evidenceRelations = new Set(operations.flatMap((operation) => {
-    if (operation.kind !== "create-edge" || operation.flowId !== evidenceFlowId.flowId) return [];
-    const source = subjectRefId(evidenceNodes.get(operation.edge.source));
-    const target = subjectRefId(evidenceNodes.get(operation.edge.target));
-    return source && target ? [`${source}->${target}`] : [];
-  }));
   if (evidenceSubjects.size < 4) return [];
   return operations.flatMap((operation): HumanFlowQualityIssue[] => {
     if (operation.kind !== "create-flow" || operation.flow.perspective?.kind !== "modules-components") return [];
-    if (operation.flow.subflows.length || operation.flow.groups.length) return [];
-    const nodesById = new Map(operation.flow.nodes.map((node) => [node.id, node]));
     const subjects = new Set(operation.flow.nodes.flatMap((node) =>
       node.id !== "node-project" && subjectRefId(node) ? [subjectRefId(node) as string] : []
     ));
     if (subjects.size < 4) return [];
-    const relations = new Set(operation.flow.edges.flatMap((edge) => {
-      const source = subjectRefId(nodesById.get(edge.source));
-      const target = subjectRefId(nodesById.get(edge.target));
-      return source && target ? [`${source}->${target}`] : [];
-    }));
-    const subjectOverlap = [...subjects].filter((id) => evidenceSubjects.has(id)).length / evidenceSubjects.size;
-    const relationOverlap = evidenceRelations.size
-      ? [...relations].filter((id) => evidenceRelations.has(id)).length / evidenceRelations.size
-      : 0;
-    return subjectOverlap >= 0.9 && relationOverlap >= 0.9
+    const intersection = [...subjects].filter((id) => evidenceSubjects.has(id)).length;
+    const selectionOverlap = intersection / Math.min(subjects.size, evidenceSubjects.size);
+    const sizeRatio = subjects.size / evidenceSubjects.size;
+    return selectionOverlap >= 0.85 && sizeRatio >= 0.75 && sizeRatio <= 1.25
       ? [{
         flowId: operation.flow.id,
         flowName: operation.flow.name,
         perspective: "modules-components",
         severity: "blocking",
-        message: `the curated module view repeats ${Math.round(subjectOverlap * 100)}% of the evidence subjects and ${Math.round(relationOverlap * 100)}% of its relationships`
+        message: `the collaboration view repeats ${Math.round(selectionOverlap * 100)}% of the Codebase Structure top-level selection instead of presenting a distinct implementation perspective`
       }]
       : [];
   });
+}
+
+function duplicateSystemContextIssues(operations: ResearchGraphOperation[]): HumanFlowQualityIssue[] {
+  const evidenceFlow = operations.find((operation) =>
+    operation.kind === "update-flow"
+    && operation.patch.name === "Codebase Structure (Evidence)"
+  );
+  if (!evidenceFlow || evidenceFlow.kind !== "update-flow") return [];
+  const evidenceTopLevelSubjects = new Set(operations.flatMap((operation) =>
+    operation.kind === "create-node"
+      && operation.flowId === evidenceFlow.flowId
+      && operation.node.id !== "node-project"
+      && !operation.node.subflowId
+      && !operation.node.groupId
+      && subjectRefId(operation.node)
+      ? [subjectRefId(operation.node) as string]
+      : []
+  ));
+  return operations.flatMap((operation): HumanFlowQualityIssue[] => {
+    if (operation.kind !== "create-flow" || operation.flow.perspective?.kind !== "system-context") return [];
+    const nodes = operation.flow.nodes.filter((node) => node.id !== "node-project");
+    if (nodes.length < 2) return [];
+    const contextualBoundaryNodes = nodes.filter((node) => node.subjectRef?.kind !== "code");
+    if (contextualBoundaryNodes.length) return [];
+    const subjects = nodes.flatMap((node) => subjectRefId(node) ? [subjectRefId(node) as string] : []);
+    const repeated = subjects.filter((id) => evidenceTopLevelSubjects.has(id)).length;
+    const overlap = subjects.length ? repeated / subjects.length : 0;
+    return overlap >= 0.8
+      ? [{
+        flowId: operation.flow.id,
+        flowName: operation.flow.name,
+        perspective: "system-context",
+        severity: "blocking",
+        message: `the system overview repeats ${Math.round(overlap * 100)}% of Codebase Structure's top-level implementation subjects without an observed actor, entrypoint, public interface, or external boundary`
+      }]
+      : [];
+  });
+}
+
+function runtimeBoundaryCoverageIssues(operations: ResearchGraphOperation[]): HumanFlowQualityIssue[] {
+  const systemFlow = operations.find((operation): operation is Extract<ResearchGraphOperation, { kind: "create-flow" }> =>
+    operation.kind === "create-flow" && operation.flow.perspective?.kind === "system-context"
+  );
+  const runtimeFlow = operations.find((operation): operation is Extract<ResearchGraphOperation, { kind: "create-flow" }> =>
+    operation.kind === "create-flow" && operation.flow.perspective?.kind === "runtime-integrations"
+  );
+  if (!systemFlow || !runtimeFlow) return [];
+  const importantSystemNodes = systemFlow.flow.nodes.filter((node) =>
+    node.id !== "node-project" && node.subjectRef && explainsObservedBoundary(node)
+  );
+  if (!importantSystemNodes.length) return [];
+  const runtimeSubjects = new Set(runtimeFlow.flow.nodes.flatMap((node) => subjectRefId(node) ? [subjectRefId(node) as string] : []));
+  const claimsOverlap = (left: ArchicodeNode, right: ArchicodeNode): boolean =>
+    (left.implementationScope?.claims ?? []).some((leftClaim) =>
+      (right.implementationScope?.claims ?? []).some((rightClaim) =>
+        leftClaim.path === rightClaim.path
+        || (leftClaim.kind === "directory" && rightClaim.path.startsWith(`${leftClaim.path.replace(/\/$/, "")}/`))
+        || (rightClaim.kind === "directory" && leftClaim.path.startsWith(`${rightClaim.path.replace(/\/$/, "")}/`))
+      )
+    );
+  const runtimeCovers = (node: ArchicodeNode): boolean =>
+    runtimeSubjects.has(subjectRefId(node) as string)
+    || runtimeFlow.flow.nodes.some((runtimeNode) => runtimeNode.id !== "node-project" && claimsOverlap(node, runtimeNode));
+  const covered = importantSystemNodes.filter(runtimeCovers);
+  const required = Math.min(3, Math.max(1, Math.ceil(importantSystemNodes.length / 2)));
+  const missingEntrypoints = importantSystemNodes.filter((node) =>
+    /\bentrypoint\b/i.test(node.customProperties["Included because"] ?? "")
+    && !runtimeCovers(node)
+  );
+  if (covered.length >= required && !missingEntrypoints.length) return [];
+  const details = [
+    covered.length < required ? `covers ${covered.length}/${importantSystemNodes.length} detected major boundaries` : "",
+    missingEntrypoints.length ? `omits detected entrypoint ${missingEntrypoints.map((node) => node.title).join(", ")}` : ""
+  ].filter(Boolean).join(" and ");
+  return [{
+    flowId: runtimeFlow.flow.id,
+    flowName: runtimeFlow.flow.name,
+    perspective: "runtime-integrations",
+    severity: "blocking",
+    message: `the runtime story ${details}`
+  }];
 }
 
 /** Human-legibility contracts applied to the actual flows users will explore. */
@@ -235,12 +361,38 @@ export function evaluateHumanFlowQuality(operations: ResearchGraphOperation[]): 
     }
     addPerspectiveContractIssues(flow, nodes, edges, add);
   }
-  return [...issues, ...duplicateModulesIssues(operations)];
+  return [
+    ...issues,
+    ...codebaseStructureIssues(operations),
+    ...duplicateModulesIssues(operations),
+    ...duplicateSystemContextIssues(operations),
+    ...runtimeBoundaryCoverageIssues(operations)
+  ];
 }
 
 export function evaluateHumanFlowQualityAssessments(operations: ResearchGraphOperation[]): HumanFlowQualityAssessment[] {
   const issues = evaluateHumanFlowQuality(operations);
-  return operations.flatMap((operation): HumanFlowQualityAssessment[] => {
+  const evidenceFlow = operations.find((operation) =>
+    operation.kind === "update-flow"
+    && operation.patch.name === "Codebase Structure (Evidence)"
+  );
+  const structureAssessment: HumanFlowQualityAssessment[] = evidenceFlow?.kind === "update-flow"
+    ? (() => {
+        const flowIssues = issues.filter((issue) => issue.flowId === evidenceFlow.flowId && issue.perspective === "codebase-structure");
+        const blocking = flowIssues.filter((issue) => issue.severity === "blocking").length;
+        const warnings = flowIssues.length - blocking;
+        return [{
+          flowId: evidenceFlow.flowId,
+          flowName: evidenceFlow.patch.name ?? "Codebase Structure (Evidence)",
+          perspective: "codebase-structure",
+          question: "How is the codebase organized, and where can a person drill down?",
+          status: blocking ? "fail" : warnings ? "warning" : "pass",
+          score: Math.max(0, 100 - blocking * 35 - warnings * 10),
+          issues: flowIssues.map((issue) => `${issue.severity === "blocking" ? "Failed" : "Review"}: ${issue.message}`)
+        }];
+      })()
+    : [];
+  const perspectiveAssessments = operations.flatMap((operation): HumanFlowQualityAssessment[] => {
     if (operation.kind !== "create-flow" || !operation.flow.perspective) return [];
     const flowIssues = issues.filter((issue) => issue.flowId === operation.flow.id);
     const blocking = flowIssues.filter((issue) => issue.severity === "blocking").length;
@@ -255,6 +407,7 @@ export function evaluateHumanFlowQualityAssessments(operations: ResearchGraphOpe
       issues: flowIssues.map((issue) => `${issue.severity === "blocking" ? "Failed" : "Review"}: ${issue.message}`)
     }];
   });
+  return [...structureAssessment, ...perspectiveAssessments];
 }
 
 export function assertHumanFlowQuality(operations: ResearchGraphOperation[]): void {

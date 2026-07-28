@@ -967,13 +967,13 @@ export async function requestHierarchicalAnnotations(input: {
   };
   const missingByArea = new Map<string, typeof input.moduleGraph.clusters>();
   for (const cluster of input.moduleGraph.clusters) {
-    if (cluster.tier < 2 || existingById.has(cluster.id)) continue;
+    if (existingById.has(cluster.id)) continue;
     const area = topAncestor(cluster.id);
     if (!area) continue;
     missingByArea.set(area.id, [...(missingByArea.get(area.id) ?? []), cluster]);
   }
   const areas = [...missingByArea.entries()]
-    .filter(([, clusters]) => clusters.length >= 3)
+    .filter(([, clusters]) => clusters.length >= 2)
     .sort((left, right) => right[1].length - left[1].length)
     .slice(0, 8);
   const stableContext = [
@@ -993,7 +993,7 @@ export async function requestHierarchicalAnnotations(input: {
     const titleFor = (clusterId: string): string => existingById.get(clusterId)?.title || byId.get(clusterId)?.title || clusterId;
     const prompt = [
       "You are refining one subsystem of an existing architecture map. The hierarchy, memberships, and edges are fixed code-derived ground truth.",
-      "Rename and describe ONLY the target deep nodes below. These nodes were added deterministically after the system-level architecture pass and currently have folder-like names or mechanical descriptions.",
+      "Rename and describe ONLY the target nodes below. These nodes were added or structurally promoted deterministically after the system-level architecture pass and currently have folder-like names or mechanical descriptions.",
       "Give each node a functional, concrete title and a grounded description. For multi-file nodes write 2-5 sentences explaining responsibility, key files/symbols, data flow, and collaborators. For single files write 1-3 precise sentences. Never invent behavior, files, or edges.",
       "Avoid folder-only titles like Helpers, Model, Screens, Widgets, Src, Lib, or Test. Acceptance criteria must be verifiable. Use only technologies shown in evidence.",
       "Titles must decompose, not echo: never give a node a title that mostly repeats its parent's title (parent \"Persistence & Sync\" must not contain \"Persistence & Sync Services\"). Sibling titles must be clearly distinguishable from each other.",
@@ -1253,6 +1253,9 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       : `The complete ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()}-character evidence set fits the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window and will be reused for every retry.`
   );
   const semanticLensIds: ArchitectureLensPlan["id"][] = ["functional", "user-journey", "data", "infrastructure"];
+  const sourceDetectedLensIds = semanticLensIds.filter((id) =>
+    input.moduleGraph.projections?.some((projection) => projection.id === id && projection.clusterIds.length)
+  );
   const acceptedLensPlans = new Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>();
   const rejectedAttempts: NonNullable<ImportArchitectureValidationDiagnostics["rejectedAttempts"]> = [];
   const hierarchyFailures: string[] = [];
@@ -1376,7 +1379,8 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       levels: input.levels,
       detail: input.detail,
       granularity: input.granularity,
-      semanticLinks: input.moduleGraph.semanticLinks
+      semanticLinks: input.moduleGraph.semanticLinks,
+      baselineGraph: input.moduleGraph
     });
     if (!transformed) {
       const issues = ["The validated hierarchy could not be projected onto repository evidence."];
@@ -1387,6 +1391,8 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     }
 
     const comparison = compareArchitectureCandidates(input.moduleGraph, transformed.moduleGraph, input.scan);
+    const transformedProjectionIds = new Set(transformed.moduleGraph.projections?.map((projection) => projection.id) ?? []);
+    const lostDetectedLensIds = sourceDetectedLensIds.filter((id) => !transformedProjectionIds.has(id));
     // This is the authoritative post-normalization ownership result. Checking
     // the raw provider spec separately can disagree when two raw node ids
     // normalize to the same graph id, which previously caused full retries
@@ -1403,6 +1409,9 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     }
     const hierarchyIssues = [
       ...comparison.reasons,
+      ...(lostDetectedLensIds.length
+        ? [`Provider organization lost source-detected perspectives: ${lostDetectedLensIds.join(", ")}. The same repository evidence must retain them; no substitute or silent omission is allowed.`]
+        : []),
       ...(unclaimedPaths.length
         ? [`${unclaimedPaths.length} repository paths were not claimed by the provider-authored architecture: ${unclaimedPaths.join(", ")}.`]
         : [])
@@ -1430,6 +1439,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       ...attemptRefinements,
       ...transformed.notes.filter((note) =>
         note.startsWith("Normalized colliding architecture node id")
+        || note.startsWith("Rebalanced collapsed provider hierarchy")
         || note.startsWith("Ignored ") && note.includes("architecture member claim")
       )
     ];
@@ -1442,7 +1452,9 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
 
   input.onProgress?.(
     "Canonical hierarchy validation complete",
-    `${hierarchyDiagnostics.architectureNodesRetained} hierarchy nodes passed after ${hierarchyAttempts} attempt${hierarchyAttempts === 1 ? "" : "s"}. The hierarchy is frozen while remaining lenses are completed.`
+    `${hierarchyDiagnostics.architectureNodesRetained} hierarchy nodes passed after ${hierarchyAttempts} attempt${hierarchyAttempts === 1 ? "" : "s"}. `
+    + `${canonicalRefinements.find((item) => item.startsWith("Rebalanced collapsed provider hierarchy")) ?? "No structural hierarchy rebalancing was required."} `
+    + "The hierarchy is frozen while remaining lenses are completed."
   );
 
   const finalizedProjectionIds = new Set(frozenTransform.moduleGraph.projections?.map((projection) => projection.id) ?? []);

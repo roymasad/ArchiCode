@@ -81,6 +81,36 @@ describe("initial codebase onboarding restoration", () => {
     });
   });
 
+  it("shows a durable paused import as resumable after the app reopens", () => {
+    installSessionStorage();
+    const restored = restoreCodebaseOnboarding(emptyImportWorkspace(), ["C"], {
+      stage: "review-ready",
+      updatedAt: "2026-07-28T10:00:00.000Z",
+      completedReviewUnits: 9,
+      totalReviewUnits: 10,
+      hasDirectAnalysisResume: true,
+      settings: {
+        levels: "2",
+        detail: "balanced",
+        reviewEffort: "balanced",
+        granularity: "module"
+      }
+    });
+
+    expect(restored?.mapping).toMatchObject({
+      status: "Import paused — ready to resume",
+      step: 7,
+      totalSteps: 10,
+      itemsDone: 9,
+      itemsTotal: 10,
+      resumable: true,
+      paused: true,
+      error: null
+    });
+    expect(restored?.mapping?.detail).toContain("9/10 review sections completed");
+    expect(restored?.mapping?.detail).toContain("only unfinished AI work will run");
+  });
+
   it("does not let generic dialog lifecycle events dismiss the controlled wizard", () => {
     const wizard = readFileSync(
       resolve(__dirname, "../src/renderer/src/components/CodebaseOnboardingWizard.tsx"),
@@ -93,7 +123,7 @@ describe("initial codebase onboarding restoration", () => {
     expect(wizard).toContain("<DialogRoot open={Boolean(codebaseOnboarding)}>");
     expect(wizard).not.toContain("onOpenChange={(open)");
     expect(projectStore).toContain("const restoredProject = await window.archicode.openRecentProject(rootPath)");
-    expect(projectStore).toContain("restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints)");
+    expect(projectStore).toContain("restoredProject.codebaseImportResume");
     expect(projectStore).toContain("skipCodebaseOnboardingForSession(rootPath)");
   });
 });

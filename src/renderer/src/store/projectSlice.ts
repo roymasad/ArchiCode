@@ -217,7 +217,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         workbenchView: readStoredWorkbenchView(rootPath),
         canvasViewport: readStoredViewport(rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
         canvasViewportCenter: null,
-        codebaseOnboarding: restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints),
+        codebaseOnboarding: restoreCodebaseOnboarding(
+          bundle,
+          restoredProject.codebaseHints,
+          restoredProject.codebaseImportResume
+        ),
         appNotice: gitAttributesNotice,
         loading: false
       }));
@@ -277,7 +281,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       gitStatus,
       codebaseOnboarding: current.codebaseOnboarding?.mapping
         ? current.codebaseOnboarding
-        : restoreCodebaseOnboarding(bundle, restoredProject.codebaseHints),
+        : restoreCodebaseOnboarding(
+            bundle,
+            restoredProject.codebaseHints,
+            restoredProject.codebaseImportResume
+          ),
       fileBrowser,
       activeFlowId,
       activeSubflowId,
@@ -334,7 +342,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       activeSubflowId: graphLocation.activeSubflowId,
       canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
       canvasViewportCenter: null,
-      codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
+      codebaseOnboarding: restoreCodebaseOnboarding(
+        bundle,
+        result.codebaseHints,
+        result.codebaseImportResume
+      ),
       appNotice: gitAttributesNotice,
       error: null
     });
@@ -374,7 +386,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         activeSubflowId: graphLocation.activeSubflowId,
         canvasViewport: null,
         canvasViewportCenter: null,
-        codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
+        codebaseOnboarding: restoreCodebaseOnboarding(
+          bundle,
+          result.codebaseHints,
+          result.codebaseImportResume
+        ),
         appNotice: gitAttributesNotice,
         error: null
       });
@@ -429,7 +445,11 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         activeSubflowId: graphLocation.activeSubflowId,
         canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
         canvasViewportCenter: null,
-        codebaseOnboarding: restoreCodebaseOnboarding(bundle, result.codebaseHints),
+        codebaseOnboarding: restoreCodebaseOnboarding(
+          bundle,
+          result.codebaseHints,
+          result.codebaseImportResume
+        ),
         appNotice: gitAttributesNotice,
         error: null
       });
@@ -625,15 +645,31 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
                 itemsDone: progress.itemsDone,
                 itemsTotal: progress.itemsTotal,
                 resumable: progress.resumable ?? state.codebaseOnboarding.mapping?.resumable ?? false,
+                paused: false,
                 error: null
               }
             }
           : state.codebaseOnboarding
       }));
     });
+    const resuming = Boolean(onboarding.mapping?.resumable);
     set((state) => ({
       codebaseOnboarding: state.codebaseOnboarding
-        ? { ...state.codebaseOnboarding, mapping: { status: "Starting codebase import", startedAtMs: Date.now(), detail: "Preparing the selected provider and project folder.", step: 0, totalSteps: 10, resumable: false, error: null } }
+        ? {
+            ...state.codebaseOnboarding,
+            mapping: {
+              status: resuming ? "Verifying saved import" : "Starting codebase import",
+              startedAtMs: Date.now(),
+              detail: resuming
+                ? "Checking that the repository and import settings still match the saved checkpoint."
+                : "Preparing the selected provider and project folder.",
+              step: resuming ? state.codebaseOnboarding.mapping?.step ?? 0 : 0,
+              totalSteps: 10,
+              resumable: resuming,
+              paused: false,
+              error: null
+            }
+          }
         : state.codebaseOnboarding,
       error: null
     }));
@@ -668,6 +704,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
                 result: result.summary,
                 step: 10,
                 totalSteps: 10,
+                paused: false,
                 error: null
               }
             }
@@ -679,7 +716,20 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       if (message.includes("Codebase import was cancelled")) {
         set((state) => ({
           codebaseOnboarding: state.codebaseOnboarding
-            ? { ...state.codebaseOnboarding, mapping: null }
+            ? {
+                ...state.codebaseOnboarding,
+                mapping: state.codebaseOnboarding.mapping?.resumable
+                  ? {
+                      ...state.codebaseOnboarding.mapping,
+                      status: "Import paused — ready to resume",
+                      detail: "Saved work is intact. Resume when you are ready.",
+                      startedAtMs: undefined,
+                      completedAtMs: undefined,
+                      paused: true,
+                      error: null
+                    }
+                  : null
+              }
             : state.codebaseOnboarding,
           error: null
         }));
@@ -694,6 +744,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
                 ...(state.codebaseOnboarding.mapping ?? { startedAtMs: Date.now() }),
                 status: "Mapping failed.",
                 completedAtMs: Date.now(),
+                paused: false,
                 error: message
               }
             }

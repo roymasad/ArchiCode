@@ -18,7 +18,8 @@ function isArchitecturalBoundaryInteraction(interaction: NonNullable<ModuleClust
   return !/(?:^|\/)(?:__|@vite)|open-in-editor/i.test(interaction.target);
 }
 
-const MAX_CURATED_COMPONENTS_PER_ROOT = 3;
+const MAX_COLLABORATORS_PER_RESPONSIBILITY = 4;
+const MAX_CURATED_COLLABORATORS = 14;
 
 function codeArchitectureImportance(cluster: ModuleCluster, entrypoints: Set<string>): number {
   const directlyOwnsEntrypoint = (cluster.ownedFiles ?? cluster.files).some((file) => entrypoints.has(file));
@@ -36,16 +37,17 @@ function codeArchitectureImportance(cluster: ModuleCluster, entrypoints: Set<str
 }
 
 /**
- * Modules & Components is deliberately selective. The evidence flow owns the
- * exhaustive hierarchy; this projection retains every top-level responsibility
- * and the most architecturally significant children beneath each one.
+ * Modules & Components is a peer collaboration map, not a smaller copy of the
+ * evidence hierarchy. Prefer concrete tier-two responsibilities when they
+ * exist, rank them by observed collaboration and architectural importance, and
+ * keep the result bounded across the repository.
  */
-function curatedCodeSubjects(clusters: ModuleCluster[], entrypoints: Set<string>): string[] {
+function curatedCodeSubjects(graph: ModuleGraph, clusters: ModuleCluster[], entrypoints: Set<string>): string[] {
   const eligible = clusters.filter((cluster) => cluster.tier <= 2
     && !cluster.catalogItem && !cluster.catalogRef
     && !["asset", "generated", "fixture", "docs"].includes(cluster.role ?? "mixed"));
   const roots = eligible.filter((cluster) => cluster.tier === 1);
-  const selected = new Set(roots.map((cluster) => cluster.id));
+  const candidateIds = new Set<string>();
   for (const root of roots) {
     const children = eligible
       .filter((cluster) => cluster.tier === 2 && cluster.parentClusterId === root.id)
@@ -53,18 +55,28 @@ function curatedCodeSubjects(clusters: ModuleCluster[], entrypoints: Set<string>
         codeArchitectureImportance(right, entrypoints) - codeArchitectureImportance(left, entrypoints)
         || right.files.length - left.files.length
         || left.title.localeCompare(right.title));
-    for (const child of children.slice(0, MAX_CURATED_COMPONENTS_PER_ROOT)) selected.add(child.id);
+    if (!children.length) candidateIds.add(root.id);
+    for (const child of children.slice(0, MAX_COLLABORATORS_PER_RESPONSIBILITY)) candidateIds.add(child.id);
   }
-  // Retain significant tier-two subjects whose parent was removed during a
-  // provider merge. They otherwise disappear even though their responsibility
-  // remains independently evidenced.
-  const orphaned = eligible
+  eligible
     .filter((cluster) => cluster.tier === 2 && (!cluster.parentClusterId || !eligible.some((candidate) => candidate.id === cluster.parentClusterId)))
-    .sort((left, right) => codeArchitectureImportance(right, entrypoints) - codeArchitectureImportance(left, entrypoints)
+    .forEach((cluster) => candidateIds.add(cluster.id));
+
+  const collaborationWeight = new Map<string, number>();
+  for (const edge of graph.edges) {
+    if (!candidateIds.has(edge.source) || !candidateIds.has(edge.target) || edge.source === edge.target) continue;
+    const weight = Math.max(1, edge.occurrences ?? edge.importCount);
+    collaborationWeight.set(edge.source, (collaborationWeight.get(edge.source) ?? 0) + weight);
+    collaborationWeight.set(edge.target, (collaborationWeight.get(edge.target) ?? 0) + weight);
+  }
+  return eligible
+    .filter((cluster) => candidateIds.has(cluster.id))
+    .sort((left, right) =>
+      (codeArchitectureImportance(right, entrypoints) + (collaborationWeight.get(right.id) ?? 0) * 250)
+      - (codeArchitectureImportance(left, entrypoints) + (collaborationWeight.get(left.id) ?? 0) * 250)
       || left.title.localeCompare(right.title))
-    .slice(0, MAX_CURATED_COMPONENTS_PER_ROOT);
-  orphaned.forEach((cluster) => selected.add(cluster.id));
-  return eligible.filter((cluster) => selected.has(cluster.id)).map((cluster) => cluster.id);
+    .slice(0, MAX_CURATED_COLLABORATORS)
+    .map((cluster) => cluster.id);
 }
 
 function repositoryBoundaries(scan: RepoScan): Array<{ kind: string; path: string; manifest: string }> {
@@ -225,6 +237,60 @@ function clusterSearchText(cluster: ModuleCluster): string {
   ].join(" ").toLowerCase();
 }
 
+function normalizedSourceEvidenceTokens(cluster: ModuleCluster): Set<string> {
+  const raw = [
+    cluster.path,
+    ...cluster.files,
+    ...cluster.symbols,
+    ...(cluster.routes ?? []),
+    ...(cluster.interactions ?? []).flatMap((interaction) => [
+      interaction.kind,
+      interaction.target,
+      interaction.reference ?? ""
+    ])
+  ]
+    .join(" ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase();
+  const tokens = raw.match(/[a-z][a-z0-9]*/g) ?? [];
+  const result = new Set(tokens);
+  for (const token of tokens) {
+    if (/^(?:screens|pages|views|viewers|widgets|routes|routers|dialogs|modals|forms|presenters|controllers|panels|menus|interactions)$/.test(token)) {
+      result.add(token.slice(0, -1));
+    }
+  }
+  return result;
+}
+
+function hasUserInteractionEvidence(cluster: ModuleCluster, journeyEvidenceFiles: Set<string>): boolean {
+  if (cluster.routes?.length || cluster.files.some((file) => journeyEvidenceFiles.has(file))) return true;
+  const tokens = normalizedSourceEvidenceTokens(cluster);
+  return [
+    "ui",
+    "ux",
+    "frontend",
+    "client",
+    "screen",
+    "page",
+    "view",
+    "viewer",
+    "widget",
+    "route",
+    "router",
+    "navigation",
+    "dialog",
+    "modal",
+    "form",
+    "presenter",
+    "controller",
+    "panel",
+    "menu",
+    "interaction",
+    "interactive"
+  ].some((token) => tokens.has(token));
+}
+
 function relatedProductionClusters(seedIds: Set<string>, graph: ModuleGraph, clusters: ModuleCluster[]): string[] {
   const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
   const related = new Set(seedIds);
@@ -352,18 +418,12 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     insights: { stronglyConnectedComponents: cycles, dependencyCommunities: communities, hubs, boundaryEdges, repositoryBoundaries: boundaries, roleCounts }
   };
   const evidenceGraph = withArchitectureFindings(withMetrics);
-  const rootsContainingEntrypoints = new Set(clusters.filter((cluster) => cluster.tier === 1
-    && cluster.files.some((file) => entrypoints.has(file)))
-    .map((cluster) => cluster.id));
-  const tierOne = clusters.filter((cluster) => cluster.tier === 1
-    && !cluster.path.startsWith(".")
-    && !cluster.path.startsWith("(")
-    && (rootsContainingEntrypoints.has(cluster.id)
-      || ["production", "migration", "mixed"].includes(cluster.role ?? "mixed")
-      || (cluster.languages.length > 0 && !["test", "fixture", "generated", "docs", "tooling"].includes(cluster.role ?? "mixed"))))
-    .map((cluster) => cluster.id);
   const externalBoundaryClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
     .filter((subject) => ["external-system", "data-store", "message-broker"].includes(subject.kind))
+    .flatMap((subject) => subject.relatedClusterIds)
+    .filter((clusterId) => clusters.find((cluster) => cluster.id === clusterId)?.tier === 1));
+  const systemEvidenceClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
+    .filter((subject) => ["runtime-entrypoint", "public-interface", "external-system", "message-broker", "actor"].includes(subject.kind))
     .flatMap((subject) => subject.relatedClusterIds)
     .filter((clusterId) => clusters.find((cluster) => cluster.id === clusterId)?.tier === 1));
   // System Context is a process/trust/deployable boundary view, not a duplicate
@@ -378,6 +438,7 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       + (interactions.some((interaction) => ["http-route", "ipc-handle", "platform-host"].includes(interaction.kind)) ? 800 : 0)
       + (interactions.some((interaction) => ["http-call", "http-url", "ipc-send"].includes(interaction.kind)) ? 650 : 0)
       + (externalBoundaryClusterIds.has(clusterId) ? 700 : 0)
+      + (systemEvidenceClusterIds.has(clusterId) ? 700 : 0)
       + Math.round((cluster.metrics?.centrality ?? 0) * 100)
       + (cluster.role === "production" ? 25 : 0);
   };
@@ -388,14 +449,12 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     const cluster = byId.get(clusterId);
     return Boolean(cluster && (cluster.files.some((file) => entrypoints.has(file) && isSystemEntrypoint(file, cluster))
       || cluster.interactions?.some(isArchitecturalBoundaryInteraction)
-      || externalBoundaryClusterIds.has(clusterId)));
+      || externalBoundaryClusterIds.has(clusterId)
+      || systemEvidenceClusterIds.has(clusterId)));
   });
-  const hasObservedExternalBoundaries = (evidenceGraph.architectureEvidence?.subjects ?? [])
-    .some((subject) => ["external-system", "data-store", "message-broker"].includes(subject.kind));
-  const systemCandidates = evidencedSystemBoundaries.length >= 2 || (evidencedSystemBoundaries.length >= 1 && hasObservedExternalBoundaries)
-    ? evidencedSystemBoundaries
-    : [...new Set([...evidencedSystemBoundaries, ...systemPool, ...tierOne])];
-  const system = systemCandidates
+  // No generic-root substitute: if evidence does not establish a system
+  // boundary, the perspective remains empty and validation reports that fact.
+  const system = evidencedSystemBoundaries
     .sort((leftId, rightId) => systemScore(rightId) - systemScore(leftId) || leftId.localeCompare(rightId))
     .slice(0, 6);
   const functionalSupportPath = /(?:^|\/)(?:l10n|locales?|models?|providers?|constants?|config|types?|tests?|ios|android|gradle|assets?|packages)(?:\/|$)/i;
@@ -417,10 +476,8 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     else if (functionalEligible(root)) functional.push(root.id);
   }
   // The canonical evidence flow already retains the complete hierarchy.
-  // Modules & Components is a curated mental model: every root plus a bounded
-  // set of significant children, selected by architecture evidence rather than
-  // alphabetic or folder order.
-  const code = curatedCodeSubjects(clusters, entrypoints);
+  // Modules & Components instead selects a bounded set of peer collaborators.
+  const code = curatedCodeSubjects(evidenceGraph, clusters, entrypoints);
   const runtimeRelations = new Set(["calls", "runtime-load", "ipc", "http", "hosts", "shared-data"]);
   const runtimeInteractionKinds = new Set(["http-call", "http-url", "http-route", "ipc-handle", "ipc-send", "platform-host", "shared-write", "shared-read", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"]);
   const runtimeSeeds = deepestMatches(new Set(clusters
@@ -436,13 +493,57 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       runtimeSeeds.add(edge.target);
     }
   }
-  const runtime = [...runtimeSeeds].filter((id) => {
+  // A source dependency leaving an observed runtime seed is direct evidence of
+  // a runtime collaborator even when a parser cannot classify the call kind.
+  // Keep this to one hop so Runtime remains a story, not another code inventory.
+  const initialRuntimeSeeds = new Set(runtimeSeeds);
+  const directRuntimeCollaborators = new Set<string>();
+  const directRuntimeEdgeKeys = new Set<string>();
+  for (const edge of graph.edges) {
+    if (!initialRuntimeSeeds.has(edge.source) || initialRuntimeSeeds.has(edge.target)) continue;
+    const target = byId.get(edge.target);
+    if (!target || !hasRoleForArchitecture(target)) continue;
+    directRuntimeCollaborators.add(edge.target);
+    directRuntimeEdgeKeys.add(`${edge.source}\u0000${edge.target}`);
+  }
+  // Reuse connected, already-detected system boundaries in the runtime story.
+  // Do not blindly copy System Context: a broad repository root whose files are
+  // already represented by runtime seeds adds no new boundary and becomes an
+  // isolated duplicate in small projects.
+  const runtimeSeedFiles = new Set([...runtimeSeeds].flatMap((clusterId) => byId.get(clusterId)?.files ?? []));
+  const systemIds = new Set(system);
+  const runtimeBoundaryIds = new Set(system.filter((clusterId) => {
+    const cluster = byId.get(clusterId);
+    if (!cluster) return false;
+    const explicitlyObserved = cluster.files.some((file) => entrypoints.has(file) && isSystemEntrypoint(file, cluster))
+      || Boolean(cluster.interactions?.some(isArchitecturalBoundaryInteraction))
+      || externalBoundaryClusterIds.has(clusterId);
+    if (explicitlyObserved) return true;
+    const contributesUnrepresentedFiles = cluster.files.some((file) => !runtimeSeedFiles.has(file));
+    if (!contributesUnrepresentedFiles) return false;
+    return graph.edges.some((edge) => {
+      if (edge.source !== clusterId && edge.target !== clusterId) return false;
+      const other = edge.source === clusterId ? edge.target : edge.source;
+      return runtimeSeeds.has(other) || systemIds.has(other);
+    });
+  }));
+  const runtime = [...new Set([...runtimeSeeds, ...directRuntimeCollaborators, ...runtimeBoundaryIds])].filter((id) => {
     const cluster = byId.get(id);
     return Boolean(cluster && hasRoleForArchitecture(cluster));
   });
-  const uxPattern = /\b(ui|ux|frontend|client|screen|page|view|widget|route|router|navigation|dialog|modal|form|presenter|controller)\b/i;
+  const runtimeSelected = new Set(runtime);
+  const runtimeIntegrationEdge = (edge: ModuleGraph["edges"][number]): boolean =>
+    (edge.relationKinds ?? []).some((kind) => runtimeRelations.has(kind))
+    || (edge.kinds ?? []).includes("dynamic")
+    || directRuntimeEdgeKeys.has(`${edge.source}\u0000${edge.target}`)
+    || (runtimeSelected.has(edge.source)
+      && runtimeSelected.has(edge.target)
+      && (runtimeBoundaryIds.has(edge.source) || runtimeBoundaryIds.has(edge.target)));
+  const journeyEvidenceFiles = new Set((graph.behavioralContracts ?? [])
+    .filter((contract) => contract.kind === "journey-step" || contract.kind === "decision")
+    .map((contract) => contract.file));
   const uxSeeds = deepestMatches(new Set(clusters
-    .filter((cluster) => hasRoleForArchitecture(cluster) && (Boolean(cluster.routes?.length) || uxPattern.test(clusterSearchText(cluster))))
+    .filter((cluster) => hasRoleForArchitecture(cluster) && hasUserInteractionEvidence(cluster, journeyEvidenceFiles))
     .map((cluster) => cluster.id)), clusters);
   const userJourneyRelations = new Set(["calls", "runtime-load", "ipc", "http", "hosts", "shared-data"]);
   const userJourney = connectedArchitectureSubjects(uxSeeds, withMetrics, clusters, (edge) =>
@@ -551,7 +652,7 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     projection("system", "System Context", "What are the major systems and boundaries?", "Top-level process, trust, deployable, and external boundaries; internal functional areas remain in their dedicated lenses.", ["entrypoints", "runtime and trust boundaries", "external service evidence", "repository manifests"], "high", system, evidenceGraph),
     projection("functional", "Product Capabilities", "What does the product expose or enable, and where are those responsibilities owned?", "User, API, CLI, and library-facing capabilities grounded in observable interfaces and source behavior.", ["public routes and entrypoints", "exported public surface", "production responsibilities", "source-observed behavioral contracts"], "medium", functional, evidenceGraph),
     ...(userJourney.length ? [projection("user-journey", "User Journeys & UX", "How do user-facing routes and interactions traverse the system?", "Route- and UI-bearing components with their direct production collaborators. This is code-observed interaction structure, not a claimed product specification.", ["routes", "UI symbols and paths", "direct dependencies", "ordered source-observed behavioral contracts"], "exploratory", userJourney, evidenceGraph)] : []),
-    ...(runtime.length ? [projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints, public runtime contracts, external services, and evidence-bearing communication relationships.", ["entrypoints", "runtime relation kinds", "public routes", "external SDK and endpoint evidence"], "medium", runtime, evidenceGraph, (edge) => (edge.relationKinds ?? []).some((kind) => runtimeRelations.has(kind)) || (edge.kinds ?? []).includes("dynamic"))] : []),
+    ...(runtime.length ? [projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints, public runtime contracts, connected system boundaries, external services, and evidence-bearing communication relationships.", ["entrypoints", "runtime relation kinds", "connected system boundaries", "public routes", "external SDK and endpoint evidence"], "medium", runtime, evidenceGraph, runtimeIntegrationEdge)] : []),
     ...(data.length ? [projection(
       "data",
       hasDurableData ? "Data Ownership & Persistence" : "Data Ownership & Runtime State",
@@ -569,11 +670,11 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     )] : []),
     ...(infrastructure.length ? [projection("infrastructure", "Cloud & Infrastructure", "How is the system deployed, hosted, and connected to managed infrastructure?", "Deployment, cloud, container, gateway, delivery, and managed external-service evidence detected in the repository.", ["infrastructure paths and symbols", "cloud SDK usage", "deployment configuration"], "medium", infrastructure, evidenceGraph, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target))] : []),
     ...(tracePairs.length ? [projection("execution-traces", "Entrypoint & Request Traces", "Where does observed execution travel after entering the system?", "Bounded call/runtime paths from source-observed entrypoints and routes. Import-only reachability is deliberately excluded.", ["entrypoints and routes", "resolved calls", "runtime contracts", "maximum three architecture hops"], "high", [...traceClusterIds], evidenceGraph, (edge) => tracePairKeys.has(`${edge.source}\u0000${edge.target}`))] : []),
-    projection("code", "Modules & Components", "How is the implementation decomposed?", "Top-level implementation areas with module/component drill-downs and their static dependencies.", ["hierarchical file membership", "symbols", "static imports"], "high", code, evidenceGraph),
+    projection("code", "Modules & Components", "Which implementation responsibilities collaborate to deliver the system?", "A concise peer map of important implementation responsibilities and their observed dependencies; exhaustive ownership and hierarchy remain in Codebase Structure.", ["architectural importance", "entrypoints and boundaries", "observed static collaboration"], "high", code, evidenceGraph),
     projection("dependency-health", "Dependency Health", "Where are coupling, hubs, and cycles likely to make change risky?", "Named, evidence-backed dependency cycles and high-coupling hotspots connected to the affected implementation areas.", ["dependency centrality", "strongly connected components", "source-located import evidence"], "high", health, evidenceGraph)
   ];
   Object.assign(projections.find((item) => item.id === "system") ?? {}, evidenceSelection(system, (subject) =>
-    ["external-system", "data-store", "message-broker", "actor"].includes(subject.kind)
+    ["runtime-entrypoint", "public-interface", "external-system", "data-store", "message-broker", "actor"].includes(subject.kind)
   ));
   Object.assign(projections.find((item) => item.id === "functional") ?? {}, evidenceSelection(functional, (subject) =>
     subject.kind === "public-interface" || subject.kind === "runtime-entrypoint"
@@ -599,10 +700,20 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
   }
   for (const item of projections) {
     item.subjectEvidence = subjectEvidence(item.clusterIds, clusters, (cluster) => {
-      if (item.id === "system") return [cluster.boundary ? `repository boundary: ${cluster.boundary.manifest}` : "top-level code boundary"];
+      if (item.id === "system") return [
+        cluster.files.some((file) => entrypoints.has(file) && isSystemEntrypoint(file, cluster)) ? "entrypoint boundary" : "",
+        cluster.interactions?.some(isArchitecturalBoundaryInteraction) ? "source-observed runtime boundary" : "",
+        externalBoundaryClusterIds.has(cluster.id) ? "source-observed external boundary" : "",
+        systemEvidenceClusterIds.has(cluster.id) ? "source-observed public or executable boundary" : ""
+      ];
       if (item.id === "functional") return [`${cluster.role ?? "mixed"} responsibility`, cluster.symbols.length ? `${cluster.symbols.length} exported symbols` : "file ownership"];
       if (item.id === "user-journey") return [uxSeeds.has(cluster.id) ? (cluster.routes?.length ? `routes: ${cluster.routes.join(", ")}` : "UI or interaction signal") : "direct user-journey collaborator", cluster.interactions?.length ? `${cluster.interactions.length} runtime interactions` : ""];
-      if (item.id === "runtime") return [cluster.files.some((file) => entrypoints.has(file)) ? "entrypoint" : "", cluster.interactions?.length ? `${cluster.interactions.length} runtime interactions` : "runtime contract endpoint"];
+      if (item.id === "runtime") return [
+        cluster.files.some((file) => entrypoints.has(file)) ? "entrypoint" : "",
+        runtimeBoundaryIds.has(cluster.id) ? "detected runtime or system boundary" : "",
+        directRuntimeCollaborators.has(cluster.id) ? "direct dependency of detected runtime boundary" : "",
+        cluster.interactions?.length ? `${cluster.interactions.length} runtime interactions` : "runtime contract endpoint"
+      ];
       if (item.id === "data") return [dataSeeds.has(cluster.id)
         ? (cluster.role === "migration" ? "migration" : clusterHasDurablePersistenceEvidence(cluster) ? "durable storage/schema signal" : "transient application-state signal")
         : hasDurableData ? "direct persistence collaborator" : "direct runtime-state collaborator"];

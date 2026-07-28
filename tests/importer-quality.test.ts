@@ -8,7 +8,7 @@ import { buildContentInventory } from "../src/main/importer/inventory";
 import { enrichModuleGraph } from "../src/main/importer/insights";
 import { layoutScopeByDependencyDepth } from "../src/main/importer/layout";
 import { parseFiles } from "../src/main/importer/parsers";
-import { compareArchitectureCandidates, evaluateImportQuality } from "../src/main/importer/quality";
+import { compareArchitectureCandidates, evaluateArchitectureNavigability, evaluateImportQuality } from "../src/main/importer/quality";
 import { roleForFile, scanRepository } from "../src/main/importer/scanner";
 import type { FileDependencyGraph, ModuleGraph, ParsedFile, RepoScan } from "../src/main/importer/types";
 import type { Flow } from "../src/shared/schema";
@@ -110,6 +110,124 @@ describe("importer architecture quality", () => {
     expect(enriched.clusters).toHaveLength(graph.clusters.length);
   });
 
+  it("detects an interaction perspective from source evidence instead of provider-authored cluster titles", () => {
+    const files = ["src/ScreenManager.c", "src/BacktraceScreen.c", "src/ProcessList.c"];
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({ relPath, ext: ".c", sizeBytes: 100, language: "c", role: "production" })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { c: files.length } }
+    };
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "module",
+      entrypoints: [],
+      clusters: [
+        {
+          id: "cluster-interface",
+          path: "src",
+          title: "Inspection Responsibility",
+          unit: "area",
+          tier: 1,
+          files: files.slice(0, 2),
+          ownedFiles: files.slice(0, 2),
+          loc: 100,
+          languages: ["c"],
+          topFiles: [files[0]],
+          externalDeps: [],
+          docTitles: [],
+          symbols: ["ScreenManager_new", "BacktraceScreen_draw"]
+        },
+        {
+          id: "cluster-processes",
+          path: "src/ProcessList.c",
+          title: "Process Responsibility",
+          unit: "component",
+          tier: 1,
+          files: [files[2]],
+          ownedFiles: [files[2]],
+          loc: 100,
+          languages: ["c"],
+          topFiles: [files[2]],
+          externalDeps: [],
+          docTitles: [],
+          symbols: ["ProcessList_update"]
+        }
+      ],
+      edges: [{
+        source: "cluster-interface",
+        target: "cluster-processes",
+        importCount: 1,
+        sampleImports: ["ProcessList.h"],
+        relationKinds: ["calls"]
+      }]
+    };
+
+    const journey = enrichModuleGraph(graph, scan).projections?.find((projection) => projection.id === "user-journey");
+    expect(journey?.clusterIds).toEqual(expect.arrayContaining(["cluster-interface", "cluster-processes"]));
+  });
+
+  it("does not fabricate System Context from generic top-level implementation roots", () => {
+    const files = ["src/core.c", "src/tools.c"];
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({ relPath, ext: ".c", sizeBytes: 100, language: "c", role: "production" })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { c: files.length } }
+    };
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "module",
+      entrypoints: [],
+      clusters: files.map((file, index) => ({
+        id: `cluster-${index}`,
+        path: file,
+        title: `Responsibility ${index}`,
+        unit: "area",
+        tier: 1,
+        files: [file],
+        ownedFiles: [file],
+        loc: 100,
+        languages: ["c"],
+        topFiles: [file],
+        externalDeps: [],
+        docTitles: [],
+        symbols: []
+      })),
+      edges: []
+    };
+
+    const system = enrichModuleGraph(graph, scan).projections?.find((projection) => projection.id === "system");
+    expect(system?.clusterIds).toEqual([]);
+  });
+
+  it("carries direct native entrypoint collaborators into the runtime perspective", () => {
+    const files = ["src/main.c", "src/terminal.c", "src/platform.c"];
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({ relPath, ext: ".c", sizeBytes: 100, language: "c", role: "production" })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { c: files.length } }
+    };
+    const clusters: ModuleGraph["clusters"] = [
+      { id: "cluster-main", path: "src/main.c", title: "Runtime Loop", unit: "area", tier: 1, files: ["src/main.c"], loc: 100, languages: ["c"], topFiles: ["src/main.c"], externalDeps: [], docTitles: [], symbols: ["main"] },
+      { id: "cluster-terminal", path: "src/terminal.c", title: "Terminal Boundary", unit: "area", tier: 1, files: ["src/terminal.c"], loc: 100, languages: ["c"], topFiles: ["src/terminal.c"], externalDeps: ["ncurses"], docTitles: [], symbols: ["render"] },
+      { id: "cluster-platform", path: "src/platform.c", title: "Operating System Sampling", unit: "area", tier: 1, files: ["src/platform.c"], loc: 100, languages: ["c"], topFiles: ["src/platform.c"], externalDeps: [], docTitles: [], symbols: ["sampleProcesses"] }
+    ];
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "module",
+      entrypoints: ["src/main.c"],
+      clusters,
+      edges: [
+        { source: "cluster-main", target: "cluster-terminal", importCount: 1, sampleImports: ["terminal.h"] },
+        { source: "cluster-main", target: "cluster-platform", importCount: 1, sampleImports: ["platform.h"] }
+      ]
+    };
+
+    const runtime = enrichModuleGraph(graph, scan).projections?.find((projection) => projection.id === "runtime");
+    expect(runtime?.clusterIds).toEqual(expect.arrayContaining(["cluster-main", "cluster-terminal", "cluster-platform"]));
+    expect(runtime?.subjectEvidence?.find((item) => item.clusterId === "cluster-platform")?.signals)
+      .toContain("direct dependency of detected runtime boundary");
+  });
+
   it("keeps Modules & Components curated when the evidence hierarchy has many children", () => {
     const files = Array.from({ length: 7 }, (_, index) => `src/area-${index}.ts`);
     const scan: RepoScan = {
@@ -164,7 +282,7 @@ describe("importer architecture quality", () => {
     const enriched = enrichModuleGraph(graph, scan);
     const modules = enriched.projections?.find((projection) => projection.id === "code");
     expect(modules?.clusterIds).toHaveLength(4);
-    expect(modules?.clusterIds).toContain(root.id);
+    expect(modules?.clusterIds).not.toContain(root.id);
     expect(modules?.clusterIds).toContain("cluster-child-0");
     const atlas = emitArchitectureAtlasOperations({
       baseFlowId: "flow-main",
@@ -271,6 +389,74 @@ describe("importer architecture quality", () => {
     const result = compareArchitectureCandidates(baseline, candidate, scan);
     expect(result.accepted).toBe(false);
     expect(result.reasons.join(" ")).toContain("depicts canonical subject");
+  });
+
+  it("measures drill-down coverage and rejects a hierarchy collapsed behind a broad parent", () => {
+    const files = Array.from({ length: 8 }, (_, index) => `src/area-${index}.ts`);
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({ relPath, ext: ".ts", sizeBytes: 10, language: "typescript", role: "production" })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { typescript: files.length } }
+    };
+    const cluster = (id: string, clusterFiles: string[], tier = 1, parentClusterId?: string): ModuleGraph["clusters"][number] => ({
+      id,
+      path: id,
+      title: id,
+      unit: tier === 1 ? "area" : "module",
+      tier,
+      ...(parentClusterId ? { parentClusterId } : {}),
+      files: clusterFiles,
+      ownedFiles: clusterFiles,
+      loc: clusterFiles.length,
+      languages: ["typescript"],
+      topFiles: clusterFiles.slice(0, 2),
+      externalDeps: [],
+      docTitles: [],
+      symbols: []
+    });
+    const baselineRoots = Array.from({ length: 4 }, (_, index) =>
+      cluster(`cluster-area-${index}`, files.slice(index * 2, index * 2 + 2))
+    );
+    const projections = (clusterIds: string[]): ModuleGraph["projections"] => [
+      { id: "system", title: "System Context", question: "?", description: "", evidenceBasis: [], confidence: "high", clusterIds, edgePairs: [] },
+      { id: "functional", title: "Product Capabilities", question: "?", description: "", evidenceBasis: [], confidence: "medium", clusterIds, edgePairs: [] },
+      { id: "code", title: "Modules & Components", question: "?", description: "", evidenceBasis: [], confidence: "high", clusterIds, edgePairs: [] }
+    ];
+    const baseline: ModuleGraph = {
+      levels: "2",
+      granularity: "module",
+      entrypoints: [],
+      clusters: baselineRoots,
+      edges: baselineRoots.map((root, index) => ({
+        source: root.id,
+        target: baselineRoots[(index + 1) % baselineRoots.length].id,
+        importCount: 1,
+        sampleImports: []
+      })),
+      projections: projections(baselineRoots.map((root) => root.id))
+    };
+    const broadRoot = cluster("cluster-everything", files);
+    const candidate: ModuleGraph = {
+      levels: "2",
+      granularity: "module",
+      entrypoints: [],
+      clusters: [broadRoot, cluster("cluster-visible-child", files.slice(0, 2), 2, broadRoot.id)],
+      edges: [],
+      projections: projections([broadRoot.id])
+    };
+
+    const navigability = evaluateArchitectureNavigability(candidate, scan);
+    expect(navigability).toMatchObject({
+      leafCoveredFiles: 2,
+      parentOnlyFiles: 6,
+      leafCoverage: 0.25,
+      largestRootShare: 1
+    });
+    expect(evaluateImportQuality(candidate, scan).sourceCoverage).toBe(0.25);
+    const comparison = compareArchitectureCandidates(baseline, candidate, scan);
+    expect(comparison.accepted).toBe(false);
+    expect(comparison.reasons.join(" ")).toContain("drill-down coverage fell");
+    expect(comparison.reasons.join(" ")).toContain("cross-area relationships");
   });
 
   it("keeps empty organizational parents distinct from their file-owning children", () => {
@@ -390,7 +576,7 @@ describe("importer architecture quality", () => {
     ]);
   });
 
-  it("emits grounded capability concepts while keeping the module lens hierarchical", () => {
+  it("emits grounded capability concepts while keeping the module lens a flat collaboration map", () => {
     const children: ModuleGraph["clusters"] = [
       { id: "cluster-create", path: "src/create.ts", title: "Create Screen", unit: "component", tier: 2, parentClusterId: "cluster-app", files: ["src/create.ts"], ownedFiles: ["src/create.ts"], loc: 10, languages: ["typescript"], topFiles: ["src/create.ts"], externalDeps: [], docTitles: [], symbols: ["createWork"] },
       { id: "cluster-share", path: "src/share.ts", title: "Share Service", unit: "component", tier: 2, parentClusterId: "cluster-app", files: ["src/share.ts"], ownedFiles: ["src/share.ts"], loc: 10, languages: ["typescript"], topFiles: ["src/share.ts"], externalDeps: [], docTitles: [], symbols: ["shareWork"] },
@@ -439,8 +625,9 @@ describe("importer architecture quality", () => {
     const modules = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "modules-components");
     expect(modules?.kind).toBe("create-flow");
     if (modules?.kind === "create-flow") {
-      expect(modules.flow.subflows).toHaveLength(1);
-      expect(modules.flow.nodes.find((node) => node.id === "node-create")?.subflowId).toBe(modules.flow.subflows[0].id);
+      expect(modules.flow.subflows).toHaveLength(0);
+      expect(modules.flow.nodes.filter((node) => node.id !== "node-project").every((node) => !node.subflowId)).toBe(true);
+      expect(modules.flow.edges).toHaveLength(2);
     }
   });
 

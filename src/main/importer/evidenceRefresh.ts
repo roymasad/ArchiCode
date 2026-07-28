@@ -165,7 +165,7 @@ export async function refreshProjectGraphEvidence(projectRoot: string, options: 
   const fileGraph = await buildFileDependencyGraph(projectRoot, scan, parsed, {
     onProgress: (done, total) => options.onProgress?.({ phase: "resolve", label: "Resolving refreshed relationships", itemsDone: done, itemsTotal: total })
   });
-  const inventory = await buildContentInventory(projectRoot, scan);
+  const inventory = await buildContentInventory(projectRoot, scan, { parsed });
   addHighConfidenceRuntimeEdges(fileGraph, inventory);
 
   const checkedAt = new Date().toISOString();

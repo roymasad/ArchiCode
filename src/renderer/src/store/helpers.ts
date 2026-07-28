@@ -699,7 +699,8 @@ export async function reloadProjectStateAfterBranchChange(rootPath: string, gitL
     canvasViewportCenter: null,
     codebaseOnboarding: restoreCodebaseOnboarding(
       bundle,
-      "codebaseHints" in result ? result.codebaseHints : []
+      "codebaseHints" in result ? result.codebaseHints : [],
+      "codebaseImportResume" in result ? result.codebaseImportResume : null
     ),
     projectReloadNonce,
     loading: false,

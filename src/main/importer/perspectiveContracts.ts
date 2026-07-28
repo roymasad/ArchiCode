@@ -58,9 +58,9 @@ export const PERSPECTIVE_CONTRACTS: Record<ArchitecturePerspectiveKind, Perspect
     conceptTypes: ["delivery-automation", "build-artifact", "deployable", "hosting", "managed-resource", "external-boundary"]
   },
   "modules-components": {
-    question: "What is the concise implementation decomposition?",
-    generation: "Present a curated mental model of the most important systems, modules, and components, prioritizing entrypoints, central responsibilities, runtime boundaries, and major collaborators. Do not duplicate the exhaustive Codebase Structure evidence hierarchy.",
-    validation: "A useful result is navigable, responsibility-oriented, and materially more selective than the exhaustive evidence hierarchy when the repository contains enough subjects to make that distinction.",
+    question: "Which implementation responsibilities collaborate to deliver the system?",
+    generation: "Present a concise peer map of the most important modules and components, prioritizing entrypoints, central responsibilities, runtime boundaries, and observed collaborators. Do not reproduce the parent/child ownership hierarchy already shown by Codebase Structure.",
+    validation: "A useful result explains collaboration between responsibilities, stays materially more selective than the exhaustive evidence hierarchy, and does not reuse the same top-level organization.",
     conceptTypes: []
   },
   "dependency-health": {

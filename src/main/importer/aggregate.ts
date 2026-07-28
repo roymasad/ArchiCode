@@ -99,6 +99,22 @@ function directFiles(files: string[], basePath: string): string[] {
   });
 }
 
+function flatFilePartitions(files: string[]): Array<{ path: string; files: string[] }> {
+  const families = new Map<string, string[]>();
+  for (const file of files) {
+    const directory = path.posix.dirname(file);
+    const stem = path.posix.basename(file)
+      .replace(/\.(?:test|tests|spec|generated|gen)$/i, "")
+      .replace(/\.[^.]+$/, "");
+    const familyPath = directory === "." ? stem : `${directory}/${stem}`;
+    families.set(familyPath, [...(families.get(familyPath) ?? []), file]);
+  }
+  return [...families.entries()].map(([familyPath, familyFiles]) => ({
+    path: familyFiles.length > 1 ? familyPath : familyFiles[0],
+    files: familyFiles
+  }));
+}
+
 /** Split a cluster one directory level down, skipping single pass-through dirs like src/. */
 function childPartitions(cluster: ClusterDraft): Array<{ path: string; files: string[] }> {
   let basePath = cluster.path;
@@ -114,7 +130,13 @@ function childPartitions(cluster: ClusterDraft): Array<{ path: string; files: st
         continue;
       }
     }
-    return [...children.entries()].map(([childPath, childFiles]) => ({ path: childPath, files: childFiles }));
+    const directoryPartitions = [...children.entries()].map(([childPath, childFiles]) => ({ path: childPath, files: childFiles }));
+    const directPartitions = flatFilePartitions(directFiles(files, basePath));
+    if (directoryPartitions.length + directPartitions.length >= 2) {
+      return [...directoryPartitions, ...directPartitions];
+    }
+    const flatPartitions = flatFilePartitions(files);
+    return flatPartitions.length >= 2 ? flatPartitions : [];
   }
   return [];
 }
@@ -231,7 +253,7 @@ export function buildModuleGraph(input: {
     const nextFrontier: ClusterDraft[] = [];
     for (const parent of frontier) {
       if (parent.unitIndex >= floor || parent.isFileCluster) continue;
-      if (parent.path === "(support)" || parent.path === ROOT_AREA) continue;
+      if (parent.path === "(support)") continue;
       const isFinalTier = tier === levelCount;
       const targetUnitIndex = Math.min(parent.unitIndex + 1, floor);
       const expandToFiles = isFinalTier && granularity === "file";

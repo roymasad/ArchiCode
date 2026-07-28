@@ -2,13 +2,24 @@ import { createHash } from "node:crypto";
 import type { ResearchGraphOperation } from "../../shared/schema";
 import { projectStatePath, readJson, writeJson } from "../storage/persistence";
 import type { ReturnTypeOfArchitectureAtlas } from "./atlas";
+import type { ContentInventory } from "./inventory";
 import type { ArchitectureSynthesisStatus, ImportArchitectureValidationDiagnostics } from "./mapper";
 import type { ImportSourceReader } from "./sourceCache";
-import type { ArchitectureLensPlan, CodebaseImportInput, ImportAnnotations, ModuleGraph, RepoScan } from "./types";
+import type {
+  ArchitectureLensPlan,
+  CodebaseImportInput,
+  FileDependencyGraph,
+  ImportAnnotations,
+  ModuleGraph,
+  ParsedFile,
+  RepoScan
+} from "./types";
 import type { LensCompilationDiagnostics } from "./lensFlows";
 
 const IMPORT_CHECKPOINT_FILE = "import-checkpoint.json";
+const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
 const CHECKPOINT_VERSION = 1;
+export const IMPORTER_VERSION = "architecture-atlas-v3";
 
 export type ImportCheckpointStage =
   | "analysis-ready"
@@ -54,8 +65,33 @@ export type ImportPipelineCheckpoint = {
   };
   architectureProviderCalls: ArchitectureProviderCallRecord[];
   degraded: string[];
+  /** Cached deterministic analysis required to continue at the saved stage. */
+  analysisArtifacts?: {
+    parsed: ParsedFile[];
+    fileGraph: Omit<FileDependencyGraph, "externalsByFile"> & {
+      externalsByFile: Array<[string, string[]]>;
+    };
+    inventory: ContentInventory;
+    moduleGraph: ModuleGraph;
+  };
+  /** Human-readable settings restored into the reopened import dialog. */
+  resumeSettings?: {
+    levels: CodebaseImportInput["levels"];
+    detail: CodebaseImportInput["detail"];
+    granularity: CodebaseImportInput["granularity"];
+    reviewEffort: NonNullable<CodebaseImportInput["reviewEffort"]>;
+  };
   atlas?: ReturnTypeOfArchitectureAtlas;
   operations?: ResearchGraphOperation[];
+};
+
+export type ImportResumeCandidate = {
+  stage: ImportCheckpointStage;
+  updatedAt: string;
+  completedReviewUnits?: number;
+  totalReviewUnits?: number;
+  hasDirectAnalysisResume: boolean;
+  settings?: ImportPipelineCheckpoint["resumeSettings"];
 };
 
 function fingerprint(value: unknown): string {
@@ -131,6 +167,48 @@ export async function readCompatibleImportCheckpoint(input: {
       && checkpoint.settingsFingerprint === input.settingsFingerprint
       ? checkpoint
       : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read only enough state to present a paused import after app restart.
+ * Compatibility is still verified against repository contents and current
+ * settings when the user resumes; this never publishes checkpoint data.
+ */
+export async function readImportResumeCandidate(projectRoot: string): Promise<ImportResumeCandidate | null> {
+  try {
+    const checkpoint = await readJson<ImportPipelineCheckpoint | null>(
+      projectStatePath(projectRoot, "runtime", IMPORT_CHECKPOINT_FILE),
+      null
+    );
+    if (!checkpoint
+      || checkpoint.version !== CHECKPOINT_VERSION
+      || checkpoint.importerVersion !== IMPORTER_VERSION
+      || checkpoint.stage === "complete"
+      || typeof checkpoint.updatedAt !== "string") return null;
+    const review = await readJson<{
+      completedUnitIds?: unknown;
+      ledger?: { totalUnits?: unknown };
+    } | null>(
+      projectStatePath(projectRoot, "runtime", REVIEW_CHECKPOINT_FILE),
+      null
+    );
+    const completedReviewUnits = Array.isArray(review?.completedUnitIds)
+      ? review.completedUnitIds.filter((value) => typeof value === "string").length
+      : undefined;
+    const totalReviewUnits = typeof review?.ledger?.totalUnits === "number"
+      ? review.ledger.totalUnits
+      : undefined;
+    return {
+      stage: checkpoint.stage,
+      updatedAt: checkpoint.updatedAt,
+      completedReviewUnits,
+      totalReviewUnits,
+      hasDirectAnalysisResume: Boolean(checkpoint.analysisArtifacts),
+      settings: checkpoint.resumeSettings
+    };
   } catch {
     return null;
   }

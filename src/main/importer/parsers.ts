@@ -49,6 +49,15 @@ const SEMANTIC_NODE_KINDS: Record<SupportedLanguage, Record<string, CodeSymbolKi
 function semanticNodeName(node: SyntaxNode): string | null {
   const direct = node.childForFieldName("name")?.text;
   if (direct) return direct;
+  // Some grammars represent a top-level function name inside a declarator
+  // rather than a `name` field. Read that syntax-tree fact generically so
+  // executable symbols are not inferred from a technology or filename list.
+  const declarator = node.childForFieldName("declarator")?.text;
+  if (declarator) {
+    const identifiersBeforeCall = [...declarator.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)];
+    const declaredFunction = identifiersBeforeCall.at(-1)?.[1];
+    if (declaredFunction) return declaredFunction;
+  }
   const declaration = node.text.slice(0, 240).match(/^(?:public\s+|private\s+|protected\s+|internal\s+|open\s+|abstract\s+|final\s+|sealed\s+|data\s+|local\s+|static\s+|async\s+|pub\s+)*(?:class|interface|struct|record|enum|trait|protocol|object|module|contract|library|def|fun|func|function|fn)\s+([A-Za-z_$][\w$]*)/);
   if (declaration) return declaration[1];
   const objectiveC = node.text.slice(0, 240).match(/^\s*@(?:interface|implementation|protocol)\s+([A-Za-z_$][\w$]*)/);

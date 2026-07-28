@@ -4,7 +4,7 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
+import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, codebaseArchitectureTaskPrompt, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
 import { buildAnthropicCompatibleBody, buildAnthropicResearchBody } from "../src/main/providers/anthropic";
 import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
 import { buildOpenAICompatibleBody, buildOpenAIResearchChatCompletionsBody, buildOpenAIResponsesBody, buildOpenAIResearchResponsesBody } from "../src/main/providers/openai";
@@ -608,7 +608,8 @@ else if (args.includes("--print")) {
     };
     const anthropicProvider = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "anthropic-compatible")!;
     const context = "IMMUTABLE REPOSITORY EVIDENCE";
-    const task = "archicodeImportReview: review one bounded partition";
+    const rawTask = "archicodeImportReview: review one bounded partition";
+    const task = codebaseArchitectureTaskPrompt(rawTask);
     const openAiPolicy = resolvePhaseModelPolicy(openAiProvider, "importing");
     const anthropicPolicy = resolvePhaseModelPolicy(anthropicProvider, "importing");
     const chatBody = buildOpenAICompatibleBody(
@@ -650,10 +651,12 @@ else if (args.includes("--print")) {
     const serialized = [chatBody, responsesBody, anthropicBody].map((body) => JSON.stringify(body)).join("\n");
 
     expect(serialized).toContain(context);
-    expect(serialized.match(new RegExp(task, "g"))).toHaveLength(3);
+    expect(serialized.match(new RegExp(rawTask, "g"))).toHaveLength(3);
     expect(serialized).toContain("Do not use tools");
     expect(serialized).not.toContain("SEMANTIC RESEARCH MEMORY");
     expect(serialized).not.toContain("ArchiCode's scoped research assistant");
+    expect(serialized).not.toContain("ARCHICODE OUTPUT LANGUAGE:");
+    expect(serialized).toContain("The ArchiCode UI locale does not apply");
   });
 
   it("builds one-shot OpenCode args with a composite phase model", () => {

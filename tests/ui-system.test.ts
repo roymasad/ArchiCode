@@ -264,9 +264,10 @@ describe("renderer UI system", () => {
     const wizard = readFileSync(resolve(repoRoot, "src/renderer/src/components/CodebaseOnboardingWizard.tsx"), "utf8");
     const store = readFileSync(resolve(repoRoot, "src/renderer/src/store/projectSlice.ts"), "utf8");
 
-    expect(wizard).toContain('mapping.resumable ? t("Resume import") : t("Try again")');
+    expect(wizard).toContain("mapping?.resumable && !mappingInProgress");
+    expect(wizard).toContain('t("Resume import")');
     expect(store).toContain("resumable: progress.resumable ?? state.codebaseOnboarding.mapping?.resumable ?? false");
-    expect(store).toContain("resumable: false");
+    expect(store).toContain("const resuming = Boolean(onboarding.mapping?.resumable)");
   });
 
   it("shows local semantic cache context in the node Advanced tab", () => {
@@ -2421,6 +2422,24 @@ describe("renderer UI system", () => {
     expect(inspector).toContain("Same subject across flows");
     expect(inspector).toContain("No matching subject identity appears in another flow.");
     expect(inspector).toContain("No source code is indexed yet");
+  });
+
+  it("runs bulk semantic indexing outside the Electron main process", () => {
+    const config = readFileSync(resolve(repoRoot, "electron.vite.config.ts"), "utf8");
+    const main = readFileSync(resolve(repoRoot, "src/main/index.ts"), "utf8");
+    const importer = readFileSync(resolve(repoRoot, "src/main/importer/index.ts"), "utf8");
+    const workerClient = readFileSync(resolve(repoRoot, "src/main/semanticIndexWorkerClient.ts"), "utf8");
+
+    expect(config).toContain('semanticIndexWorker: resolve(__dirname, "src/main/semanticIndexWorker.ts")');
+    expect(main).toContain("setSemanticIndexWorkers({");
+    expect(main).toContain("rebuildSemanticIndexInWorker(");
+    expect(main).toContain("shutdownSemanticIndexWorkers()");
+    expect(importer).toContain("indexSemanticCode(");
+    expect(workerClient).toContain("fork(workerEntryPath()");
+    expect(workerClient).toContain('ELECTRON_RUN_AS_NODE: "1"');
+    expect(workerClient).toContain('OMP_NUM_THREADS: "1"');
+    expect(workerClient).toContain('OPENBLAS_NUM_THREADS: "1"');
+    expect(workerClient).toContain('MKL_NUM_THREADS: "1"');
   });
 
   it("explains which MCP tools a chat message used when its capsule is hovered", () => {

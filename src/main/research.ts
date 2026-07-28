@@ -117,7 +117,7 @@ import type {
   SubagentRun
 } from "../shared/schema";
 import { delphiTestingInputSchema } from "../shared/schema";
-import { searchSemanticIndex, semanticRelatedNodeIds } from "./semanticIndex";
+import { ensureGraphSemanticIndex, searchSemanticIndex, semanticRelatedNodeIds } from "./semanticIndex";
 import {
   type ResearchChangeSet,
   type ResearchOperation,
@@ -4588,6 +4588,15 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
       runtimeTargetError = error instanceof Error ? error.message : String(error);
       runtimeTargetNote = ` Runtime target reconciliation failed; deterministic targets were refreshed. ${runtimeTargetError}`;
     }
+    let semanticGraphIndexError: string | null = null;
+    if (finalBundle.project.settings.semanticIndex.enabled) {
+      emitProgress(10, "Finalizing local semantic map", "Adding the completed architecture flows to the already-built source index.");
+      try {
+        await ensureGraphSemanticIndex(input.projectRoot, finalBundle);
+      } catch (error) {
+        semanticGraphIndexError = error instanceof Error ? error.message : String(error);
+      }
+    }
 
     const statsText = `Mapped ${outcome.stats.filesScanned.toLocaleString()} files and ${outcome.stats.fileEdges.toLocaleString()} real import links (${Math.round(outcome.stats.resolutionRate * 100)}% resolved).`;
     const qualityText = outcome.stats.quality
@@ -4602,7 +4611,12 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
     const creationSummary = architectureSynthesisStatus === "topology-fallback"
       ? `Created a deterministic code-topology fallback with ${outcome.flowIds.length} flow${outcome.flowIds.length === 1 ? "" : "s"}, ${appliedNodeCount.toLocaleString()} nodes, and ${appliedEdgeCount.toLocaleString()} relationships. Architecture synthesis did not complete, so this result should not be treated as a system-design atlas.`
       : `Created one evidence flow and ${appliedPerspectiveFlowCount} architecture perspective flow${appliedPerspectiveFlowCount === 1 ? "" : "s"} with ${appliedNodeCount.toLocaleString()} nodes and ${appliedEdgeCount.toLocaleString()} relationships.`;
-    const message = `${creationSummary} ${statsText}${qualityText}${reviewText}${failedText}${degradedText}${runtimeTargetNote}`;
+    const semanticIndexNote = semanticGraphIndexError
+      ? ` Local semantic graph indexing failed and was not hidden: ${semanticGraphIndexError}`
+      : finalBundle.project.settings.semanticIndex.enabled
+        ? " The local semantic index includes both source code and the completed architecture flows."
+        : "";
+    const message = `${creationSummary} ${statsText}${qualityText}${reviewText}${failedText}${degradedText}${runtimeTargetNote}${semanticIndexNote}`;
     const fullArchitectureRetrySucceeded = outcome.stats.architectureProvider?.calls.some(
       (call) => call.purpose === "architecture-generation" && call.status === "succeeded"
     ) ?? false;
@@ -4614,6 +4628,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
     const errors = [
       ...failedProviderCalls.map((call) => `${call.purpose}: ${call.error ?? "Provider call failed."}`),
       ...(runtimeTargetError ? [`Runtime target reconciliation: ${runtimeTargetError}`] : []),
+      ...(semanticGraphIndexError ? [`Semantic graph indexing: ${semanticGraphIndexError}`] : []),
       ...(failed ? [`${failed} graph operation${failed === 1 ? "" : "s"} failed to apply.`] : [])
     ];
     const report = buildImportSummarySections({

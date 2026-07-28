@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { llmOutputLanguageDirective, setMainLocale } from "../src/main/i18n";
 import {
+  codebaseArchitectureTaskPrompt,
   extractionSystemPrompt,
   orchestratorSystemInstructions,
   researchSystemInstructions
@@ -31,6 +32,20 @@ describe("LLM output language awareness", () => {
   it("describes Simplified Chinese generically for future locale-aware agent roles", () => {
     expect(llmOutputLanguageDirective("zh-Hans")).toContain("Simplified Chinese (zh-Hans)");
     expect(llmOutputLanguageDirective("ja")).toContain("Japanese (ja)");
+  });
+
+  it("keeps the internal codebase-import protocol in English regardless of the application locale", async () => {
+    await setMainLocale("fr");
+    try {
+      const prompt = codebaseArchitectureTaskPrompt("Return archicodeImportReview JSON.");
+      expect(prompt).toContain("internal architecture protocol");
+      expect(prompt).toContain("natural-language JSON values in English");
+      expect(prompt).toContain("The ArchiCode UI locale does not apply");
+      expect(prompt).not.toContain("French (fr)");
+      expect(extractionSystemPrompt).not.toContain("ARCHICODE OUTPUT LANGUAGE:");
+    } finally {
+      await setMainLocale("en");
+    }
   });
 
   it("reaches Research, isolated subagents, Build/Debug, and Realtime while leaving extraction contracts alone", async () => {

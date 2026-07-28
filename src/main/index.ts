@@ -33,10 +33,10 @@ import {
   getSemanticCodeLineContext,
   getSemanticNodeContext,
   getSemanticIndexStatus,
-  indexSemanticDocuments,
+  semanticIndexCanRefreshGraphOnly,
   semanticDocumentsForBundle,
-  semanticDocumentsForCode,
   semanticIndexNeedsWarmup,
+  setSemanticIndexWorkers,
   setSemanticIndexRoots,
   initializeSemanticModelPreference,
   isSemanticModelPreferenceId,
@@ -47,6 +47,13 @@ import {
   type SemanticIndexStatus,
   type SemanticNodeContext
 } from "./semanticIndex";
+import {
+  indexSemanticCodeInWorker,
+  indexSemanticDocumentsInWorker,
+  rebuildSemanticIndexInWorker,
+  setSemanticIndexWorkerRoots,
+  shutdownSemanticIndexWorkers
+} from "./semanticIndexWorkerClient";
 import { roleForFile, scanRepository } from "./importer/scanner";
 import { detectCodebaseHints } from "./importer/stackHints";
 import { parseFiles } from "./importer/parsers";
@@ -55,6 +62,7 @@ import type { ParsedFile, RepoScan } from "./importer/types";
 import { refreshProjectGraphEvidence, type GraphEvidenceRefreshProgress, type GraphEvidenceRefreshResult } from "./importer/evidenceRefresh";
 import { codeKnowledgeSnapshotNeedsRefresh, readCodeKnowledgeSnapshot } from "./importer/knowledgeSnapshot";
 import { readInitialCodebaseImportReport } from "./importer/importReports";
+import { readImportResumeCandidate, type ImportResumeCandidate } from "./importer/importCheckpoint";
 import { readLatestResyncReport, readResyncReports } from "./importer/resyncReports";
 import type { ResyncProgress } from "./importer/resyncTypes";
 import {
@@ -378,6 +386,7 @@ async function rememberSemanticModelPreference(preference: SemanticModelPreferen
   if (!isSemanticModelPreferenceId(preference)) throw new Error("Unsupported semantic embedding model.");
   const state = await readAppState();
   await writeAppState({ ...state, semanticModelPreference: preference });
+  await shutdownSemanticIndexWorkers();
   await switchSemanticModelPreference(preference);
   return preference;
 }
@@ -915,7 +924,12 @@ async function forgetProjectRoot(projectRoot: string): Promise<void> {
   });
 }
 
-async function openProjectRoot(projectRoot: string): Promise<{ bundle: ProjectBundle; initializedMetadata: boolean; codebaseHints: string[] }> {
+async function openProjectRoot(projectRoot: string): Promise<{
+  bundle: ProjectBundle;
+  initializedMetadata: boolean;
+  codebaseHints: string[];
+  codebaseImportResume: ImportResumeCandidate | null;
+}> {
   const normalizedRoot = path.resolve(projectRoot);
   if (!existsSync(normalizedRoot)) {
     await forgetProjectRoot(normalizedRoot);
@@ -941,7 +955,8 @@ async function openProjectRoot(projectRoot: string): Promise<{ bundle: ProjectBu
   await initializeProjectMaintenance(bundle);
   scheduleCodeKnowledgeSnapshotRefresh(bundle);
   await rememberProjectRoot(bundle.rootPath);
-  return { bundle, initializedMetadata: !hadProjectMetadata, codebaseHints };
+  const codebaseImportResume = await readImportResumeCandidate(normalizedRoot);
+  return { bundle, initializedMetadata: !hadProjectMetadata, codebaseHints, codebaseImportResume };
 }
 
 function publishSemanticIndexProgress(payload: SemanticIndexProgress): void {
@@ -956,22 +971,19 @@ async function rebuildSemanticIndexForBundle(
   onProgress?: (progress: SemanticIndexProgress) => void,
   cancelled?: () => boolean,
   prepared?: { scan: RepoScan; parsed: ParsedFile[] }
-): Promise<void> {
+): Promise<{ scan: RepoScan; parsed: ParsedFile[] }> {
   const assertActive = (): void => {
     if (cancelled?.()) throw new SemanticWarmupCancelledError("Semantic warmup superseded by a model change.");
   };
   onProgress?.({ phase: "scanning", completed: 0, total: 0, message: "Scanning graph and code…", projectRoot });
-  const scan = prepared?.scan ?? await scanRepository(projectRoot);
   assertActive();
-  const parsed = prepared?.parsed ?? await parseFiles(projectRoot, scan.files);
-  assertActive();
-  const semanticCode = await semanticDocumentsForCode(projectRoot, scan, parsed);
-  assertActive();
-  await indexSemanticDocuments(projectRoot, [...semanticDocumentsForBundle(bundle), ...semanticCode.documents], {
-    replaceKinds: ["code-file", "graph-node", "graph-note", "graph-rule", "artifact"],
-    coverage: semanticCode.coverage,
+  const result = await rebuildSemanticIndexInWorker(projectRoot, semanticDocumentsForBundle(bundle), {
+    prepared,
+    cancelled,
     onProgress: (progress) => onProgress?.({ ...progress, projectRoot })
   });
+  assertActive();
+  return { scan: result.scan, parsed: result.parsed };
 }
 
 function scheduleSemanticIndexWarmup(bundle: ProjectBundle, force = false): void {
@@ -1999,6 +2011,12 @@ function scheduleCodeKnowledgeSnapshotRefresh(bundle: ProjectBundle): void {
       : null;
     const semanticNeedsRefresh = Boolean(semanticStatus && semanticIndexNeedsWarmup(semanticStatus));
     if (!snapshotStale && !semanticNeedsRefresh) return;
+    if (!snapshotStale && semanticStatus && semanticIndexCanRefreshGraphOnly(semanticStatus)) {
+      // Source embeddings are already current. Graph records are cheap,
+      // derived cache data and are refreshed lazily by semantic search/node
+      // context instead of starting CPU inference merely because the app opened.
+      return;
+    }
     const snapshotTime = snapshot ? Date.parse(snapshot.generatedAt) : 0;
     const ownSourceChangeAfterSnapshot = bundle.runs.some((run) =>
       run.status === "succeeded" &&
@@ -2180,15 +2198,12 @@ async function runProjectMaintenance(projectRoot: string): Promise<void> {
       error: undefined,
       message: maintenanceMessage(tasks, "running")
     });
-    const scan = await scanRepository(key);
-    const sourceHashes = await collectAnalyzedSourceHashes(key, scan);
-    const previousHashes = analyzedSourceHashes.get(key) ?? new Map<string, string>();
-    if (reason === "external-change" && previousHashes.size) {
-      recordProjectSourceChanges(key, projectMaintenanceChangesBetweenHashes(previousHashes, sourceHashes));
-    }
-    const parsed = await parseFiles(key, scan.files);
+    let scan: RepoScan;
+    let parsed: ParsedFile[];
     if (bundle.project.settings.semanticIndex.enabled) {
-      await rebuildSemanticIndexForBundle(key, bundle, publishSemanticIndexProgress, undefined, { scan, parsed });
+      const prepared = await rebuildSemanticIndexForBundle(key, bundle, publishSemanticIndexProgress);
+      scan = prepared.scan;
+      parsed = prepared.parsed;
       const ready = await getSemanticIndexStatus(key, true, semanticDocumentsForBundle(bundle));
       publishSemanticIndexProgress({
         phase: "ready",
@@ -2197,6 +2212,14 @@ async function runProjectMaintenance(projectRoot: string): Promise<void> {
         message: `Semantic index ready with ${ready.codeItems.toLocaleString()} code records and ${ready.graphItems.toLocaleString()} graph records.`,
         projectRoot: key
       });
+    } else {
+      scan = await scanRepository(key);
+      parsed = await parseFiles(key, scan.files);
+    }
+    const sourceHashes = await collectAnalyzedSourceHashes(key, scan);
+    const previousHashes = analyzedSourceHashes.get(key) ?? new Map<string, string>();
+    if (reason === "external-change" && previousHashes.size) {
+      recordProjectSourceChanges(key, projectMaintenanceChangesBetweenHashes(previousHashes, sourceHashes));
     }
     await startGraphEvidenceRefresh(key, {
       staleOnly: false,
@@ -3311,10 +3334,15 @@ app.whenReady().then(async () => {
   setGlobalResearchVerbosityResolver(globalResearchVerbosity);
   setSpeechDataRoot(app.getPath("userData"));
   setTtsDataRoot(app.getPath("userData"));
-  setSemanticIndexRoots(
-    app.getPath("userData"),
-    app.isPackaged ? path.join(process.resourcesPath, "semantic-model") : path.join(app.getAppPath(), "resources", "semantic-model")
-  );
+  const semanticModelRoot = app.isPackaged
+    ? path.join(process.resourcesPath, "semantic-model")
+    : path.join(app.getAppPath(), "resources", "semantic-model");
+  setSemanticIndexRoots(app.getPath("userData"), semanticModelRoot);
+  setSemanticIndexWorkerRoots(app.getPath("userData"), semanticModelRoot);
+  setSemanticIndexWorkers({
+    documents: indexSemanticDocumentsInWorker,
+    code: indexSemanticCodeInWorker
+  });
   initializeSemanticModelPreference(await globalSemanticModelPreference());
   installContentSecurityPolicy();
   installMediaPermissionHandlers();
@@ -3359,6 +3387,7 @@ app.on("before-quit", (event) => {
   shutdownLocalProviderProcesses();
   shutdownTtsWorkers();
   const cleanup = Promise.allSettled([
+    shutdownSemanticIndexWorkers(),
     shutdownRuntimeServices(),
     stopExternalMcpHost()
   ]);

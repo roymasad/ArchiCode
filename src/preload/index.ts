@@ -55,6 +55,25 @@ export type OpenProjectFolderResult = {
   bundle: ProjectBundle;
   initializedMetadata: boolean;
   codebaseHints: string[];
+  codebaseImportResume: {
+    stage:
+      | "analysis-ready"
+      | "architecture-designed"
+      | "hierarchy-refined"
+      | "architecture-refined"
+      | "review-ready"
+      | "complete";
+    updatedAt: string;
+    completedReviewUnits?: number;
+    totalReviewUnits?: number;
+    hasDirectAnalysisResume: boolean;
+    settings?: {
+      levels: "1" | "2" | "3" | "4";
+      detail: "light" | "balanced" | "deep";
+      granularity: "system" | "module" | "component" | "file";
+      reviewEffort: "light" | "balanced" | "deep" | "ultra";
+    };
+  } | null;
 };
 
 export type RecentProjectEntry = {

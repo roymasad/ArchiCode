@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildContentInventory } from "../src/main/importer/inventory";
+import { parseFiles } from "../src/main/importer/parsers";
 import { scanRepository } from "../src/main/importer/scanner";
 import type { FileDependencyGraph, RepoScan } from "../src/main/importer/types";
 
@@ -31,6 +32,19 @@ describe("importer content inventory", () => {
     expect(inventory.entrypoints).toContain("backend/pro-ai-service/src/server.ts");
     expect(inventory.entrypoints).not.toContain("test/main.dart");
     expect(inventory.entrypoints).not.toContain("too/deep/for/the/limit/main.ts");
+  });
+
+  it("detects a source-declared main entrypoint without relying on its filename", async () => {
+    const root = await makeRepo({
+      "src/application-runtime.c": "int main(void) { return 0; }",
+      "src/helper.c": "int helper(void) { return 1; }"
+    });
+    const scan = await scanRepository(root);
+    const parsed = await parseFiles(root, scan.files);
+    const inventory = await buildContentInventory(root, scan, { parsed });
+
+    expect(inventory.entrypoints).toContain("src/application-runtime.c");
+    expect(inventory.entrypoints).not.toContain("src/helper.c");
   });
 
   it("does not mistake HTTP protocol constants for product catalogs", async () => {

@@ -13,6 +13,7 @@ import {
   SEMANTIC_EMBEDDING_BATCH_SIZE,
   SEMANTIC_INFERENCE_SESSION_OPTIONS,
   searchSemanticIndex,
+  semanticIndexCanRefreshGraphOnly,
   semanticIndexNeedsWarmup,
   semanticDocumentsForCode,
   semanticTokenCount,
@@ -42,6 +43,21 @@ describe("local semantic index", () => {
     expect(semanticIndexNeedsWarmup(status("graph-only"))).toBe(true);
     expect(semanticIndexNeedsWarmup(status("ready"))).toBe(false);
     expect(semanticIndexNeedsWarmup(status("empty", false))).toBe(false);
+  });
+
+  it("distinguishes graph-only staleness from source reindexing", () => {
+    const status = (input: Partial<Parameters<typeof semanticIndexCanRefreshGraphOnly>[0]>) => ({
+      state: "stale",
+      enabled: true,
+      codeItems: 12,
+      coverage: { complete: true },
+      ...input
+    } as Parameters<typeof semanticIndexCanRefreshGraphOnly>[0]);
+
+    expect(semanticIndexCanRefreshGraphOnly(status({}))).toBe(true);
+    expect(semanticIndexCanRefreshGraphOnly(status({ state: "empty" }))).toBe(false);
+    expect(semanticIndexCanRefreshGraphOnly(status({ codeItems: 0 }))).toBe(false);
+    expect(semanticIndexCanRefreshGraphOnly(status({ coverage: { complete: false } as never }))).toBe(false);
   });
 
   it("computes cosine similarity for normalized vectors", () => {

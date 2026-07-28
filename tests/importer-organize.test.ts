@@ -9,6 +9,7 @@ import { buildContentInventory } from "../src/main/importer/inventory";
 import { buildModuleGraph } from "../src/main/importer/aggregate";
 import { architectureLensPlanSchema, architectureSpecSchema, lensPlanQualityIssues, sanitizedLensPlans, transformArchitecture } from "../src/main/importer/organize";
 import { runCodebaseImport } from "../src/main/importer";
+import { readImportResumeCandidate } from "../src/main/importer/importCheckpoint";
 import { computeImportEvidenceBudget, fitImportEvidenceToBudget, parseArchitectureResponse, requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations } from "../src/main/importer/mapper";
 import { prepareModuleGraphForEmission } from "../src/main/importer/emit";
 import type { ContentInventory } from "../src/main/importer/inventory";
@@ -436,6 +437,82 @@ describe("LLM-organized architecture transform", () => {
     expect(result?.notes).toContain("Ignored 1 architecture member claim that did not match the scanned repository.");
   });
 
+  it("keeps root source files in drill-down partitions when a cluster also owns directories", () => {
+    const rootFiles = ["Action.c", "Action.h", "ProcessList.c", "ProcessList.h"];
+    const inputs = syntheticInputs([
+      ...rootFiles.map((path) => ({ path })),
+      { path: "linux/Platform.c" },
+      { path: "linux/Platform.h" },
+      { path: "pcp/Platform.c" },
+      { path: "pcp/Platform.h" },
+      { path: "scripts/check.ts", role: "tooling" }
+    ]);
+    const spec = architectureSpecSchema.parse({
+      projectNode: { title: "Mixed Root Project" },
+      architecture: [
+        { id: "application", title: "Application", members: ["."] },
+        { id: "tooling", title: "Project Tooling", members: ["scripts/"] }
+      ]
+    });
+
+    const result = transformArchitecture({ ...inputs, spec, levels: "2", detail: "balanced", granularity: "module" });
+    const application = result?.moduleGraph.clusters.find((cluster) => cluster.id === "cluster-application");
+    const children = result?.moduleGraph.clusters.filter((cluster) => cluster.parentClusterId === application?.id) ?? [];
+    const childFiles = new Set(children.flatMap((cluster) => cluster.files));
+
+    expect(children.length).toBeGreaterThanOrEqual(2);
+    expect(rootFiles.every((file) => childFiles.has(file))).toBe(true);
+    expect(children.length).toBeLessThan(application?.files.length ?? 0);
+  });
+
+  it("rebalances a collapsed broad root against the hierarchy-independent baseline without adding depth", () => {
+    const inputs = syntheticInputs([
+      { path: "Core.c" },
+      { path: "Core.h" },
+      { path: "Runtime.c" },
+      { path: "Runtime.h" },
+      ...["alpha", "beta", "gamma", "delta"].flatMap((area) => [
+        { path: `${area}/Feature.c` },
+        { path: `${area}/Feature.h` }
+      ]),
+      { path: "tools/check.ts", role: "tooling" }
+    ]);
+    const baselineGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module"
+    });
+    const spec = architectureSpecSchema.parse({
+      projectNode: { title: "Broad Project" },
+      architecture: [
+        { id: "everything", title: "Whole Application", members: ["."] },
+        { id: "tools", title: "Project Tooling", members: ["tools/"] }
+      ]
+    });
+
+    const result = transformArchitecture({
+      ...inputs,
+      spec,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      baselineGraph
+    });
+    const graph = result?.moduleGraph;
+    const parentIds = new Set(graph?.clusters.flatMap((cluster) => cluster.parentClusterId ? [cluster.parentClusterId] : []) ?? []);
+    const productionFiles = new Set(inputs.scan.files.filter((file) => file.role === "production").map((file) => file.relPath));
+    const reachableAtLeaf = new Set((graph?.clusters ?? [])
+      .filter((cluster) => !parentIds.has(cluster.id))
+      .flatMap((cluster) => cluster.files)
+      .filter((file) => productionFiles.has(file)));
+
+    expect(result?.notes.join(" ")).toContain("Rebalanced collapsed provider hierarchy");
+    expect(Math.max(...(graph?.clusters.map((cluster) => cluster.tier) ?? [0]))).toBeLessThanOrEqual(2);
+    expect(graph?.clusters.filter((cluster) => cluster.tier === 1).length).toBeGreaterThan(2);
+    expect(reachableAtLeaf.size).toBe(productionFiles.size);
+  });
+
   it("auto-assigns unclaimed files and rejects specs with too few usable nodes", async () => {
     const inputs = await flatAppInputs();
     const spec = architectureSpecSchema.parse({
@@ -585,8 +662,23 @@ describe("organize mode end-to-end with a mock provider", () => {
     const checkpoint = JSON.parse(await readFile(path.join(projectRoot, ".archicode", "runtime", "import-checkpoint.json"), "utf8")) as {
       stage: string;
       architectureProviderCalls: Array<{ status: string }>;
+      analysisArtifacts?: { fileGraph?: { externalsByFile?: unknown } };
+      resumeSettings?: unknown;
     };
     expect(checkpoint.stage).toBe("analysis-ready");
+    expect(checkpoint.analysisArtifacts).toBeTruthy();
+    expect(checkpoint.analysisArtifacts?.fileGraph?.externalsByFile).toBeInstanceOf(Array);
+    expect(checkpoint.resumeSettings).toBeTruthy();
+    expect(await readImportResumeCandidate(projectRoot)).toMatchObject({
+      stage: "analysis-ready",
+      hasDirectAnalysisResume: true,
+      settings: {
+        levels: "2",
+        detail: "balanced",
+        granularity: "module",
+        reviewEffort: "balanced"
+      }
+    });
     expect(progress).toContainEqual(expect.objectContaining({
       label: "Prepared resumable architecture synthesis",
       resumable: true
@@ -653,6 +745,10 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(outcome.stats.review?.resumeCount).toBe(1);
     expect(progress).toContain("Resuming codebase import after review-ready");
     expect(progress.some((label) => label.includes("Resuming generated architecture review (1/2)"))).toBe(true);
+    expect(progress).not.toContain("Parsing source files");
+    expect(progress).not.toContain("Building the local semantic map");
+    expect(progress).not.toContain("Resolving import statements");
+    expect(progress).not.toContain("Clustering files into modules");
   });
 
   it("does not publish code topology when every architecture attempt fails", async () => {

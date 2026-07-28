@@ -179,6 +179,8 @@ export function transformArchitecture(input: {
   detail: CodebaseImportDetail;
   granularity: ModuleGraph["granularity"];
   semanticLinks?: ModuleGraph["semanticLinks"];
+  /** Hierarchy-independent repository structure used only to detect and normalize collapse. */
+  baselineGraph?: ModuleGraph;
 }): { moduleGraph: ModuleGraph; annotations: ImportAnnotations; notes: string[]; autoAssignedFiles: string[] } | null {
   const { spec, scan, parsed, fileGraph, inventory, levels, detail } = input;
   const levelCount = Number(levels);
@@ -199,6 +201,7 @@ export function transformArchitecture(input: {
   // 1. Sanitize node ids and build the node table.
   const nodes = new Map<string, WorkNode>();
   const normalizedIdByRawId = new Map<string, string>();
+  const deterministicallyPromotedNodeIds = new Set<string>();
   for (const nodeSpec of spec.architecture) {
     const rawId = nodeSpec.id.trim();
     const baseId = slugForClusterPath(rawId).replace(/^cluster-/, "");
@@ -413,6 +416,95 @@ export function transformArchitecture(input: {
     }
     return collected;
   };
+
+  // A provider can legally claim the entire repository with one broad root. If the
+  // hierarchy-independent baseline proves that this merged several peer areas, restore
+  // those peers inside the user's requested depth instead of accepting an opaque root
+  // or inventing an extra level. This is deterministic structural normalization, and is
+  // reported in notes so it is never mistaken for provider-authored organization.
+  if (levelCount > 1 && input.baselineGraph) {
+    const roots = [...nodes.values()].filter((node) => !node.parentId);
+    const baselineRoots = input.baselineGraph.clusters.filter((cluster) => cluster.tier === 1 && cluster.files.length);
+    const dominant = [...roots].sort((left, right) => subtreeFiles(right).length - subtreeFiles(left).length)[0];
+    const baselineLargest = Math.max(0, ...baselineRoots.map((cluster) => cluster.files.length));
+    const dominantFiles = dominant ? subtreeFiles(dominant) : [];
+    const dominantChildren = dominant
+      ? [...nodes.values()].filter((node) => node.parentId === dominant.id)
+      : [];
+    if (
+      dominant
+      && !dominantChildren.length
+      && baselineRoots.length >= 3
+      && dominantFiles.length > baselineLargest * 1.5
+    ) {
+      const dominantFileSet = new Set(dominant.ownedFiles);
+      const assigned = new Set<string>();
+      const partitions = baselineRoots.flatMap((baselineRoot) => {
+        const files = baselineRoot.files.filter((file) => dominantFileSet.has(file) && !assigned.has(file));
+        for (const file of files) assigned.add(file);
+        return files.length ? [{ key: baselineRoot.id, title: baselineRoot.title, files }] : [];
+      });
+      const residual = dominant.ownedFiles.filter((file) => !assigned.has(file));
+      if (residual.length) {
+        partitions.push({
+          key: `${dominant.id}-direct`,
+          title: `${dominant.spec.title} · Direct Responsibilities`,
+          files: residual
+        });
+      }
+      const availableRootSlots = Math.max(2, SCOPE_BUDGET[detail] - roots.length + 1);
+      let boundedPartitions = partitions;
+      if (partitions.length > availableRootSlots) {
+        const ranked = [...partitions].sort((left, right) => right.files.length - left.files.length);
+        const retained = ranked.slice(0, availableRootSlots - 1);
+        const overflow = ranked.slice(availableRootSlots - 1);
+        boundedPartitions = [
+          ...retained,
+          {
+            key: `${dominant.id}-supporting`,
+            title: `${dominant.spec.title} · Supporting Areas`,
+            files: overflow.flatMap((partition) => partition.files)
+          }
+        ];
+      }
+      if (boundedPartitions.length >= 3) {
+        nodes.delete(dominant.id);
+        for (const partition of boundedPartitions) {
+          const rawBaseId = slugForClusterPath(`normalized-${partition.key}`).replace(/^cluster-/, "");
+          let id = rawBaseId;
+          for (let suffix = 2; nodes.has(id); suffix += 1) id = `${rawBaseId}-${suffix}`;
+          const catalogClaims = dominant.catalogClaims.filter((claimId) => {
+            const item = itemsById.get(claimId);
+            return item ? partition.files.includes(item.catalog.file) : false;
+          });
+          nodes.set(id, {
+            id,
+            parentId: null,
+            spec: architectureNodeSchema.parse({
+              ...dominant.spec,
+              id,
+              parentId: null,
+              title: partition.title,
+              description: "",
+              members: [],
+              catalogItems: []
+            }),
+            ownedFiles: partition.files,
+            catalogClaims,
+            children: [],
+            tier: 1
+          });
+          deterministicallyPromotedNodeIds.add(id);
+        }
+        notes.push(
+          `Rebalanced collapsed provider hierarchy: "${dominant.spec.title}" placed ${dominantFiles.length} repository files under one root, `
+          + `while the hierarchy-independent baseline showed ${partitions.length} distinct peer areas. `
+          + `Promoted ${boundedPartitions.length} evidence-backed areas to tier 1 without increasing the requested ${levelCount}-level depth.`
+        );
+      }
+    }
+  }
+
   const languageByFile = new Map(scan.files.map((file) => [file.relPath, file.language]));
   const parsedByFile = new Map(parsed.map((file) => [file.relPath, file]));
   const sizeByFile = new Map(scan.files.map((file) => [file.relPath, file.sizeBytes]));
@@ -523,7 +615,7 @@ export function transformArchitecture(input: {
       acceptanceCriteria: spec.projectNode.acceptanceCriteria,
       visual: spec.projectNode.visual
     },
-    clusters: [...nodes.values()].map((node) => ({
+    clusters: [...nodes.values()].filter((node) => !deterministicallyPromotedNodeIds.has(node.id)).map((node) => ({
       id: clusterIdFor(node.id),
       title: node.spec.title,
       type: node.spec.type,
@@ -580,6 +672,29 @@ const MIN_FILES_TO_DEEPEN = 5;
 
 /** Group files by the next directory segment under their common prefix; fall back to per-file. */
 function partitionFilesByPath(files: string[]): Array<{ key: string; files: string[] }> {
+  const partitionFlatFiles = (flatFiles: string[]): Array<{ key: string; files: string[] }> => {
+    // Flat source roots commonly pair an implementation with a declaration,
+    // test, generated companion, or platform variant. Keep those families
+    // together so a drill-down explains a responsibility rather than exposing
+    // separate Foo.c/Foo.h inventory nodes.
+    const families = new Map<string, string[]>();
+    for (const file of flatFiles) {
+      const dir = path.posix.dirname(file);
+      const basename = path.posix.basename(file);
+      const stem = basename
+        .replace(/\.(?:test|tests|spec|generated|gen)$/i, "")
+        .replace(/\.[^.]+$/, "");
+      const key = dir === "." ? stem : `${dir}/${stem}`;
+      const family = families.get(key) ?? [];
+      family.push(file);
+      families.set(key, family);
+    }
+    return [...families.entries()].map(([key, familyFiles]) => ({
+      key: familyFiles.length > 1 ? key : familyFiles[0],
+      files: familyFiles
+    }));
+  };
+
   const dirs = files.map((file) => path.posix.dirname(file));
   let prefix = dirs[0] ?? "";
   for (const dir of dirs) {
@@ -588,36 +703,25 @@ function partitionFilesByPath(files: string[]): Array<{ key: string; files: stri
     }
   }
   const groups = new Map<string, string[]>();
+  const directFiles: string[] = [];
   for (const file of files) {
     const rest = prefix ? file.slice(prefix.length + 1) : file;
     const slash = rest.indexOf("/");
-    if (slash === -1) continue;
+    if (slash === -1) {
+      directFiles.push(file);
+      continue;
+    }
     const key = prefix ? `${prefix}/${rest.slice(0, slash)}` : rest.slice(0, slash);
     const list = groups.get(key) ?? [];
     list.push(file);
     groups.set(key, list);
   }
-  if (groups.size >= 2) return [...groups.entries()].map(([key, groupFiles]) => ({ key, files: groupFiles }));
-  // Flat source roots commonly pair an implementation with a declaration,
-  // test, generated companion, or platform variant. Keep those families
-  // together so a drill-down explains a responsibility rather than exposing
-  // separate Foo.c/Foo.h inventory nodes.
-  const families = new Map<string, string[]>();
-  for (const file of files) {
-    const dir = path.posix.dirname(file);
-    const basename = path.posix.basename(file);
-    const stem = basename
-      .replace(/\.(?:test|tests|spec|generated|gen)$/i, "")
-      .replace(/\.[^.]+$/, "");
-    const key = dir === "." ? stem : `${dir}/${stem}`;
-    const family = families.get(key) ?? [];
-    family.push(file);
-    families.set(key, family);
+  const directoryPartitions = [...groups.entries()].map(([key, groupFiles]) => ({ key, files: groupFiles }));
+  const directPartitions = partitionFlatFiles(directFiles);
+  if (directoryPartitions.length + directPartitions.length >= 2) {
+    return [...directoryPartitions, ...directPartitions];
   }
-  return [...families.entries()].map(([key, familyFiles]) => ({
-    key: familyFiles.length > 1 ? key : familyFiles[0],
-    files: familyFiles
-  }));
+  return partitionFlatFiles(files);
 }
 
 /** Production structure gets the detail budget before mirrored tests, assets, and config. */

@@ -157,6 +157,145 @@ describe("final importer quality boundary", () => {
     }));
   });
 
+  it("blocks System Context when it is only a renamed copy of top-level code structure", () => {
+    const nodes = ["runtime", "display", "platform", "settings"].map((id) => ({
+      id,
+      type: "system-boundary",
+      title: id,
+      description: `${id} responsibility`,
+      customProperties: {},
+      subjectRef: { id: `code:${id}`, kind: "code" }
+    }));
+    const operations = [
+      { kind: "update-flow", flowId: "evidence", patch: { name: "Codebase Structure (Evidence)" } },
+      ...nodes.map((node) => ({ kind: "create-node", flowId: "evidence", node })),
+      {
+        kind: "create-flow",
+        flow: {
+          id: "system",
+          name: "System Context",
+          nodes: [{ id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} }, ...nodes],
+          edges: [],
+          subflows: [],
+          groups: [],
+          perspective: { kind: "system-context" }
+        }
+      }
+    ] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(operations)).toContainEqual(expect.objectContaining({
+      flowId: "system",
+      severity: "blocking",
+      message: expect.stringContaining("repeats 100%")
+    }));
+
+    const system = operations.at(-1);
+    if (system?.kind !== "create-flow") throw new Error("Expected system flow.");
+    system.flow.nodes.push({
+      id: "entrypoint",
+      type: "system-boundary",
+      title: "Executable entrypoint",
+      description: "Starts the observed process.",
+      customProperties: {},
+      subjectRef: { id: "entrypoint:src/application-runtime.c", kind: "concept" }
+    } as never);
+    expect(evaluateHumanFlowQuality(operations).filter((issue) =>
+      issue.flowId === "system" && issue.message.includes("repeats")
+    )).toHaveLength(0);
+  });
+
+  it("blocks a runtime story that drops major boundaries already detected by System Context", () => {
+    const boundary = (id: string, entrypoint = false) => ({
+      id,
+      type: "system-boundary",
+      title: id,
+      description: `${id} boundary`,
+      customProperties: { "Included because": entrypoint ? "entrypoint boundary" : "top-level code boundary" },
+      subjectRef: { id: `code:${id}`, kind: "code" }
+    });
+    const systemNodes = [
+      boundary("loop", true),
+      boundary("terminal"),
+      boundary("platform"),
+      boundary("pcp")
+    ];
+    const operations = [
+      {
+        kind: "create-flow",
+        flow: {
+          id: "system",
+          name: "System Context",
+          nodes: [{ id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} }, ...systemNodes],
+          edges: [],
+          subflows: [],
+          groups: [],
+          perspective: { kind: "system-context" }
+        }
+      },
+      {
+        kind: "create-flow",
+        flow: {
+          id: "runtime",
+          name: "Runtime & Integration",
+          nodes: [
+            { id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} },
+            { ...systemNodes[0], type: "runtime-step" },
+            { id: "refresh", type: "runtime-step", title: "Refresh", description: "Refreshes state.", customProperties: {}, subjectRef: { id: "concept:refresh", kind: "concept" } }
+          ],
+          edges: [{ id: "loop-refresh", source: "loop", target: "refresh" }],
+          subflows: [],
+          groups: [],
+          perspective: { kind: "runtime-integrations" }
+        }
+      }
+    ] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(operations)).toContainEqual(expect.objectContaining({
+      flowId: "runtime",
+      severity: "blocking",
+      message: expect.stringContaining("detected major boundaries")
+    }));
+    const runtime = operations[1];
+    if (runtime.kind !== "create-flow") throw new Error("Expected runtime flow.");
+    runtime.flow.nodes.push({ ...systemNodes[1], type: "external-boundary" } as never);
+    runtime.flow.edges.push({ id: "refresh-terminal", source: "refresh", target: "terminal" } as never);
+    expect(evaluateHumanFlowQuality(operations).filter((issue) =>
+      issue.flowId === "runtime" && issue.message.includes("detected major boundaries")
+    )).toHaveLength(0);
+  });
+
+  it("assesses Codebase Structure itself and blocks broken drill-down navigation", () => {
+    const operations = [
+      { kind: "update-flow", flowId: "flow-main", patch: { name: "Codebase Structure (Evidence)" } },
+      {
+        kind: "create-node",
+        flowId: "flow-main",
+        node: {
+          id: "node-runtime",
+          type: "system",
+          title: "Runtime",
+          description: "Runtime responsibility.",
+          subflowId: "subflow-missing",
+          customProperties: {},
+          subjectRef: { id: "code:runtime", kind: "code" }
+        }
+      }
+    ] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(operations)).toContainEqual(expect.objectContaining({
+      flowId: "flow-main",
+      perspective: "codebase-structure",
+      severity: "blocking",
+      message: expect.stringContaining("missing drill-down scopes")
+    }));
+    expect(evaluateHumanFlowQualityAssessments(operations)).toContainEqual(expect.objectContaining({
+      flowId: "flow-main",
+      perspective: "codebase-structure",
+      status: "fail",
+      question: "How is the codebase organized, and where can a person drill down?"
+    }));
+  });
+
   it("reports exact visible conflicts while ignoring derived metadata changes", () => {
     const before = [{
       kind: "create-node",

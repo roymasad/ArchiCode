@@ -326,6 +326,30 @@ function cloneOperations(operations: ResearchGraphOperation[]): ResearchGraphOpe
   return structuredClone(operations);
 }
 
+/**
+ * Checkpoints created before Modules & Components became a peer collaboration
+ * view can retain presentation-only groups/subflows that the reviewer is not
+ * allowed to edit. Normalize that stale presentation deterministically so a
+ * resumed review is not asked to perform an impossible structural repair.
+ */
+function normalizeLegacyModulesPresentation(operations: ResearchGraphOperation[]): string[] {
+  const normalizedFlowIds: string[] = [];
+  for (const operation of operations) {
+    if (operation.kind !== "create-flow"
+      || operation.flow.perspective?.kind !== "modules-components"
+      || (!operation.flow.subflows.length && !operation.flow.groups.length)) continue;
+    operation.flow.nodes = operation.flow.nodes.map((node) => ({
+      ...node,
+      subflowId: undefined,
+      groupId: undefined
+    }));
+    operation.flow.subflows = [];
+    operation.flow.groups = [];
+    normalizedFlowIds.push(operation.flow.id);
+  }
+  return normalizedFlowIds;
+}
+
 function nodeFromCreateOperation(operation: Extract<ResearchGraphOperation, { kind: "create-node" }>, index: number): ArchicodeNode {
   return archicodeNodeSchema.parse({
     ...operation.node,
@@ -945,7 +969,7 @@ const BASE_REVIEW_EDIT_SHAPES = [
   { kind: "update-flow", flowId: "flow-id", patch: { description: "Grounded description" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-node", flowId: "flow-id", nodeId: "node-id", patch: { title: "Grounded title", description: "Grounded responsibility" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-edge", flowId: "flow-id", edgeId: "edge-id", patch: { label: "specific directional verb phrase" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
-  { kind: "include-subject", flowId: "perspective-flow-id", subjectRefId: "exact id from availableReusableSubjects", reason: "Why this canonical subject belongs in this lens", citations: [{ path: "src/file.ts", line: 1 }] },
+  { kind: "include-subject", flowId: "perspective-flow-id", subjectRefId: "exact id from availableReusableSubjects", patch: { type: "exact allowed role for this perspective" }, reason: "Why this canonical subject belongs in this lens role", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-node", flowId: "perspective-flow-id", nodeId: "node-id", reason: "Why this subject is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "include-relationship", flowId: "perspective-flow-id", sourceSubjectRefId: "source subjectRef id", targetSubjectRefId: "target subjectRef id", label: "specific directional verb phrase", reason: "Why this inferred lens relationship is useful", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-edge", flowId: "perspective-flow-id", edgeId: "edge-id", reason: "Why this relationship is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] }
@@ -1007,7 +1031,7 @@ function reviewPrompt(input: {
     "Never edit IDs, subjectRef, implementationScope, edge evidence, or evidence-derived protected properties. Never remove a node or edge from the evidence flow.",
     "For perspective membership, you may include an existing subjectRef, exclude a lens-irrelevant subject/edge, add a clearly inferred relationship, or create one evidence-bounded lens concept using an exact type from the contract below. Never invent a synonym for a concept type. An inferred relationship is always stored at confidence 0.6; do not provide confidence. Only deterministic analyzers may promote a specific semantic relationship to observed truth.",
     "Structural perspective repair IS supported. Never claim that the edit envelope cannot add/remove perspective subjects or relationships. Use include-subject, create-lens-concept, exclude-perspective-node, include-relationship, and exclude-perspective-edge when grounded evidence supports the change.",
-    "For a missing subject, copy its exact subjectRef.id from availableReusableSubjects. If a missing relationship also needs that subject, place include-subject before include-relationship in the same edits array; edits are validated and applied in order.",
+    "For a genuinely missing subject, copy its exact subjectRef.id from availableReusableSubjects. In a perspective with an allowed concept-type contract, include-subject must patch type to one exact allowed role; do not import a generic module/system type into a capability, journey, runtime, data, or infrastructure story. Every added subject must be connected by a specific relationship in the same edits array. Place include-subject before include-relationship; edits are validated and applied in order.",
     "A create-lens-concept is an inferred explanation anchored by supplied citations; it never claims code ownership or creates a second implementation identity. Use it only when no canonical code/external subject can express a missing mental-model role.",
     Object.keys(conceptTypes).length
       ? `Allowed create-lens-concept types by perspective kind (copy these exact strings):\n${JSON.stringify(conceptTypes, null, 2)}`
@@ -1328,6 +1352,10 @@ function applyReviewEdits(input: {
         groupId: undefined,
         position: { x: 120 + (operation.flow.nodes.length % 4) * 340, y: 120 + Math.floor(operation.flow.nodes.length / 4) * 230 }
       }), edit.patch ?? {});
+      const allowed = operation.flow.perspective ? allowedPerspectiveConceptTypes(operation.flow.perspective.kind) : undefined;
+      if (allowed?.size && !allowed.has(cloned.type)) {
+        throw new Error(`Added subject ${edit.subjectRefId} must use a ${operation.flow.perspective?.kind} role. Allowed types: ${[...allowed].join(", ")}.`);
+      }
       operation.flow.nodes.push(cloned);
       continue;
     }
@@ -1446,6 +1474,17 @@ export function validateReviewedOperations(
       for (const location of edge.evidence?.locations ?? []) if (!knownPaths.has(location.path)) throw new Error(`${flow.id}/${edge.id} cites a missing path: ${location.path}`);
       const original = baselineEdges.get(`${flow.id}\0${edge.id}`);
       if (original && JSON.stringify(edge.evidence) !== JSON.stringify(original.evidence)) throw new Error(`${flow.id}/${edge.id} changed immutable extracted evidence.`);
+    }
+    const originalNodeIds = new Set(originalFlow?.nodes.map((node) => node.id) ?? []);
+    const addedNodes = flow.nodes.filter((node) => node.id !== "node-project" && !originalNodeIds.has(node.id));
+    const allowedAddedTypes = flow.perspective ? allowedPerspectiveConceptTypes(flow.perspective.kind) : undefined;
+    for (const node of addedNodes) {
+      if (allowedAddedTypes?.size && !allowedAddedTypes.has(node.type)) {
+        throw new Error(`${flow.id}/${node.id} uses ${node.type}, which does not fit the ${flow.perspective?.kind} perspective. Allowed roles: ${[...allowedAddedTypes].join(", ")}.`);
+      }
+      if (!flow.edges.some((edge) => edge.source === node.id || edge.target === node.id)) {
+        throw new Error(`${flow.id}/${node.id} was added without a meaningful relationship to the existing perspective.`);
+      }
     }
     if (flow.perspective?.kind === "user-journeys") {
       const actorIds = new Set(flow.nodes.filter((node) => node.type === "actor").map((node) => node.id));
@@ -1648,7 +1687,7 @@ export async function reviewArchitectureAtlasOperations(input: {
   // A malformed generated atlas is not an LLM-review problem. Reject it before
   // building prompts or spending a single provider call.
   validateReviewedOperations(baseline, baseline, input.baseFlowId, sourceFiles);
-  const flows = materializeFlows(operations, input.baseFlowId);
+  let flows = materializeFlows(operations, input.baseFlowId);
   const requiredFlowIssues = new Map((input.requiredFlowIssues ?? []).map((item) => [item.flowId, item.issues]));
   const allUnits = buildReviewUnits(flows, input.scan, input.inventory).map((unit) => {
     const contractIssues = requiredFlowIssues.get(unit.flowId);
@@ -1686,6 +1725,20 @@ export async function reviewArchitectureAtlasOperations(input: {
       detail: `${completedUnitIds.size}/${units.length} selected partitions were already completed in the prior attempt. This resume will run only the unfinished work; prior provider calls and accepted edits remain visible in the audit history.`,
       itemsDone: completedUnitIds.size,
       itemsTotal: units.length
+    });
+  }
+  const normalizedLegacyFlows = normalizeLegacyModulesPresentation(operations);
+  normalizeLegacyModulesPresentation(baseline);
+  if (normalizedLegacyFlows.length) {
+    validateReviewedOperations(operations, baseline, input.baseFlowId, sourceFiles);
+    flows = materializeFlows(operations, input.baseFlowId);
+    input.onProgress?.({
+      phase: "review",
+      label: "Updating resumed module collaboration view",
+      detail: `Removed obsolete hierarchy presentation from ${normalizedLegacyFlows.length} Modules & Components flow${normalizedLegacyFlows.length === 1 ? "" : "s"}. Completed review partitions remain preserved; this is a deterministic checkpoint migration, not a fallback or degradation.`,
+      itemsDone: completedUnitIds.size,
+      itemsTotal: units.length,
+      resumable: true
     });
   }
   const stableUnit = allUnits.find((unit) => unit.kind === "global");

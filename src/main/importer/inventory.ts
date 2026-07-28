@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { FileDependencyGraph, RepoScan, ScannedFile } from "./types";
+import type { FileDependencyGraph, ParsedFile, RepoScan, ScannedFile } from "./types";
 import type { ImportSourceReader } from "./sourceCache";
 
 export type CatalogItem = {
@@ -635,7 +635,11 @@ function extractInteractions(file: string, text: string): ContentInventory["inte
   return found;
 }
 
-export async function buildContentInventory(projectRoot: string, scan: RepoScan, options: { sourceReader?: ImportSourceReader; fileGraph?: FileDependencyGraph } = {}): Promise<ContentInventory> {
+export async function buildContentInventory(projectRoot: string, scan: RepoScan, options: {
+  sourceReader?: ImportSourceReader;
+  fileGraph?: FileDependencyGraph;
+  parsed?: ParsedFile[];
+} = {}): Promise<ContentInventory> {
   const catalogCandidates = new Set(scan.files.filter(isCandidate).slice(0, MAX_CANDIDATE_FILES).map((file) => file.relPath));
   const selection = selectInventoryCandidates(scan, options.fileGraph);
   const candidates = selection.candidates;
@@ -704,12 +708,28 @@ export async function buildContentInventory(projectRoot: string, scan: RepoScan,
     if (!existing || catalog.items.length > existing.items.length) bestByFile.set(catalog.file, catalog);
   }
 
-  const entrypoints = scan.files
+  const fileRole = new Map(scan.files.map((file) => [file.relPath, file.role] as const));
+  const parsedEntrypoints = (options.parsed ?? [])
+    .filter((file) => {
+      const role = fileRole.get(file.relPath);
+      if (role === "test" || role === "fixture" || role === "generated") return false;
+      return (file.semanticSymbols ?? []).some((symbol) =>
+        symbol.name.toLowerCase() === "main"
+        && (symbol.kind === "function" || symbol.kind === "method")
+      ) || (file.symbolRefs ?? []).some((symbol) =>
+        symbol.name.toLowerCase() === "main"
+        && (symbol.kind === "function" || symbol.kind === "method")
+      );
+    })
+    .map((file) => file.relPath);
+  const entrypoints = [...new Set([
+    ...scan.files
     .filter((file) => ENTRYPOINT_NAME.test(path.posix.basename(file.relPath))
       && file.relPath.split("/").length <= ENTRYPOINT_MAX_DEPTH
       && file.role !== "test" && file.role !== "fixture")
-    .map((file) => file.relPath)
-    .slice(0, 20);
+      .map((file) => file.relPath),
+    ...parsedEntrypoints
+  ])].slice(0, 20);
 
   return {
     catalogs: [...bestByFile.values()].slice(0, 8),

@@ -109,6 +109,28 @@ describe("importer semantic truth contracts", () => {
     expect(claim.corrections).toHaveLength(1);
   });
 
+  it("preserves source-backed runtime registration instead of treating it as an external outcome", () => {
+    const entrypoint = cluster({
+      id: "cluster-entrypoint",
+      path: "src/main.c",
+      files: ["src/main.c"],
+      symbols: ["main"]
+    });
+    const journey = projection({ id: "user-journey", clusterIds: [entrypoint.id] });
+    const claim = normalizeSemanticLensClaim({
+      lensId: "user-journey",
+      projection: journey,
+      title: "Launch the Viewer",
+      description: "The entry point registers its program name, reads environment options, and starts the shared command-line runtime.",
+      type: "journey-step",
+      sourcePaths: ["src/main.c"],
+      anchorClusters: [entrypoint]
+    });
+    expect(claim.status).toBe("evidence-bounded");
+    expect(claim.description).toContain("registers its program name");
+    expect(claim.corrections).toEqual([]);
+  });
+
   it("does not treat its own semantic boundary as a new unsupported claim", () => {
     const state = cluster({ id: "cluster-state", path: "src/state.ts", files: ["src/state.ts"], symbols: ["useSessionState"] });
     const data = projection({ id: "data", clusterIds: [state.id] });

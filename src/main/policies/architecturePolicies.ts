@@ -586,7 +586,7 @@ export async function refreshArchitecturePolicyEvaluation(
   const scan = await scanRepository(projectRoot);
   const parsed = await parseFiles(projectRoot, scan.files);
   const fileGraph = await buildFileDependencyGraph(projectRoot, scan, parsed);
-  const inventory = await buildContentInventory(projectRoot, scan);
+  const inventory = await buildContentInventory(projectRoot, scan, { parsed });
   addHighConfidenceRuntimeEdges(fileGraph, inventory);
   return evaluateAndStoreArchitecturePolicies(projectRoot, bundle, fileGraph.edges, new Date().toISOString(), {
     files: scan.files,

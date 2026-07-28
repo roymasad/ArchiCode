@@ -138,6 +138,26 @@ export type SemanticIndexCoverage = {
 };
 
 export type SemanticCodeDocumentSet = { documents: SemanticDocument[]; coverage: SemanticIndexCoverage };
+export type SemanticCodeIndexResult = { documentKeys: string[]; coverage: SemanticIndexCoverage };
+export type SemanticIndexOptions = {
+  replaceKinds?: SemanticDocumentKind[];
+  onProgress?: (progress: SemanticIndexProgress) => void;
+  deadlineMs?: number;
+  coverage?: SemanticIndexCoverage;
+  cancelled?: () => boolean;
+};
+
+type SemanticDocumentIndexWorker = (
+  projectRoot: string,
+  documents: SemanticDocument[],
+  options: SemanticIndexOptions
+) => Promise<void>;
+type SemanticCodeIndexWorker = (
+  projectRoot: string,
+  scan: RepoScan,
+  parsed: ParsedFile[],
+  options: Pick<SemanticIndexOptions, "onProgress" | "cancelled">
+) => Promise<SemanticCodeIndexResult>;
 
 function semanticLanguageForFile(file: RepoScan["files"][number]): string | null {
   return languageForSemanticSource(file.relPath);
@@ -155,6 +175,13 @@ export type SemanticIndexProgress = {
 
 export function semanticIndexNeedsWarmup(status: SemanticIndexStatus): boolean {
   return status.enabled && (status.state === "empty" || status.state === "graph-only" || status.state === "stale" || (status.state === "error" && status.coverage?.complete === false));
+}
+
+export function semanticIndexCanRefreshGraphOnly(status: SemanticIndexStatus): boolean {
+  return status.enabled
+    && status.state === "stale"
+    && status.codeItems > 0
+    && status.coverage?.complete === true;
 }
 
 export type SemanticSearchResult = {
@@ -204,10 +231,32 @@ let semanticModelRoot: string | null = null;
 let featurePipeline: Promise<Awaited<ReturnType<typeof pipeline<"feature-extraction">>>> | null = null;
 let semanticTokenizer: Promise<Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>>> | null = null;
 const activeJobs = new Map<string, { generation: number; promise: Promise<LoadedIndex> }>();
+const externalIndexingProjects = new Set<string>();
 const runtimeErrors = new Map<string, string>();
 const loadedIndexCache = new Map<string, CachedLoadedIndex>();
 const savingProjects = new Set<string>();
 const MAX_LOADED_INDEX_CACHE_BYTES = SEMANTIC_MEMORY_PROFILE_MB * 1024 * 1024;
+let documentIndexWorker: SemanticDocumentIndexWorker | null = null;
+let codeIndexWorker: SemanticCodeIndexWorker | null = null;
+
+export function setSemanticIndexWorkers(input: {
+  documents: SemanticDocumentIndexWorker;
+  code: SemanticCodeIndexWorker;
+} | null): void {
+  documentIndexWorker = input?.documents ?? null;
+  codeIndexWorker = input?.code ?? null;
+}
+
+export function setSemanticIndexExternalActivity(projectRoot: string, active: boolean, error?: string): void {
+  const resolvedRoot = path.resolve(projectRoot);
+  if (active) {
+    externalIndexingProjects.add(resolvedRoot);
+    runtimeErrors.delete(resolvedRoot);
+    return;
+  }
+  externalIndexingProjects.delete(resolvedRoot);
+  if (error) runtimeErrors.set(resolvedRoot, error);
+}
 
 export function setSemanticIndexRoots(dataRoot: string, modelRoot: string): void {
   semanticDataRoot = path.join(dataRoot, "semantic-index");
@@ -511,16 +560,10 @@ async function saveIndex(projectRoot: string, index: LoadedIndex): Promise<void>
   }
 }
 
-export async function indexSemanticDocuments(
+async function indexSemanticDocumentsLocally(
   projectRoot: string,
   documents: SemanticDocument[],
-  options: {
-    replaceKinds?: SemanticDocumentKind[];
-    onProgress?: (progress: SemanticIndexProgress) => void;
-    deadlineMs?: number;
-    coverage?: SemanticIndexCoverage;
-    cancelled?: () => boolean;
-  } = {}
+  options: SemanticIndexOptions = {}
 ): Promise<LoadedIndex> {
   const generation = semanticGeneration;
   const existingJob = activeJobs.get(projectRoot);
@@ -617,6 +660,61 @@ export async function indexSemanticDocuments(
   });
   activeJobs.set(projectRoot, { generation, promise: job });
   return job;
+}
+
+export async function indexSemanticDocuments(
+  projectRoot: string,
+  documents: SemanticDocument[],
+  options: SemanticIndexOptions = {}
+): Promise<LoadedIndex> {
+  if (!documentIndexWorker) return indexSemanticDocumentsLocally(projectRoot, documents, options);
+  const generation = semanticGeneration;
+  const existingJob = activeJobs.get(projectRoot);
+  if (existingJob?.generation === generation) return existingJob.promise;
+  const job = (async (): Promise<LoadedIndex> => {
+    runtimeErrors.delete(projectRoot);
+    await documentIndexWorker!(projectRoot, documents, {
+      ...options,
+      cancelled: () => generation !== semanticGeneration || Boolean(options.cancelled?.())
+    });
+    assertCurrentGeneration(generation);
+    loadedIndexCache.delete(path.resolve(projectRoot));
+    const loaded = await loadIndex(projectRoot);
+    if (!loaded) throw new Error("Semantic indexing worker completed without a readable index.");
+    return loaded;
+  })().catch((error) => {
+    if (!(error instanceof SemanticModelChangedError)) runtimeErrors.set(projectRoot, error instanceof Error ? error.message : String(error));
+    throw error;
+  }).finally(() => {
+    if (activeJobs.get(projectRoot)?.promise === job) activeJobs.delete(projectRoot);
+  });
+  activeJobs.set(projectRoot, { generation, promise: job });
+  return job;
+}
+
+export async function indexSemanticCode(
+  projectRoot: string,
+  scan: RepoScan,
+  parsed: ParsedFile[],
+  options: Pick<SemanticIndexOptions, "onProgress" | "cancelled"> & { sourceReader?: import("./importer/sourceCache").ImportSourceReader } = {}
+): Promise<SemanticCodeIndexResult> {
+  if (codeIndexWorker) {
+    return codeIndexWorker(projectRoot, scan, parsed, {
+      onProgress: options.onProgress,
+      cancelled: options.cancelled
+    });
+  }
+  const semanticSet = await semanticDocumentsForCode(projectRoot, scan, parsed, { sourceReader: options.sourceReader });
+  await indexSemanticDocuments(projectRoot, semanticSet.documents, {
+    replaceKinds: ["code-file"],
+    coverage: semanticSet.coverage,
+    cancelled: options.cancelled,
+    onProgress: options.onProgress
+  });
+  return {
+    documentKeys: semanticSet.documents.map((document) => document.key),
+    coverage: semanticSet.coverage
+  };
 }
 
 export async function searchSemanticIndex(
@@ -1091,7 +1189,7 @@ export async function getSemanticIndexStatus(projectRoot: string, enabled: boole
   const base = { enabled, modelId: model.modelId, modelVersion: model.version, modelBundled: bundled, cacheSizeBytes };
   const counts = { graphItems, codeItems };
   if (!enabled) return { ...base, ...counts, state: "disabled", indexedItems: loaded?.manifest.entries.length ?? 0, updatedAt: loaded?.manifest.updatedAt, coverage, message: "Semantic indexing is disabled for this project." };
-  if (activeJobs.get(projectRoot)?.generation === semanticGeneration) return { ...base, ...counts, state: "indexing", indexedItems: loaded?.manifest.entries.length ?? 0, updatedAt: loaded?.manifest.updatedAt, coverage, message: "Updating the local semantic index." };
+  if (activeJobs.get(projectRoot)?.generation === semanticGeneration || externalIndexingProjects.has(path.resolve(projectRoot))) return { ...base, ...counts, state: "indexing", indexedItems: loaded?.manifest.entries.length ?? 0, updatedAt: loaded?.manifest.updatedAt, coverage, message: "Updating the local semantic index." };
   if (error) return { ...base, ...counts, state: "error", indexedItems: loaded?.manifest.entries.length ?? 0, updatedAt: loaded?.manifest.updatedAt, coverage, message: "Semantic indexing encountered an error.", error };
   if (!bundled) return { ...base, ...counts, state: "unavailable", modelBundled: false, indexedItems: loaded?.manifest.entries.length ?? 0, updatedAt: loaded?.manifest.updatedAt, coverage, message: "The bundled semantic model is unavailable." };
   if (manifestStat && !loaded) return { ...base, ...counts, state: "stale", modelBundled: true, indexedItems: 0, message: "The local index uses an older format or model and should be rebuilt." };

@@ -57,20 +57,13 @@ function perspectiveFlowId(baseFlowId: string, projection: GraphProjection): str
 
 function perspectiveDuplicatesEvidence(graph: ModuleGraph, projection: GraphProjection): boolean {
   if (projection.id !== "code") return false;
-  // Reusing the same small subject set is still valuable when this perspective
-  // turns it into a parent/child drill-down. The duplicate problem is a flat
-  // re-publication of the evidence graph, not shared canonical identity.
-  if (projection.clusterIds.some((clusterId) => (graph.clusters.find((cluster) => cluster.id === clusterId)?.tier ?? 1) > 1)) return false;
-  const evidenceSubjects = new Set(graph.clusters.map((cluster) => cluster.id));
+  const evidenceSubjects = new Set(graph.clusters.filter((cluster) => cluster.tier === 1).map((cluster) => cluster.id));
   const perspectiveSubjects = new Set(projection.clusterIds);
-  if (evidenceSubjects.size < 2 || perspectiveSubjects.size < 2) return true;
-  const subjectOverlap = [...perspectiveSubjects].filter((id) => evidenceSubjects.has(id)).length / evidenceSubjects.size;
-  const evidenceEdges = new Set(graph.edges.map((edge) => `${edge.source}\u0000${edge.target}`));
-  const perspectiveEdges = new Set(projection.edgePairs.map((edge) => `${edge.source}\u0000${edge.target}`));
-  const edgeOverlap = evidenceEdges.size
-    ? [...perspectiveEdges].filter((pair) => evidenceEdges.has(pair)).length / evidenceEdges.size
-    : 1;
-  return subjectOverlap >= 0.9 && edgeOverlap >= 0.9;
+  if (evidenceSubjects.size < 4 || perspectiveSubjects.size < 4) return false;
+  const intersection = [...perspectiveSubjects].filter((id) => evidenceSubjects.has(id)).length;
+  const selectionOverlap = intersection / Math.min(evidenceSubjects.size, perspectiveSubjects.size);
+  const sizeRatio = perspectiveSubjects.size / evidenceSubjects.size;
+  return selectionOverlap >= 0.85 && sizeRatio >= 0.75 && sizeRatio <= 1.25;
 }
 
 function mergeProjectedEdge(target: ModuleEdge, source: ModuleEdge): ModuleEdge {
@@ -209,12 +202,7 @@ function projectionGraph(graph: ModuleGraph, originalProjection: GraphProjection
     clusters: graph.clusters
       .filter((cluster) => selected.has(cluster.id))
       .map((cluster): ModuleCluster => {
-        if (projection.id !== "code") return { ...cluster, tier: 1, parentClusterId: undefined };
-        const parentClusterId = cluster.parentClusterId ? representativeByCluster.get(cluster.parentClusterId) : undefined;
-        return {
-          ...cluster,
-          ...(parentClusterId && selected.has(parentClusterId) && parentClusterId !== cluster.id ? { parentClusterId } : { parentClusterId: undefined })
-        };
+        return { ...cluster, tier: 1, parentClusterId: undefined };
       }),
     edges,
     projections: [canonicalProjection]
@@ -610,15 +598,29 @@ export function emitArchitectureAtlasOperations(input: {
   const semanticLensIds = new Set<ArchitectureLensPlan["id"]>(["functional", "user-journey", "data", "infrastructure"]);
   const repairAttempted = new Set(input.repairAttemptedLensIds ?? []);
   for (const projection of merged.graph.projections ?? []) {
-    if (!projection.clusterIds.length) continue;
+    if (!projection.clusterIds.length) {
+      omittedPerspectives.push({
+        id: projection.id,
+        title: projection.title,
+        reason: `${projection.title} was not generated because repository analysis found no verified subjects for it. No substitute graph was generated.`
+      });
+      continue;
+    }
     const graph = projectionGraph(merged.graph, projection);
-    if (!graph.clusters.length) continue;
+    if (!graph.clusters.length) {
+      omittedPerspectives.push({
+        id: projection.id,
+        title: projection.title,
+        reason: `${projection.title} was not generated because none of its verified subjects survived canonical evidence resolution. No substitute graph was generated.`
+      });
+      continue;
+    }
     const effectiveProjection = normalizeProjectionSemanticScope(graph.projections?.[0] ?? projection, merged.graph);
     if (perspectiveDuplicatesEvidence(merged.graph, effectiveProjection)) {
       omittedPerspectives.push({
         id: effectiveProjection.id,
         title: effectiveProjection.title,
-        reason: `${effectiveProjection.title} was omitted because it would repeat at least 90% of the exhaustive Codebase Structure subjects and relationships.`
+        reason: `${effectiveProjection.title} was omitted because its top-level selection would substantially repeat Codebase Structure instead of adding a distinct collaboration view.`
       });
       continue;
     }
