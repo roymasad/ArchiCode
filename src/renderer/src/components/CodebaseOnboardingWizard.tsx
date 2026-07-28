@@ -177,6 +177,13 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
             {summary.review?.reviewedSourceFiles !== undefined
               ? <span>{t("{{value1}} source files deeply reviewed · {{reviewEffort}} budget", { value1: formatNumber(summary.review.reviewedSourceFiles), reviewEffort: summary.settings.reviewEffort })}</span>
               : null}
+            {(summary.review?.resumeCount ?? 0) > 0
+              ? <span>{t("Resumed {{value1}} time(s) · {{value2}} earlier checks preserved · {{value3}} checks completed in this resume", {
+                value1: formatNumber(summary.review?.resumeCount ?? 0),
+                value2: formatNumber(summary.review?.priorCompletedUnits ?? 0),
+                value3: formatNumber(summary.review?.currentInvocationCompletedUnits ?? 0)
+              })}</span>
+              : null}
           </div>
 
           {summary.errors.length ? (
@@ -186,6 +193,12 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
             </div>
           ) : null}
           <ImportSummaryDetails title={t("Automated protections applied")} messages={report.correctionsAndSafeguards} />
+          <ImportSummaryDetails
+            title={t("Perspective quality")}
+            messages={(summary.flowQuality ?? []).map((flow) =>
+              `${flow.flowName}: ${flow.status === "pass" ? "passed" : flow.status}. ${flow.question}${flow.issues.length ? ` ${flow.issues.join(" ")}` : ""}`
+            )}
+          />
           {accuracy ? <ImportSummaryDetails title={t("Accuracy estimate factors")} messages={[accuracy.explanation, ...accuracy.factors.map((factor) => `${factor.label}: ${factor.value}`)]} /> : null}
           <ImportSummaryDetails title={t("Coverage and review notes")} messages={report.limitations} />
           <ImportSummaryDetails title={t("Unverified suggestions omitted")} messages={report.rejectedReviewSuggestions} />
@@ -404,7 +417,7 @@ export function CodebaseOnboardingWizard() {
             )}
             <Button type="button" variant="primary" disabled={!providerReady || mappingInProgress} onClick={() => void startCodebaseOnboardingRun(selections)}>
               <Sparkles size={15} />
-              <span>{mapping?.error ? t("Resume import") : mappingInProgress ? t("Mapping codebase") : t("Generate map with AI")}</span>
+              <span>{mapping?.error ? (mapping.resumable ? t("Resume import") : t("Try again")) : mappingInProgress ? t("Mapping codebase") : t("Generate map with AI")}</span>
             </Button>
             </>}
           </div>

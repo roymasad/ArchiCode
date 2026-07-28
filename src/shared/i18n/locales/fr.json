@@ -2812,5 +2812,7 @@
   "Use Regenerate to write a report for this run.": "Utilisez Régénérer pour rédiger un rapport pour cette exécution.",
   "Unreadable card ({{kind}})": "Carte illisible ({{kind}})",
   "Unreadable message": "Message illisible",
-  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "Ce message a été écrit par une autre version d'ArchiCode et ne peut pas être affiché. Il est conservé intact dans la conversation enregistrée."
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "Ce message a été écrit par une autre version d'ArchiCode et ne peut pas être affiché. Il est conservé intact dans la conversation enregistrée.",
+  "Perspective quality": "Qualité des perspectives",
+  "Resumed {{value1}} time(s) · {{value2}} earlier checks preserved · {{value3}} checks completed in this resume": "Repris {{value1}} fois · {{value2}} contrôles antérieurs conservés · {{value3}} contrôles terminés lors de cette reprise"
 }

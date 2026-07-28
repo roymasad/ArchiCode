@@ -142,10 +142,61 @@ function nodeIndex(flow: Flow): string {
   }).join("")}</div>`;
 }
 
+type ProjectExportScope = {
+  flow: Flow;
+  context: string | null;
+  description: string;
+};
+
+function subflowPath(flow: Flow, subflowId: string): string[] {
+  const subflowsById = new Map(flow.subflows.map((subflow) => [subflow.id, subflow]));
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let current = subflowsById.get(subflowId);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    names.unshift(current.name);
+    current = current.parentSubflowId ? subflowsById.get(current.parentSubflowId) : undefined;
+  }
+  return names;
+}
+
+function projectExportScopes(flow: Flow): ProjectExportScope[] {
+  const createScope = (subflowId: string | null, name: string, description: string, context: string | null): ProjectExportScope => {
+    const nodes = flow.nodes.filter((node) => (node.subflowId ?? null) === subflowId);
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    return {
+      context,
+      description,
+      flow: {
+        ...flow,
+        id: subflowId ? `${flow.id}--export--${subflowId}` : flow.id,
+        name,
+        nodes,
+        edges: flow.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target))
+      }
+    };
+  };
+
+  const scopes = [createScope(null, flow.name, flow.description, null)];
+  for (const subflow of flow.subflows) {
+    if (!flow.nodes.some((node) => node.subflowId === subflow.id)) continue;
+    const parentNode = subflow.parentNodeId ? flow.nodes.find((node) => node.id === subflow.parentNodeId) : undefined;
+    const path = subflowPath(flow, subflow.id);
+    const context = [flow.name, ...path.slice(0, -1), "Detail flow"].join(" · ");
+    const description = parentNode
+      ? `Detail flow for ${parentNode.title}.`
+      : `Detail flow within ${flow.name}.`;
+    scopes.push(createScope(subflow.id, subflow.name, description, context));
+  }
+  return scopes;
+}
+
 export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[], appVersion: string): string {
   const requestedIds = new Set(flowIds);
   const flows = bundle.flows.filter((flow) => requestedIds.has(flow.id));
   if (!flows.length) throw new Error("Choose at least one flow to export.");
+  const exportScopes = flows.flatMap(projectExportScopes);
   const generatedAt = new Date().toISOString();
   const graphVersion = bundle.project.graphVersion ?? computeGraphVersion(bundle.flows);
   const normalizedVersion = normalizedAppVersion(appVersion);
@@ -186,6 +237,7 @@ export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]
     main { width: min(1180px, calc(100% - 40px)); margin: 28px auto 60px; }
     .flow { margin: 0 0 28px; padding: 28px; break-before: page; border: 1px solid #d9dee8; border-radius: 18px; background: white; box-shadow: 0 12px 36px rgba(30, 40, 70, .08); }
     .flow-header { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
+    .flow-context { margin: 0 0 6px; color: #6750d8; font-size: 10px; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
     .flow h1 { margin: 0; font-size: 25px; }
     .flow-description { margin: 7px 0 0; color: #5c6678; }
     .flow-stats { white-space: nowrap; color: #667085; font-size: 12px; }
@@ -230,13 +282,13 @@ export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]
       <h1>${escapeHtml(bundle.project.name)}</h1>
       <p class="cover-lede">${escapeHtml(projectDescription)}</p>
       <div class="cover-panels">
-        <div class="cover-panel"><h2>About this document</h2><p>This report turns the selected ArchiCode canvas graphs into a shareable architecture document. Each flow is presented as a visual diagram, followed by a node index covering responsibilities, technology, and acceptance criteria where available.</p></div>
+        <div class="cover-panel"><h2>About this document</h2><p>This report turns the selected ArchiCode canvas graphs into a shareable architecture document. Each flow and linked detail flow is presented in its own visual diagram, followed by a node index covering responsibilities, technology, and acceptance criteria where available.</p></div>
         <div class="cover-panel cover-stats"><div class="cover-stat"><strong>${flows.length}</strong><span>flow${flows.length === 1 ? "" : "s"}</span></div><div class="cover-stat"><strong>${totalNodes}</strong><span>nodes</span></div><div class="cover-stat"><strong>${totalConnections}</strong><span>connections</span></div></div>
       </div>
     </div>
     <div class="cover-meta"><div><span>Graph version</span><code>${escapeHtml(graphVersion)}</code></div><div><span>Exported</span><time>${escapeHtml(generatedAt)}</time></div><div><span>Generated with</span><strong>ArchiCode v${escapeHtml(normalizedVersion)}</strong></div></div>
   </section>
-  <main>${flows.map((flow) => `<section class="flow"><div class="flow-header"><div><h1>${escapeHtml(flow.name)}</h1>${flow.description ? `<p class="flow-description">${escapeHtml(flow.description)}</p>` : ""}</div><span class="flow-stats">${flow.nodes.length} nodes · ${flow.edges.length} connections</span></div>${flowDiagram(flow)}${nodeIndex(flow)}</section>`).join("")}</main>
+  <main>${exportScopes.map((scope) => `<section class="flow"><div class="flow-header"><div>${scope.context ? `<p class="flow-context">${escapeHtml(scope.context)}</p>` : ""}<h1>${escapeHtml(scope.flow.name)}</h1>${scope.description ? `<p class="flow-description">${escapeHtml(scope.description)}</p>` : ""}</div><span class="flow-stats">${scope.flow.nodes.length} nodes · ${scope.flow.edges.length} connections</span></div>${flowDiagram(scope.flow)}</section>${nodeIndex(scope.flow)}`).join("")}</main>
   <footer class="archicode-attribution">Created with ArchiCode v${escapeHtml(normalizedVersion)}</footer>
 </body>
 </html>`;

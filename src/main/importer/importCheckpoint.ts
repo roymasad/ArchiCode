@@ -11,6 +11,7 @@ const IMPORT_CHECKPOINT_FILE = "import-checkpoint.json";
 const CHECKPOINT_VERSION = 1;
 
 export type ImportCheckpointStage =
+  | "analysis-ready"
   | "architecture-designed"
   | "hierarchy-refined"
   | "architecture-refined"
@@ -103,6 +104,7 @@ export function checkpointReached(
   target: ImportCheckpointStage
 ): boolean {
   const order: ImportCheckpointStage[] = [
+    "analysis-ready",
     "architecture-designed",
     "hierarchy-refined",
     "architecture-refined",

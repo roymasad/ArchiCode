@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ResearchGraphOperation } from "../src/shared/schema";
-import { assertHumanFlowQuality, describeOperationPresentationDifferences, enforceFinalImportQuality, evaluateHumanFlowQuality } from "../src/main/importer/finalQuality";
+import {
+  assertHumanFlowQuality,
+  describeOperationPresentationDifferences,
+  enforceFinalImportQuality,
+  evaluateHumanFlowQuality,
+  evaluateHumanFlowQualityAssessments
+} from "../src/main/importer/finalQuality";
 
 describe("final importer quality boundary", () => {
   it("reconciles storage wording and removes generic graph filler", () => {
@@ -68,6 +74,87 @@ describe("final importer quality boundary", () => {
     expect(issues).toContainEqual(expect.objectContaining({ flowId: "runtime", severity: "blocking" }));
     expect(issues).toContainEqual(expect.objectContaining({ flowId: "capabilities", severity: "warning" }));
     expect(() => assertHumanFlowQuality(operations)).toThrow("Human architecture quality gate failed");
+  });
+
+  it("reports each perspective against its own human question and journey contract", () => {
+    const journey = {
+      kind: "create-flow",
+      flow: {
+        id: "journey",
+        name: "User Journey",
+        nodes: [
+          { id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} },
+          { id: "actor", type: "actor", title: "Operator", description: "Starts the task.", customProperties: {} },
+          { id: "step", type: "journey-step", title: "Chooses a process", description: "Selects a process.", customProperties: {} },
+          { id: "outcome", type: "outcome", title: "Process updated", description: "The selected process is updated.", customProperties: {} }
+        ],
+        edges: [
+          { id: "actor-step", source: "actor", target: "step" },
+          { id: "step-outcome", source: "step", target: "outcome" }
+        ],
+        subflows: [],
+        groups: [],
+        perspective: { kind: "user-journeys" }
+      }
+    } as unknown as ResearchGraphOperation;
+    expect(evaluateHumanFlowQualityAssessments([journey])).toEqual([
+      expect.objectContaining({
+        flowId: "journey",
+        perspective: "user-journeys",
+        status: "pass",
+        question: expect.stringContaining("journey")
+      })
+    ]);
+
+    const broken = structuredClone(journey);
+    if (broken.kind !== "create-flow") throw new Error("Expected flow.");
+    broken.flow.nodes = broken.flow.nodes.map((node) =>
+      node.id === "outcome" ? { ...node, type: "journey-step", title: "Confirmation", description: "Shows a confirmation." } : node
+    );
+    expect(evaluateHumanFlowQualityAssessments([broken])).toEqual([
+      expect.objectContaining({
+        flowId: "journey",
+        status: "fail",
+        issues: expect.arrayContaining([expect.stringContaining("no visible user outcome")])
+      })
+    ]);
+  });
+
+  it("blocks a Modules flow that simply republishes the exhaustive evidence graph", () => {
+    const nodes = ["a", "b", "c", "d"].map((id) => ({
+      id,
+      type: "component",
+      title: id.toUpperCase(),
+      description: `${id} responsibility`,
+      customProperties: {},
+      subjectRef: { id: `code:${id}`, kind: "code" }
+    }));
+    const edges = ["a-b", "b-c", "c-d"].map((id) => {
+      const [source, target] = id.split("-");
+      return { id, source, target };
+    });
+    const operations = [
+      { kind: "update-flow", flowId: "evidence", patch: { name: "Codebase Structure (Evidence)" } },
+      ...nodes.map((node) => ({ kind: "create-node", flowId: "evidence", node })),
+      ...edges.map((edge) => ({ kind: "create-edge", flowId: "evidence", edge })),
+      {
+        kind: "create-flow",
+        flow: {
+          id: "modules",
+          name: "Modules & Components",
+          nodes,
+          edges,
+          subflows: [],
+          groups: [],
+          perspective: { kind: "modules-components" }
+        }
+      }
+    ] as unknown as ResearchGraphOperation[];
+    expect(evaluateHumanFlowQuality(operations)).toContainEqual(expect.objectContaining({
+      flowId: "modules",
+      severity: "blocking",
+      message: expect.stringContaining("repeats 100%")
+    }));
   });
 
   it("reports exact visible conflicts while ignoring derived metadata changes", () => {

@@ -70,6 +70,47 @@ describe("project document export", () => {
     expect(html).toMatch(/<code>sha256:[0-9a-f]{64}<\/code>/);
   });
 
+  it("exports root and detail-flow canvases separately when their coordinates overlap", () => {
+    const seed = createSeedProject("/tmp/project");
+    const rootNode = { ...seed.flow.nodes[0]!, id: "root-node", title: "Root canvas node", position: { x: 40, y: 40 } };
+    const detailNode = {
+      ...seed.flow.nodes[1]!,
+      id: "detail-node",
+      title: "Detail canvas node",
+      subflowId: "subflow-detail",
+      position: { x: 40, y: 40 }
+    };
+    const flow = {
+      ...seed.flow,
+      subflows: [{ id: "subflow-detail", name: "Component details", ignored: false, parentNodeId: rootNode.id }],
+      nodes: [rootNode, detailNode],
+      edges: []
+    };
+    const bundle = projectBundleSchema.parse({
+      rootPath: "/tmp/project",
+      project: seed.project,
+      flows: [flow],
+      notes: [],
+      incidents: [],
+      runs: [],
+      artifacts: [],
+      summaries: [],
+      graphChanges: [],
+      validationErrors: []
+    });
+
+    const html = createProjectExportHtml(bundle, [flow.id], "0.3.8");
+    const diagrams = html.match(/<div class="diagram">[\s\S]*?<\/svg><\/div>/g) ?? [];
+
+    expect(diagrams).toHaveLength(2);
+    expect(diagrams[0]).toContain("Root canvas node");
+    expect(diagrams[0]).not.toContain("Detail canvas node");
+    expect(diagrams[1]).toContain("Detail canvas node");
+    expect(diagrams[1]).not.toContain("Root canvas node");
+    expect(html).toContain("ArchiCode MVP Harness · Detail flow");
+    expect(html).toContain("Detail flow for Root canvas node.");
+  });
+
   it("requires at least one valid flow", () => {
     const seed = createSeedProject("/tmp/project");
     const bundle = projectBundleSchema.parse({

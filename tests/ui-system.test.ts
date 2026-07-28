@@ -260,6 +260,15 @@ describe("renderer UI system", () => {
     expect(onboardingState).toContain('granularity: "module"');
   });
 
+  it("offers resume only when the importer has written a durable checkpoint", () => {
+    const wizard = readFileSync(resolve(repoRoot, "src/renderer/src/components/CodebaseOnboardingWizard.tsx"), "utf8");
+    const store = readFileSync(resolve(repoRoot, "src/renderer/src/store/projectSlice.ts"), "utf8");
+
+    expect(wizard).toContain('mapping.resumable ? t("Resume import") : t("Try again")');
+    expect(store).toContain("resumable: progress.resumable ?? state.codebaseOnboarding.mapping?.resumable ?? false");
+    expect(store).toContain("resumable: false");
+  });
+
   it("shows local semantic cache context in the node Advanced tab", () => {
     const inspector = readNodeInspectorSource();
     const preload = readFileSync(resolve(repoRoot, "src/preload/index.ts"), "utf8");

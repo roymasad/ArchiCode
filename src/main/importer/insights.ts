@@ -18,6 +18,55 @@ function isArchitecturalBoundaryInteraction(interaction: NonNullable<ModuleClust
   return !/(?:^|\/)(?:__|@vite)|open-in-editor/i.test(interaction.target);
 }
 
+const MAX_CURATED_COMPONENTS_PER_ROOT = 3;
+
+function codeArchitectureImportance(cluster: ModuleCluster, entrypoints: Set<string>): number {
+  const directlyOwnsEntrypoint = (cluster.ownedFiles ?? cluster.files).some((file) => entrypoints.has(file));
+  const boundaryInteractions = (cluster.interactions ?? []).filter(isArchitecturalBoundaryInteraction).length;
+  return (directlyOwnsEntrypoint ? 10_000 : 0)
+    + (cluster.boundary ? 4_000 : 0)
+    + (cluster.routes?.length ? 3_000 + cluster.routes.length * 25 : 0)
+    + (boundaryInteractions ? 2_500 + boundaryInteractions * 50 : 0)
+    + (cluster.catalogRef ? 1_500 : 0)
+    + (cluster.metrics?.cyclic ? 900 : 0)
+    + Math.round((cluster.metrics?.centrality ?? 0) * 800)
+    + Math.min(400, (cluster.metrics?.incoming ?? 0) + (cluster.metrics?.outgoing ?? 0))
+    + Math.min(300, Math.round(Math.log2(Math.max(1, cluster.loc)) * 30))
+    + Math.min(200, cluster.files.length * 10);
+}
+
+/**
+ * Modules & Components is deliberately selective. The evidence flow owns the
+ * exhaustive hierarchy; this projection retains every top-level responsibility
+ * and the most architecturally significant children beneath each one.
+ */
+function curatedCodeSubjects(clusters: ModuleCluster[], entrypoints: Set<string>): string[] {
+  const eligible = clusters.filter((cluster) => cluster.tier <= 2
+    && !cluster.catalogItem && !cluster.catalogRef
+    && !["asset", "generated", "fixture", "docs"].includes(cluster.role ?? "mixed"));
+  const roots = eligible.filter((cluster) => cluster.tier === 1);
+  const selected = new Set(roots.map((cluster) => cluster.id));
+  for (const root of roots) {
+    const children = eligible
+      .filter((cluster) => cluster.tier === 2 && cluster.parentClusterId === root.id)
+      .sort((left, right) =>
+        codeArchitectureImportance(right, entrypoints) - codeArchitectureImportance(left, entrypoints)
+        || right.files.length - left.files.length
+        || left.title.localeCompare(right.title));
+    for (const child of children.slice(0, MAX_CURATED_COMPONENTS_PER_ROOT)) selected.add(child.id);
+  }
+  // Retain significant tier-two subjects whose parent was removed during a
+  // provider merge. They otherwise disappear even though their responsibility
+  // remains independently evidenced.
+  const orphaned = eligible
+    .filter((cluster) => cluster.tier === 2 && (!cluster.parentClusterId || !eligible.some((candidate) => candidate.id === cluster.parentClusterId)))
+    .sort((left, right) => codeArchitectureImportance(right, entrypoints) - codeArchitectureImportance(left, entrypoints)
+      || left.title.localeCompare(right.title))
+    .slice(0, MAX_CURATED_COMPONENTS_PER_ROOT);
+  orphaned.forEach((cluster) => selected.add(cluster.id));
+  return eligible.filter((cluster) => selected.has(cluster.id)).map((cluster) => cluster.id);
+}
+
 function repositoryBoundaries(scan: RepoScan): Array<{ kind: string; path: string; manifest: string }> {
   const manifestKinds: Record<string, string> = {
     "package.json": "javascript-package",
@@ -367,15 +416,11 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
     if (meaningfulChildren.length) functional.push(...meaningfulChildren.map((cluster) => cluster.id));
     else if (functionalEligible(root)) functional.push(root.id);
   }
-  // Modules & Components is a navigable decomposition, not a flat leaf dump.
-  // Keep the first two implementation tiers so roots open into focused subflows;
-  // the canonical evidence flow retains deeper/file-level detail.
-  const codeTier = Math.min(2, Number(graph.levels));
-  const code = clusters
-    .filter((cluster) => cluster.tier <= codeTier
-      && !cluster.catalogItem && !cluster.catalogRef
-      && !["asset", "generated", "fixture", "docs"].includes(cluster.role ?? "mixed"))
-    .map((cluster) => cluster.id);
+  // The canonical evidence flow already retains the complete hierarchy.
+  // Modules & Components is a curated mental model: every root plus a bounded
+  // set of significant children, selected by architecture evidence rather than
+  // alphabetic or folder order.
+  const code = curatedCodeSubjects(clusters, entrypoints);
   const runtimeRelations = new Set(["calls", "runtime-load", "ipc", "http", "hosts", "shared-data"]);
   const runtimeInteractionKinds = new Set(["http-call", "http-url", "http-route", "ipc-handle", "ipc-send", "platform-host", "shared-write", "shared-read", "message-publish", "message-consume", "scheduler", "websocket", "grpc", "public-command"]);
   const runtimeSeeds = deepestMatches(new Set(clusters

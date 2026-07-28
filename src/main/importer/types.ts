@@ -360,6 +360,8 @@ export type CodebaseImportProgress = {
   detail?: string;
   itemsDone?: number;
   itemsTotal?: number;
+  /** True only after a compatible durable import checkpoint has been written. */
+  resumable?: boolean;
 };
 
 export type CodebaseImportPhaseTiming = {

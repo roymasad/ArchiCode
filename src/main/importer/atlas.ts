@@ -55,6 +55,24 @@ function perspectiveFlowId(baseFlowId: string, projection: GraphProjection): str
   return `${baseFlowId}--${slug(PERSPECTIVE_KIND[projection.id])}`;
 }
 
+function perspectiveDuplicatesEvidence(graph: ModuleGraph, projection: GraphProjection): boolean {
+  if (projection.id !== "code") return false;
+  // Reusing the same small subject set is still valuable when this perspective
+  // turns it into a parent/child drill-down. The duplicate problem is a flat
+  // re-publication of the evidence graph, not shared canonical identity.
+  if (projection.clusterIds.some((clusterId) => (graph.clusters.find((cluster) => cluster.id === clusterId)?.tier ?? 1) > 1)) return false;
+  const evidenceSubjects = new Set(graph.clusters.map((cluster) => cluster.id));
+  const perspectiveSubjects = new Set(projection.clusterIds);
+  if (evidenceSubjects.size < 2 || perspectiveSubjects.size < 2) return true;
+  const subjectOverlap = [...perspectiveSubjects].filter((id) => evidenceSubjects.has(id)).length / evidenceSubjects.size;
+  const evidenceEdges = new Set(graph.edges.map((edge) => `${edge.source}\u0000${edge.target}`));
+  const perspectiveEdges = new Set(projection.edgePairs.map((edge) => `${edge.source}\u0000${edge.target}`));
+  const edgeOverlap = evidenceEdges.size
+    ? [...perspectiveEdges].filter((pair) => evidenceEdges.has(pair)).length / evidenceEdges.size
+    : 1;
+  return subjectOverlap >= 0.9 && edgeOverlap >= 0.9;
+}
+
 function mergeProjectedEdge(target: ModuleEdge, source: ModuleEdge): ModuleEdge {
   return {
     ...target,
@@ -561,7 +579,13 @@ export function emitArchitectureAtlasOperations(input: {
   lensPlans?: ArchitectureLensPlan[];
   expectLensPlans?: boolean;
   repairAttemptedLensIds?: ArchitectureLensPlan["id"][];
-}): { operations: ResearchGraphOperation[]; flowIds: string[]; perspectiveFlowIds: string[]; lensDiagnostics: LensCompilationDiagnostics[] } {
+}): {
+  operations: ResearchGraphOperation[];
+  flowIds: string[];
+  perspectiveFlowIds: string[];
+  lensDiagnostics: LensCompilationDiagnostics[];
+  omittedPerspectives: Array<{ id: GraphProjection["id"]; title: string; reason: string }>;
+} {
   const merged = graphAndAnnotationsAfterMerges(input.moduleGraph, input.annotations);
   const evidenceOperations = emitImportOperations({
     flowId: input.baseFlowId,
@@ -582,6 +606,7 @@ export function emitArchitectureAtlasOperations(input: {
   }, ...evidenceOperations];
   const perspectiveFlowIds: string[] = [];
   const lensDiagnostics: LensCompilationDiagnostics[] = [];
+  const omittedPerspectives: Array<{ id: GraphProjection["id"]; title: string; reason: string }> = [];
   const semanticLensIds = new Set<ArchitectureLensPlan["id"]>(["functional", "user-journey", "data", "infrastructure"]);
   const repairAttempted = new Set(input.repairAttemptedLensIds ?? []);
   for (const projection of merged.graph.projections ?? []) {
@@ -589,6 +614,14 @@ export function emitArchitectureAtlasOperations(input: {
     const graph = projectionGraph(merged.graph, projection);
     if (!graph.clusters.length) continue;
     const effectiveProjection = normalizeProjectionSemanticScope(graph.projections?.[0] ?? projection, merged.graph);
+    if (perspectiveDuplicatesEvidence(merged.graph, effectiveProjection)) {
+      omittedPerspectives.push({
+        id: effectiveProjection.id,
+        title: effectiveProjection.title,
+        reason: `${effectiveProjection.title} was omitted because it would repeat at least 90% of the exhaustive Codebase Structure subjects and relationships.`
+      });
+      continue;
+    }
     const flowId = perspectiveFlowId(input.baseFlowId, effectiveProjection);
     const viewOperations = emitImportOperations({
       flowId,
@@ -657,7 +690,7 @@ export function emitArchitectureAtlasOperations(input: {
     });
     perspectiveFlowIds.push(flowId);
   }
-  return { operations, flowIds: [input.baseFlowId, ...perspectiveFlowIds], perspectiveFlowIds, lensDiagnostics };
+  return { operations, flowIds: [input.baseFlowId, ...perspectiveFlowIds], perspectiveFlowIds, lensDiagnostics, omittedPerspectives };
 }
 
 export type ReturnTypeOfArchitectureAtlas = ReturnType<typeof emitArchitectureAtlasOperations>;

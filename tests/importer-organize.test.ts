@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import { cp, mkdtemp } from "node:fs/promises";
+import { cp, mkdtemp, readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { scanRepository } from "../src/main/importer/scanner";
 import { parseFiles } from "../src/main/importer/parsers";
@@ -388,6 +388,54 @@ describe("LLM-organized architecture transform", () => {
     expect(result!.annotations.edgeLabels).toEqual([{ source: "cluster-content", target: "cluster-engine", label: "draws with" }]);
   });
 
+  it("preserves ownership when distinct provider ids normalize to the same graph id", async () => {
+    const inputs = await flatAppInputs();
+    const spec = architectureSpecSchema.parse({
+      projectNode: { title: "FlatApp", description: "FlatApp." },
+      architecture: [
+        { id: "scene-system", title: "Scene Catalog", members: ["src/scenes/"] },
+        { id: "scene_system", title: "Scene Renderer", members: ["src/engine/"] },
+        { id: "frontend", title: "Frontend", members: ["src/ui/"] }
+      ],
+      edgeLabels: []
+    });
+
+    const result = transformArchitecture({ ...inputs, spec, levels: "2", detail: "balanced", granularity: "module" });
+
+    expect(result).not.toBeNull();
+    expect(result!.autoAssignedFiles).toEqual([]);
+    expect(result!.moduleGraph.clusters.map((cluster) => cluster.id)).toEqual(expect.arrayContaining([
+      "cluster-scene-system",
+      "cluster-scene-system-2",
+      "cluster-frontend"
+    ]));
+    expect(result!.moduleGraph.clusters.find((cluster) => cluster.id === "cluster-scene-system-2")?.files)
+      .toContain("src/engine/draw.ts");
+    expect(result!.notes).toContain('Normalized colliding architecture node id "scene_system" to "scene-system-2".');
+  });
+
+  it("grounds, deduplicates, and supports repository-root membership claims", () => {
+    const inputs = syntheticInputs([
+      { path: "Action.c" },
+      { path: "Debug.h" },
+      { path: "src/engine.c" }
+    ]);
+    const spec = architectureSpecSchema.parse({
+      projectNode: { title: "Flat C Project" },
+      architecture: [
+        { id: "project-support", title: "Project Support", members: [".", "./", "missing.file"] },
+        { id: "runtime", title: "Runtime", members: ["src/", "src/", "Debug.h"] }
+      ]
+    });
+
+    const result = transformArchitecture({ ...inputs, spec, levels: "2", detail: "balanced", granularity: "module" });
+
+    expect(result?.autoAssignedFiles).toEqual([]);
+    expect(result?.moduleGraph.clusters.find((cluster) => cluster.id === "cluster-runtime")?.files)
+      .toEqual(expect.arrayContaining(["Debug.h", "src/engine.c"]));
+    expect(result?.notes).toContain("Ignored 1 architecture member claim that did not match the scanned repository.");
+  });
+
   it("auto-assigns unclaimed files and rejects specs with too few usable nodes", async () => {
     const inputs = await flatAppInputs();
     const spec = architectureSpecSchema.parse({
@@ -403,6 +451,7 @@ describe("LLM-organized architecture transform", () => {
     expect(result).not.toBeNull();
     const allFiles = result!.moduleGraph.clusters.flatMap((cluster) => cluster.files);
     expect(allFiles).toContain("src/scenes/registry.ts");
+    expect(result!.autoAssignedFiles).toEqual(["src/scenes/registry.ts"]);
     expect(result!.notes.join(" ")).toContain("auto-assigned");
     // Unclaimed catalog still placed deterministically — no blindspots.
     expect(result!.moduleGraph.clusters.some((cluster) => cluster.catalogItem)).toBe(true);
@@ -418,6 +467,47 @@ describe("LLM-organized architecture transform", () => {
 });
 
 describe("organize mode end-to-end with a mock provider", () => {
+  it("repairs exact post-normalization ownership gaps without regenerating the hierarchy", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    const initial = flatArchitectureEnvelope();
+    initial.archicodeImport.architecture[1].members = ["src/engine/"];
+    const prompts: string[] = [];
+
+    const result = await requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      callProvider: async (prompt) => {
+        prompts.push(prompt);
+        if (prompt.includes("archicodeHierarchyMembershipRepair")) {
+          return JSON.stringify({
+            archicodeHierarchyMembershipRepair: {
+              nodes: [{ id: "scene-engine", addMembers: ["src/scenes/registry.ts"] }]
+            }
+          });
+        }
+        return JSON.stringify(initial);
+      }
+    });
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("archicodeHierarchyMembershipRepair");
+    expect(prompts[1]).toContain("src/scenes/registry.ts");
+    expect(result.organizedGraph?.clusters.flatMap((cluster) => cluster.files)).toContain("src/scenes/registry.ts");
+    expect(result.diagnostics?.attempts).toBe(2);
+  });
+
   it("retries full architecture generation with complete repository evidence", async () => {
     const prompts: string[] = [];
     const stableContexts: string[] = [];
@@ -470,6 +560,37 @@ describe("organize mode end-to-end with a mock provider", () => {
     })).rejects.toThrow("Architecture generation failed after 4 full-quality attempts");
     expect(prompts).toHaveLength(4);
     expect(prompts.every((prompt) => prompt === prompts[0])).toBe(true);
+  });
+
+  it("writes a resumable checkpoint before the first architecture provider call", async () => {
+    const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-import-pre-synthesis-checkpoint-"));
+    await cp(FLAT_APP, projectRoot, { recursive: true });
+    const progress: Array<{ label: string; resumable?: boolean }> = [];
+
+    await expect(runCodebaseImport({
+      projectRoot,
+      flowId: "flow-pre-synthesis-checkpoint",
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      reviewEnabled: false,
+      persistKnowledgeSnapshot: true,
+      onProgress: (item) => progress.push(item),
+      callProvider: async () => {
+        throw new Error("provider unavailable");
+      }
+    })).rejects.toThrow("Architecture generation failed after 4 full-quality attempts");
+
+    const checkpoint = JSON.parse(await readFile(path.join(projectRoot, ".archicode", "runtime", "import-checkpoint.json"), "utf8")) as {
+      stage: string;
+      architectureProviderCalls: Array<{ status: string }>;
+    };
+    expect(checkpoint.stage).toBe("analysis-ready");
+    expect(progress).toContainEqual(expect.objectContaining({
+      label: "Prepared resumable architecture synthesis",
+      resumable: true
+    }));
   });
 
   it("resumes a failed review from the compiled architecture without regenerating earlier stages", async () => {
@@ -582,6 +703,23 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(parsed.diagnostics.providerConfidenceFieldsIgnored).toBe(1);
     expect(parsed.diagnostics.lensIdsRetained).toEqual(["functional"]);
     expect((parsed.spec?.lenses[0].edges[0] as Record<string, unknown>).confidence).toBeUndefined();
+  });
+
+  it("retains every provider membership in flat repositories beyond the former 120-path cap", () => {
+    const members = Array.from({ length: 137 }, (_, index) => `File${index}.c`);
+    const parsed = parseArchitectureResponse(JSON.stringify({
+      archicodeImport: {
+        projectNode: { title: "Flat C Project" },
+        architecture: [
+          { id: "runtime", title: "Runtime", members },
+          { id: "tooling", title: "Tooling", members: ["configure.ac"] }
+        ]
+      }
+    }));
+
+    expect(parsed.spec?.architecture[0].members).toHaveLength(137);
+    expect(parsed.spec?.architecture[0].members.at(-1)).toBe("File136.c");
+    expect(parsed.diagnostics.invalidOptionalFieldsIgnored).toBe(0);
   });
 
   it("rejects plumbing-shaped lenses with technology-neutral semantic gates", () => {

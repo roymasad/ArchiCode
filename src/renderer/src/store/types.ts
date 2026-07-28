@@ -218,6 +218,8 @@ export type CodebaseOnboarding = {
     totalSteps?: number;
     itemsDone?: number;
     itemsTotal?: number;
+    /** A compatible durable importer checkpoint exists for this run. */
+    resumable?: boolean;
     completedAtMs?: number;
     result?: CodebaseMappingSummary;
     error: string | null;

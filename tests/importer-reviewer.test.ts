@@ -143,6 +143,31 @@ describe("agentic importer architecture review", () => {
     expect(codebaseReviewPartitionBudget).toEqual({ light: 5, balanced: 10, deep: 15, ultra: 30 });
   });
 
+  it("spends a constrained repair budget on the objectively failed perspective", async () => {
+    const input = await fixture();
+    const prompts: string[] = [];
+    const result = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      requiredFlowIssues: [{
+        flowId: "flow-base--product-capabilities",
+        issues: ["capabilities are not connected to their enabling implementation"]
+      }],
+      callProvider: async (prompt) => {
+        prompts.push(prompt);
+        return response([]);
+      }
+    });
+
+    expect(result.ledger.totalUnits).toBe(1);
+    expect(result.ledger.status).toBe("complete");
+    expect(prompts[0]).toContain("Review unit: flow-base--product-capabilities-part-1");
+    expect(prompts[0]).toContain("publication contract failed: capabilities are not connected");
+    expect(prompts[0]).not.toContain("Review unit: evidence-1");
+  });
+
   it("loops over evidence, perspective, and global units and applies grounded content edits", async () => {
     const input = await fixture();
     const prompts: string[] = [];
@@ -247,6 +272,11 @@ describe("agentic importer architecture review", () => {
     expect(resumed.ledger.reviewedUnits).toBe(2);
     expect(resumed.ledger.resumeCount).toBe(1);
     expect(progress.some((label) => label.includes("Resuming generated architecture review (1/2)"))).toBe(true);
+    expect(progress.some((label) => label.includes("Reviewing generated architecture (2/2)"))).toBe(true);
+    expect(resumed.ledger.invocations).toEqual([
+      expect.objectContaining({ kind: "initial", status: "partial", completedUnits: 1 }),
+      expect.objectContaining({ kind: "resume", status: "complete", startingCompletedUnits: 1, completedUnits: 1 })
+    ]);
   });
 
   it("lists exact runtime concept roles and completes that partition after checkpoint resume", async () => {

@@ -110,6 +110,74 @@ describe("importer architecture quality", () => {
     expect(enriched.clusters).toHaveLength(graph.clusters.length);
   });
 
+  it("keeps Modules & Components curated when the evidence hierarchy has many children", () => {
+    const files = Array.from({ length: 7 }, (_, index) => `src/area-${index}.ts`);
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({ relPath, ext: ".ts", sizeBytes: 100, language: "typescript", role: "production" })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { typescript: files.length } }
+    };
+    const root = {
+      id: "cluster-root",
+      path: "src",
+      title: "Application",
+      unit: "area" as const,
+      tier: 1,
+      files,
+      ownedFiles: files,
+      loc: 700,
+      languages: ["typescript"],
+      topFiles: [files[0]],
+      externalDeps: [],
+      docTitles: [],
+      symbols: []
+    };
+    const children: ModuleGraph["clusters"] = files.map((file, index) => ({
+      id: `cluster-child-${index}`,
+      path: file,
+      title: `Responsibility ${index}`,
+      unit: "component",
+      tier: 2,
+      parentClusterId: root.id,
+      files: [file],
+      ownedFiles: [file],
+      loc: 100 - index,
+      languages: ["typescript"],
+      topFiles: [file],
+      externalDeps: [],
+      docTitles: [],
+      symbols: []
+    }));
+    const graph: ModuleGraph = {
+      levels: "2",
+      granularity: "module",
+      entrypoints: [files[0]],
+      clusters: [root, ...children],
+      edges: children.slice(0, -1).map((child, index) => ({
+        source: child.id,
+        target: children[index + 1].id,
+        importCount: 1,
+        sampleImports: [children[index + 1].path]
+      }))
+    };
+
+    const enriched = enrichModuleGraph(graph, scan);
+    const modules = enriched.projections?.find((projection) => projection.id === "code");
+    expect(modules?.clusterIds).toHaveLength(4);
+    expect(modules?.clusterIds).toContain(root.id);
+    expect(modules?.clusterIds).toContain("cluster-child-0");
+    const atlas = emitArchitectureAtlasOperations({
+      baseFlowId: "flow-main",
+      moduleGraph: enriched,
+      annotations: null,
+      projectName: "demo",
+      codebaseHints: [],
+      checkedAt: "2026-07-28T00:00:00.000Z"
+    });
+    expect(atlas.omittedPerspectives).not.toContainEqual(expect.objectContaining({ id: "code" }));
+    expect(atlas.perspectiveFlowIds).toContain("flow-main--modules-components");
+  });
+
   it("keeps System Context at human-scale boundaries when a provider emits many roots", () => {
     const files = Array.from({ length: 9 }, (_, index) => `areas/area-${index}/main.ts`);
     const scan: RepoScan = {

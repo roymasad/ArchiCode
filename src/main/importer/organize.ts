@@ -179,26 +179,47 @@ export function transformArchitecture(input: {
   detail: CodebaseImportDetail;
   granularity: ModuleGraph["granularity"];
   semanticLinks?: ModuleGraph["semanticLinks"];
-}): { moduleGraph: ModuleGraph; annotations: ImportAnnotations; notes: string[] } | null {
+}): { moduleGraph: ModuleGraph; annotations: ImportAnnotations; notes: string[]; autoAssignedFiles: string[] } | null {
   const { spec, scan, parsed, fileGraph, inventory, levels, detail } = input;
   const levelCount = Number(levels);
   const notes: string[] = [];
   const allFiles = scan.files.map((file) => file.relPath);
   const fileSet = new Set(allFiles);
+  const directoryPrefixes = new Set<string>();
+  for (const file of allFiles) {
+    let directory = path.posix.dirname(file);
+    while (directory && directory !== ".") {
+      directoryPrefixes.add(`${directory}/`);
+      const parent = path.posix.dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+  }
 
   // 1. Sanitize node ids and build the node table.
   const nodes = new Map<string, WorkNode>();
+  const normalizedIdByRawId = new Map<string, string>();
   for (const nodeSpec of spec.architecture) {
-    const id = slugForClusterPath(nodeSpec.id).replace(/^cluster-/, "");
-    if (!id || nodes.has(id) || !nodeSpec.title.trim()) continue;
+    const rawId = nodeSpec.id.trim();
+    const baseId = slugForClusterPath(rawId).replace(/^cluster-/, "");
+    if (!baseId || normalizedIdByRawId.has(rawId) || !nodeSpec.title.trim()) continue;
+    let id = baseId;
+    for (let suffix = 2; nodes.has(id); suffix += 1) id = `${baseId}-${suffix}`;
+    normalizedIdByRawId.set(rawId, id);
+    if (id !== baseId) {
+      notes.push(`Normalized colliding architecture node id "${rawId}" to "${id}".`);
+    }
     nodes.set(id, { id, parentId: null, spec: nodeSpec, ownedFiles: [], catalogClaims: [], children: [], tier: 1 });
   }
   if (nodes.size < 2) return null;
 
   // 2. Resolve parents (unknown parent -> root), break cycles, clamp depth to levels.
   for (const node of nodes.values()) {
-    const rawParent = node.spec.parentId ? slugForClusterPath(node.spec.parentId).replace(/^cluster-/, "") : null;
-    node.parentId = rawParent && nodes.has(rawParent) && rawParent !== node.id ? rawParent : null;
+    const rawParentId = node.spec.parentId?.trim() ?? "";
+    const normalizedParent = rawParentId
+      ? normalizedIdByRawId.get(rawParentId) ?? slugForClusterPath(rawParentId).replace(/^cluster-/, "")
+      : null;
+    node.parentId = normalizedParent && nodes.has(normalizedParent) && normalizedParent !== node.id ? normalizedParent : null;
   }
   for (const node of nodes.values()) {
     const seen = new Set<string>([node.id]);
@@ -232,14 +253,33 @@ export function transformArchitecture(input: {
   // 3. Membership: exact file claims beat longer dir-prefix claims beat shorter ones.
   type Claim = { nodeId: string; prefix: string; exact: boolean };
   const claims: Claim[] = [];
+  const claimKeys = new Set<string>();
+  let ignoredMemberClaims = 0;
   for (const node of nodes.values()) {
     for (const member of node.spec.members) {
-      const clean = member.trim().replace(/^\.\//, "");
-      if (!clean) continue;
-      if (clean.endsWith("/")) claims.push({ nodeId: node.id, prefix: clean, exact: false });
-      else if (fileSet.has(clean)) claims.push({ nodeId: node.id, prefix: clean, exact: true });
-      else if ([...fileSet].some((file) => file.startsWith(`${clean}/`))) claims.push({ nodeId: node.id, prefix: `${clean}/`, exact: false });
+      const raw = member.trim();
+      const clean = raw.replace(/^\.\//, "").replace(/^\/+/, "");
+      let claim: Claim | null = null;
+      if (raw === "." || raw === "./" || raw === "/") {
+        claim = { nodeId: node.id, prefix: "", exact: false };
+      } else if (fileSet.has(clean)) {
+        claim = { nodeId: node.id, prefix: clean, exact: true };
+      } else {
+        const prefix = clean.endsWith("/") ? clean : `${clean}/`;
+        if (clean && directoryPrefixes.has(prefix)) claim = { nodeId: node.id, prefix, exact: false };
+      }
+      if (!claim) {
+        ignoredMemberClaims += 1;
+        continue;
+      }
+      const key = `${claim.nodeId}\0${claim.exact ? "file" : "directory"}\0${claim.prefix}`;
+      if (claimKeys.has(key)) continue;
+      claimKeys.add(key);
+      claims.push(claim);
     }
+  }
+  if (ignoredMemberClaims) {
+    notes.push(`Ignored ${ignoredMemberClaims} architecture member claim${ignoredMemberClaims === 1 ? "" : "s"} that did not match the scanned repository.`);
   }
   const ownerByFile = new Map<string, string>();
   for (const file of allFiles) {
@@ -496,8 +536,8 @@ export function transformArchitecture(input: {
     groups: buildGroups(nodes),
     edgeLabels: spec.edgeLabels
       .map((edgeLabel) => ({
-        source: `cluster-${slugForClusterPath(edgeLabel.source).replace(/^cluster-/, "")}`,
-        target: `cluster-${slugForClusterPath(edgeLabel.target).replace(/^cluster-/, "")}`,
+        source: clusterIdFor(normalizedIdByRawId.get(edgeLabel.source.trim()) ?? slugForClusterPath(edgeLabel.source).replace(/^cluster-/, "")),
+        target: clusterIdFor(normalizedIdByRawId.get(edgeLabel.target.trim()) ?? slugForClusterPath(edgeLabel.target).replace(/^cluster-/, "")),
         label: edgeLabel.label
       }))
       .filter((edgeLabel) => derivedPairs.has(`${edgeLabel.source} ${edgeLabel.target}`)),
@@ -529,7 +569,8 @@ export function transformArchitecture(input: {
   return {
     moduleGraph: enrichModuleGraph(moduleGraph, scan),
     annotations,
-    notes
+    notes,
+    autoAssignedFiles: unclaimed
   };
 }
 

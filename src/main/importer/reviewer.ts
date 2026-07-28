@@ -23,6 +23,11 @@ import {
 } from "./types";
 import type { ContentInventory } from "./inventory";
 import { isGenericEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
+import {
+  allowedPerspectiveConceptTypes,
+  PERSPECTIVE_CONTRACTS,
+  perspectiveContractText
+} from "./perspectiveContracts";
 
 const REVIEW_LEDGER_FILE = "import-review-latest.json";
 const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
@@ -185,6 +190,20 @@ export type ImportReviewLedger = {
   failedProviderAttempts: number;
   /** Number of later invocations that resumed safely completed review units. */
   resumeCount: number;
+  /** Separates work preserved from earlier invocations from work performed by the current resume. */
+  invocations?: Array<{
+    id: string;
+    kind: "initial" | "resume";
+    startedAt: string;
+    completedAt?: string;
+    startingCompletedUnits: number;
+    completedUnits: number;
+    providerAttempts: number;
+    failedProviderAttempts: number;
+    rejectedBatches: number;
+    appliedEdits: number;
+    status: "running" | "complete" | "partial";
+  }>;
   findings: string[];
   unresolved: string[];
   limitations: string[];
@@ -733,7 +752,9 @@ function buildReviewUnits(flows: ReviewFlow[], scan: RepoScan, inventory?: Conte
           ? [{ path: sourcePath, offset: Math.floor(hotspot.offset / MAX_SOURCE_BYTES) * MAX_SOURCE_BYTES, length: MAX_SOURCE_BYTES }]
           : slicesForFile(file).slice(0, 1);
       }),
-      purpose: `Judge whether this ${flow.perspective?.kind ?? "architecture"} flow is truthful, coherent, and useful as a human-authored engineering design view.`,
+      purpose: flow.perspective
+        ? `${PERSPECTIVE_CONTRACTS[flow.perspective.kind].question} ${PERSPECTIVE_CONTRACTS[flow.perspective.kind].validation}`
+        : "Judge whether this architecture flow is truthful, coherent, and useful as a human-authored engineering design view.",
       priority: anomaly.priority - index * 5,
       anomalySignals: anomaly.signals
     };
@@ -758,19 +779,25 @@ function buildReviewUnits(flows: ReviewFlow[], scan: RepoScan, inventory?: Conte
   }];
 }
 
-function selectReviewUnits(allUnits: ReviewUnit[], budget: number): ReviewUnit[] {
+function selectReviewUnits(allUnits: ReviewUnit[], budget: number, requiredFlowIds: Set<string>): ReviewUnit[] {
   const global = allUnits.find((unit) => unit.kind === "global");
   const evidence = allUnits.filter((unit) => unit.kind === "evidence").sort((left, right) => right.priority - left.priority);
   const perspectives = allUnits
     .filter((unit) => unit.kind === "perspective" && unit.anomalySignals.length > 0)
     .sort((left, right) => right.priority - left.priority);
-  const selected: ReviewUnit[] = [];
+  const required = [...requiredFlowIds].flatMap((flowId) => {
+    const unit = allUnits.find((candidate) => candidate.kind === "perspective" && candidate.flowId === flowId);
+    return unit ? [unit] : [];
+  });
+  const selected: ReviewUnit[] = [...required];
   const slots = Math.max(0, budget - (global ? 1 : 0));
-  if (slots > 0 && evidence.length) selected.push(evidence.shift() as ReviewUnit);
+  if (selected.length < slots && evidence.length) selected.push(evidence.shift() as ReviewUnit);
   // Spend the bounded budget on anomalous/high-value lenses first. Deterministic lens
   // contracts provide the floor; the LLM is reserved for exceptions and ambiguity.
   const perspectiveByFlow = new Map<string, ReviewUnit[]>();
-  for (const unit of perspectives) perspectiveByFlow.set(unit.flowId, [...(perspectiveByFlow.get(unit.flowId) ?? []), unit]);
+  for (const unit of perspectives.filter((candidate) => !selected.includes(candidate))) {
+    perspectiveByFlow.set(unit.flowId, [...(perspectiveByFlow.get(unit.flowId) ?? []), unit]);
+  }
   const firstByPriority = [...perspectiveByFlow.values()].map((units) => units[0]).sort((left, right) => right.priority - left.priority);
   for (const first of firstByPriority) {
     if (selected.length >= slots) break;
@@ -931,7 +958,7 @@ function conceptTypeContract(flows: ReviewFlow[], unit: ReviewUnit): Record<stri
   const contract: Record<string, string[]> = {};
   for (const flow of selectedFlows) {
     const kind = flow.perspective?.kind;
-    const allowed = kind ? LENS_CONCEPT_TYPES[kind] : undefined;
+    const allowed = kind ? allowedPerspectiveConceptTypes(kind) : undefined;
     if (kind && allowed?.size) contract[kind] = [...allowed];
   }
   return contract;
@@ -960,11 +987,18 @@ function reviewPrompt(input: {
   validationErrors?: string[];
 }): string {
   const conceptTypes = conceptTypeContract(input.flows, input.unit);
+  const contractKinds = input.unit.kind === "global"
+    ? input.flows.flatMap((flow) => flow.perspective ? [flow.perspective.kind] : [])
+    : input.flows.flatMap((flow) => flow.id === input.unit.flowId && flow.perspective ? [flow.perspective.kind] : []);
+  const perspectiveContracts = [...new Set(contractKinds)].map(perspectiveContractText);
   return [
     "You are the final architecture reviewer for an imported existing codebase.",
     "Mission: reverse-engineer the implementation into truthful, useful graph flows resembling the design model a skilled engineer or architect would have authored to explain—and potentially generate—the same system.",
     "Represent the system as actually built, including debt and inconsistencies. Never beautify unsupported intent. Distinguish observed behavior from inference.",
     "The evidence flow is the implementation backbone. Perspective flows are separate human mental lenses over shared stable subjectRef identities; they are not competing sources of truth.",
+    perspectiveContracts.length
+      ? `Perspective-specific generation and validation contract${perspectiveContracts.length === 1 ? "" : "s"}:\n${perspectiveContracts.map((contract) => `- ${contract}`).join("\n")}`
+      : "",
     "Review the complete deliverable: flow metadata, node titles/descriptions/types/tech/properties/criteria, relationship direction/meaning, lens membership, confidence, limitations, and cross-flow consistency.",
     "Only propose a factual edit when citations in the supplied repository source support it. An edit without sufficient evidence is worse than no edit.",
     "For citation.line, copy the printed line number to the left of `|` in a supplied SOURCE FILE excerpt. Never use byte offsets, slice positions, or character counts as line numbers, and never cite a path that has no SOURCE FILE excerpt in this review unit.",
@@ -1130,16 +1164,6 @@ function flowOperation(operations: ResearchGraphOperation[], flowId: string): Ex
   return operations.find((operation): operation is Extract<ResearchGraphOperation, { kind: "create-flow" }> => operation.kind === "create-flow" && operation.flow.id === flowId);
 }
 
-const LENS_CONCEPT_TYPES: Partial<Record<NonNullable<Flow["perspective"]>["kind"], Set<string>>> = {
-  "system-context": new Set(["system-boundary", "external-boundary", "actor", "context-note"]),
-  "product-capabilities": new Set(["capability", "outcome"]),
-  "user-journeys": new Set(["actor", "trigger", "journey-step", "decision", "outcome"]),
-  "runtime-integrations": new Set(["runtime-step", "external-boundary", "data-contract", "event"]),
-  "execution-traces": new Set(["runtime-step", "external-boundary", "data-contract", "event", "context-note"]),
-  "data-persistence": new Set(["data-owner", "data-state", "data-store", "data-entity", "data-transform", "data-sync", "migration"]),
-  "cloud-infrastructure": new Set(["delivery-automation", "build-artifact", "deployable", "hosting", "managed-resource", "external-boundary"])
-};
-
 function inferredReviewEdge(input: {
   flowId: string;
   source: string;
@@ -1227,7 +1251,7 @@ function applyReviewEdits(input: {
     const operation = flowOperation(next, edit.flowId);
     if (!operation) throw new Error(`Perspective flow ${edit.flowId} was not found.`);
     if (edit.kind === "create-lens-concept") {
-      const allowed = operation.flow.perspective ? LENS_CONCEPT_TYPES[operation.flow.perspective.kind] : undefined;
+      const allowed = operation.flow.perspective ? allowedPerspectiveConceptTypes(operation.flow.perspective.kind) : undefined;
       if (!allowed?.has(edit.type)) {
         const perspective = operation.flow.perspective?.kind ?? edit.flowId;
         const alternatives = allowed?.size ? [...allowed].join(", ") : "none";
@@ -1610,6 +1634,8 @@ export async function reviewArchitectureAtlasOperations(input: {
   partitionTimeoutMs?: number;
   /** Test/diagnostic override for the small grace period granted to a response active at the deadline. */
   activeGraceMs?: number;
+  /** Objectively failed perspective flows that must receive a surgical repair opportunity even when otherwise outside the optional review budget. */
+  requiredFlowIssues?: Array<{ flowId: string; issues: string[] }>;
   /** Final deterministic publication contracts. A rejected candidate is retried, never silently rewritten. */
   validateCandidateOperations?: (
     operations: ResearchGraphOperation[],
@@ -1623,17 +1649,26 @@ export async function reviewArchitectureAtlasOperations(input: {
   // building prompts or spending a single provider call.
   validateReviewedOperations(baseline, baseline, input.baseFlowId, sourceFiles);
   const flows = materializeFlows(operations, input.baseFlowId);
-  const allUnits = buildReviewUnits(flows, input.scan, input.inventory);
+  const requiredFlowIssues = new Map((input.requiredFlowIssues ?? []).map((item) => [item.flowId, item.issues]));
+  const allUnits = buildReviewUnits(flows, input.scan, input.inventory).map((unit) => {
+    const contractIssues = requiredFlowIssues.get(unit.flowId);
+    return contractIssues?.length
+      ? { ...unit, priority: unit.priority + 1_000, anomalySignals: [...new Set([...unit.anomalySignals, ...contractIssues.map((issue) => `publication contract failed: ${issue}`)])] }
+      : unit;
+  });
   const defaultBudget = codebaseReviewPartitionBudget[input.effort];
   const budget = Math.max(1, input.maxUnits ?? defaultBudget);
-  const units = selectReviewUnits(allUnits, budget);
+  const units = selectReviewUnits(allUnits, budget, new Set(requiredFlowIssues.keys()));
   const baselineFingerprint = reviewFingerprint(baseline);
   const unitPlanFingerprint = reviewFingerprint(units.map((unit) => ({
     id: unit.id,
     kind: unit.kind,
     flowId: unit.flowId,
     nodeIds: unit.nodeIds,
-    sourceSlices: unit.sourceSlices
+    sourceSlices: unit.sourceSlices,
+    purpose: unit.purpose,
+    priority: unit.priority,
+    anomalySignals: unit.anomalySignals
   })));
   const savedCheckpoint = input.persistLedger === false ? null : await readReviewCheckpoint(input.projectRoot);
   const restoredCheckpoint = savedCheckpoint
@@ -1648,7 +1683,7 @@ export async function reviewArchitectureAtlasOperations(input: {
     input.onProgress?.({
       phase: "review",
       label: `Resuming generated architecture review (${completedUnitIds.size}/${units.length})`,
-      detail: "Continuing from the last safely completed review partition; completed provider work will not be repeated.",
+      detail: `${completedUnitIds.size}/${units.length} selected partitions were already completed in the prior attempt. This resume will run only the unfinished work; prior provider calls and accepted edits remain visible in the audit history.`,
       itemsDone: completedUnitIds.size,
       itemsTotal: units.length
     });
@@ -1712,9 +1747,30 @@ export async function reviewArchitectureAtlasOperations(input: {
     resumeCount: 0,
     findings: [],
     unresolved: [],
-    limitations: allUnits.length > units.length ? [`Anomaly-driven review selected ${units.length}/${allUnits.length} possible partitions; deterministic architecture contracts protect unselected areas.`] : [],
+    limitations: [
+      ...(allUnits.length > units.length ? [`Anomaly-driven review selected ${units.length}/${allUnits.length} possible partitions; deterministic architecture contracts protect unselected areas.`] : []),
+      ...(requiredFlowIssues.size ? [`Publication checks required targeted full-quality repair of ${requiredFlowIssues.size} perspective flow${requiredFlowIssues.size === 1 ? "" : "s"}; accepted perspectives were preserved.`] : [])
+    ],
     unitResults: []
   };
+  const currentInvocation: NonNullable<ImportReviewLedger["invocations"]>[number] = {
+    id: `review-invocation-${Date.now().toString(36)}`,
+    kind: restoredCheckpoint ? "resume" : "initial",
+    startedAt: new Date().toISOString(),
+    startingCompletedUnits: completedUnitIds.size,
+    completedUnits: 0,
+    providerAttempts: 0,
+    failedProviderAttempts: 0,
+    rejectedBatches: 0,
+    appliedEdits: 0,
+    status: "running"
+  };
+  ledger.invocations = [
+    ...(ledger.invocations ?? []).map((invocation) =>
+      invocation.status === "running" ? { ...invocation, status: "partial" as const } : invocation
+    ),
+    currentInvocation
+  ].slice(-20);
   await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
   await writeReviewCheckpoint(input.projectRoot, {
     version: 1,
@@ -1729,6 +1785,8 @@ export async function reviewArchitectureAtlasOperations(input: {
   if (completedUnitIds.size === units.length && ledger.status === "running") {
     ledger.status = "complete";
     ledger.completedAt = new Date().toISOString();
+    currentInvocation.status = "complete";
+    currentInvocation.completedAt = ledger.completedAt;
     await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
     await writeReviewCheckpoint(input.projectRoot, {
       version: 1,
@@ -1764,7 +1822,7 @@ export async function reviewArchitectureAtlasOperations(input: {
       phase: "review",
       label: `Reviewing ${independentPerspectiveUnits.length} independent architecture lenses`,
       detail: `Running up to ${REVIEW_PREFLIGHT_CONCURRENCY} non-overlapping lens reviews concurrently; patches will still be validated and applied in order.`,
-      itemsDone: 0,
+      itemsDone: completedUnitIds.size,
       itemsTotal: units.length
     });
     await mapWithConcurrency(independentPerspectiveUnits, REVIEW_PREFLIGHT_CONCURRENCY, async (unit) => {
@@ -1822,9 +1880,9 @@ export async function reviewArchitectureAtlasOperations(input: {
     };
     input.onProgress?.({
       phase: "review",
-      label: `Reviewing generated architecture (${unitIndex + 1}/${units.length})`,
-      detail: `${unit.flowName} · ${unit.purpose}`,
-      itemsDone: unitIndex,
+      label: `Reviewing generated architecture (${completedUnitIds.size + 1}/${units.length})`,
+      detail: `${restoredCheckpoint ? `${completedUnitIds.size} prior partition${completedUnitIds.size === 1 ? "" : "s"} preserved · ` : ""}${unit.flowName} · ${unit.purpose}`,
+      itemsDone: completedUnitIds.size,
       itemsTotal: units.length
     });
     const source = await sourceForUnit(unit);
@@ -1870,9 +1928,9 @@ export async function reviewArchitectureAtlasOperations(input: {
           stableContext: sharedStableContext,
           onRetry: (retry) => input.onProgress?.({
             phase: "review",
-            label: `Retrying generated architecture review (${unitIndex + 1}/${units.length})`,
+            label: `Retrying generated architecture review (${completedUnitIds.size + 1}/${units.length})`,
             detail: `${unit.flowName} · The provider attempt failed; retrying the full-quality review (${retry}/3).`,
-            itemsDone: unitIndex,
+            itemsDone: completedUnitIds.size,
             itemsTotal: units.length
           })
           });
@@ -1941,6 +1999,11 @@ export async function reviewArchitectureAtlasOperations(input: {
     }
     ledger.reviewedUnits = completedUnitIds.size;
     ledger.failedProviderAttempts += failedProviderAttempts;
+    currentInvocation.providerAttempts += providerAttempts;
+    currentInvocation.failedProviderAttempts += failedProviderAttempts;
+    currentInvocation.rejectedBatches += unitRejectedBatches.length;
+    currentInvocation.appliedEdits += appliedChanges.length;
+    if (response) currentInvocation.completedUnits += 1;
     if (response) {
       ledger.unresolved = ledger.unresolved.filter((finding) => !finding.startsWith(`${unit.id}: provider review could not produce a valid safe patch`));
       ledger.findings.push(...response.findings.map((finding) => `${unit.id}: ${finding}`));
@@ -1990,9 +2053,11 @@ export async function reviewArchitectureAtlasOperations(input: {
   // completed safely. Unselected partitions are transparent budget scope, not
   // a failed or degraded review.
   ledger.status = ledger.reviewedUnits === units.length && !failedReviewUnit ? "complete" : "partial";
+  currentInvocation.status = ledger.status === "complete" ? "complete" : "partial";
   operations = persistCoverage(operations, input.baseFlowId);
   validateReviewedOperations(operations, baseline, input.baseFlowId, sourceFiles);
   ledger.completedAt = new Date().toISOString();
+  currentInvocation.completedAt = ledger.completedAt;
   await writeLedger(input.projectRoot, ledger, input.persistLedger ?? false);
   await writeReviewCheckpoint(input.projectRoot, {
     version: 1,

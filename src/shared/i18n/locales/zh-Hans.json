@@ -2812,5 +2812,7 @@
   "Use Regenerate to write a report for this run.": "点击“重新生成”即可为本次运行撰写报告。",
   "Unreadable card ({{kind}})": "无法读取的卡片 ({{kind}})",
   "Unreadable message": "无法读取的消息",
-  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "此消息由其他版本的 ArchiCode 写入，无法显示。它已原样保留在已保存的对话中。"
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "此消息由其他版本的 ArchiCode 写入，无法显示。它已原样保留在已保存的对话中。",
+  "Perspective quality": "各视角质量",
+  "Resumed {{value1}} time(s) · {{value2}} earlier checks preserved · {{value3}} checks completed in this resume": "已恢复 {{value1}} 次 · 保留之前的 {{value2}} 项检查 · 本次恢复完成 {{value3}} 项检查"
 }

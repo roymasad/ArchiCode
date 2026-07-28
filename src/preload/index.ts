@@ -121,6 +121,15 @@ export type CodebaseMappingSummary = {
     /** Optional on reports produced before architecture synthesis status was recorded. */
     architectureSynthesisStatus?: "complete" | "recovered" | "topology-fallback" | "not-requested";
   };
+  flowQuality?: Array<{
+    flowId: string;
+    flowName: string;
+    perspective: string;
+    question: string;
+    status: "pass" | "warning" | "fail";
+    score: number;
+    issues: string[];
+  }>;
   review?: {
     status: "running" | "complete" | "partial" | "failed";
     reviewedUnits: number;
@@ -132,6 +141,10 @@ export type CodebaseMappingSummary = {
     reportedUnresolvedCount?: number;
     reviewedSourceFiles?: number;
     totalReviewSourceFiles?: number;
+    resumeCount?: number;
+    priorCompletedUnits?: number;
+    currentInvocationCompletedUnits?: number;
+    currentInvocationProviderAttempts?: number;
   };
   providerCalls: {
     total: number;
@@ -171,6 +184,7 @@ export type CodebaseMappingProgress = {
   phase?: string;
   itemsDone?: number;
   itemsTotal?: number;
+  resumable?: boolean;
 };
 
 export type ConsoleOutputPayload = {

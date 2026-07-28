@@ -459,6 +459,15 @@ export type CodebaseMappingSummary = {
     operationsFailed: number;
     architectureSynthesisStatus?: "complete" | "recovered" | "topology-fallback" | "not-requested";
   };
+  flowQuality?: Array<{
+    flowId: string;
+    flowName: string;
+    perspective: string;
+    question: string;
+    status: "pass" | "warning" | "fail";
+    score: number;
+    issues: string[];
+  }>;
   review?: {
     status: "running" | "complete" | "partial" | "failed";
     reviewedUnits: number;
@@ -470,6 +479,10 @@ export type CodebaseMappingSummary = {
     reportedUnresolvedCount: number;
     reviewedSourceFiles: number;
     totalReviewSourceFiles: number;
+    resumeCount?: number;
+    priorCompletedUnits?: number;
+    currentInvocationCompletedUnits?: number;
+    currentInvocationProviderAttempts?: number;
   };
   providerCalls: {
     total: number;
@@ -497,6 +510,7 @@ export type CodebaseMappingProgress = {
   phase?: string;
   itemsDone?: number;
   itemsTotal?: number;
+  resumable?: boolean;
 };
 
 type ResearchCreatedNodeLayoutHints = Map<string, Set<string>>;
@@ -4473,7 +4487,8 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
       onProgress: (progress) => emitProgress(stepForPhase[progress.phase] ?? 5, progress.label, labelDetail(progress), {
         phase: progress.phase,
         itemsDone: progress.itemsDone,
-        itemsTotal: progress.itemsTotal
+        itemsTotal: progress.itemsTotal,
+        resumable: progress.resumable
       })
     });
 
@@ -4612,6 +4627,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
       review: outcome.stats.review,
       runtimeSetup: runtimeSetupProviderCalls
     });
+    const latestReviewInvocation = outcome.stats.review?.invocations?.slice(-1)[0];
     const summary: CodebaseMappingSummary = {
       reportId: outcome.stats.provenance?.runId ?? `import-report-${Date.now().toString(36)}`,
       status: importSummaryStatus({
@@ -4649,6 +4665,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
         operationsFailed: failed,
         architectureSynthesisStatus
       },
+      flowQuality: outcome.stats.quality?.flowQuality ?? [],
       ...(outcome.stats.review ? {
         review: {
           status: outcome.stats.review.status,
@@ -4660,7 +4677,11 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
           unresolvedCount: countActionableReviewConcerns(outcome.stats.review.unresolved),
           reportedUnresolvedCount: outcome.stats.review.unresolved.length,
           reviewedSourceFiles: outcome.stats.review.reviewedSourceFiles.length,
-          totalReviewSourceFiles: outcome.stats.review.totalSourceFiles
+          totalReviewSourceFiles: outcome.stats.review.totalSourceFiles,
+          resumeCount: outcome.stats.review.resumeCount,
+          priorCompletedUnits: latestReviewInvocation?.startingCompletedUnits ?? 0,
+          currentInvocationCompletedUnits: latestReviewInvocation?.completedUnits ?? outcome.stats.review.reviewedUnits,
+          currentInvocationProviderAttempts: latestReviewInvocation?.providerAttempts
         }
       } : {}),
       providerCalls,

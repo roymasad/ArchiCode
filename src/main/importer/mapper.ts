@@ -5,6 +5,7 @@ import { architectureLensEdgeSchema, architectureLensNodeSchema, architectureLen
 import { compareArchitectureCandidates } from "./quality";
 import type { LensCompilationDiagnostics } from "./lensFlows";
 import type { ContentInventory } from "./inventory";
+import { perspectiveContractLines, perspectiveKindForLens } from "./perspectiveContracts";
 import type {
   CodebaseImportDetail,
   CodebaseImportInput,
@@ -435,7 +436,10 @@ function groundTruthContext(input: MapperInput): { json: string; diagnostics: Im
     structuralFallbackFiles,
     structuralFallbackTruncated: (input.scan.stats.structuralFallbackFiles ?? 0) > structuralFallbackFiles.length,
     fileCount: input.scan.stats.totalFiles,
-    otherFiles: otherFiles.length <= 120 ? otherFiles : otherFiles.slice(0, 120),
+    // Keep the complete inventory here. The model-aware evidence selector below
+    // trims by architectural priority only when the selected context requires
+    // it; a fixed count silently hid files even in large-context models.
+    otherFiles,
     directoryImportEdges: dirEdges,
     catalogs: input.inventory.catalogs.map((catalog) => ({
       file: catalog.file,
@@ -524,6 +528,17 @@ function organizePrompt(input: MapperInput): string {
     "- Data must distinguish owners, transient application state, durable stores, entities, reads/writes, transformations, migrations, and synchronization. Do not include UI/localization merely because it depends on a data-bearing module. If no durable sink exists, describe runtime state honestly instead of inventing persistence.",
     "- Infrastructure must connect source/build automation to deployable artifacts, hosting/runtime targets, managed resources, and external boundaries when repository declarations prove them. Do not invent live cloud state.",
     "- Omit a data or infrastructure lens when the repository evidence does not support one. Keep each emitted lens to 3-12 high-value nodes and use concrete verb-phrase edges.",
+    "- Perspective-specific generation contracts:",
+    ...perspectiveContractLines([
+      "system-context",
+      "product-capabilities",
+      "user-journeys",
+      "runtime-integrations",
+      "data-persistence",
+      "cloud-infrastructure",
+      "modules-components",
+      "dependency-health"
+    ]).map((contract) => `  - ${contract}`),
     "- edgeLabels: optional labels for dependencies you expect between your nodes (referencing your node ids); labels for edges that don't materialize are dropped. Every label must be a complete verb phrase — never end on a preposition or conjunction.",
     input.codebaseHints.length ? `Detected stack hints: ${input.codebaseHints.join(", ")}.` : "",
     "",
@@ -700,15 +715,19 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
   const architecture = rawArchitecture.slice(0, 96).flatMap((candidate) => {
     const value = objectRecord(candidate);
     if (!value || typeof value.id !== "string" || !value.id.trim() || typeof value.title !== "string" || !value.title.trim()) return [];
-    const strings = (field: string, limit: number): string[] => {
+    const strings = (field: string, limit?: number): string[] => {
       const raw = value[field];
       if (raw === undefined) return [];
       if (!Array.isArray(raw)) {
         invalidOptionalFieldsIgnored += 1;
         return [];
       }
-      const retained = raw.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()).slice(0, limit);
-      invalidOptionalFieldsIgnored += raw.length - retained.length;
+      const valid = raw
+        .filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        .map((item) => item.trim());
+      const unique = [...new Set(valid)];
+      const retained = limit === undefined ? unique : unique.slice(0, limit);
+      invalidOptionalFieldsIgnored += (raw.length - valid.length) + Math.max(0, unique.length - retained.length);
       return retained;
     };
     const visual = objectRecord(value.visual);
@@ -728,8 +747,11 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
         ...(typeof visual.shape === "string" ? { shape: visual.shape } : {})
       } } : {}),
       ...(typeof value.groupName === "string" && value.groupName.trim() ? { groupName: value.groupName.trim() } : {}),
-      members: strings("members", 120),
-      catalogItems: strings("catalogItems", 120)
+      // Provider output is already bounded by the response-token ceiling.
+      // Membership is instead bounded and validated against the actual scan
+      // during transformation; a per-node count cap corrupts flat repositories.
+      members: strings("members"),
+      catalogItems: strings("catalogItems")
     });
     return parsed.success ? [parsed.data] : [];
   });
@@ -1113,6 +1135,8 @@ function architectureLensStagePrompt(input: {
     "The canonical code hierarchy has passed validation and is now frozen. Do not return or modify it.",
     "Generate only the requested missing architecture perspective lenses from the immutable repository evidence.",
     `Requested lens ids: ${input.requestedLensIds.join(", ")}.`,
+    "Perspective-specific generation and validation contracts:",
+    ...perspectiveContractLines(input.requestedLensIds.map(perspectiveKindForLens)).map((contract) => `- ${contract}`),
     input.acceptedLensIds.length ? `Already accepted and frozen lens ids: ${input.acceptedLensIds.join(", ")}.` : "",
     "Every non-context node must cite exact repository files or directory prefixes in evidenceMembers.",
     "Use concrete, directional verb phrases for relationships and keep every emitted lens connected.",
@@ -1140,28 +1164,6 @@ function architectureLensStagePrompt(input: {
       }
     }, null, 2)
   ].filter(Boolean).join("\n\n");
-}
-
-function autoAssignedFileCount(notes: string[]): number {
-  for (const note of notes) {
-    const match = note.match(/^(\d+) files? were not claimed by the architecture and were auto-assigned\.$/);
-    if (match?.[1]) return Number(match[1]);
-  }
-  return 0;
-}
-
-function unclaimedArchitectureFiles(spec: ArchitectureSpec, scan: RepoScan): string[] {
-  const files = scan.files.map((file) => file.relPath);
-  const fileSet = new Set(files);
-  const claims = spec.architecture.flatMap((node) => node.members.flatMap((member) => {
-    const clean = member.trim().replace(/^\.\//, "");
-    if (!clean) return [];
-    if (clean.endsWith("/")) return [{ value: clean, exact: false }];
-    if (fileSet.has(clean)) return [{ value: clean, exact: true }];
-    if (files.some((file) => file.startsWith(`${clean}/`))) return [{ value: `${clean}/`, exact: false }];
-    return [];
-  }));
-  return files.filter((file) => !claims.some((claim) => claim.exact ? claim.value === file : file.startsWith(claim.value)));
 }
 
 function hierarchyMembershipRepairPrompt(spec: ArchitectureSpec, unclaimed: string[], failures: string[]): string {
@@ -1293,11 +1295,29 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       continue;
     }
 
+    const requestedMembershipRepairPaths = membershipRepairBase ? [...membershipRepairUnclaimed] : [];
     const membershipRepairedSpec = membershipRepairBase
-      ? applyHierarchyMembershipRepair(raw, membershipRepairBase, membershipRepairUnclaimed)
+      ? applyHierarchyMembershipRepair(raw, membershipRepairBase, requestedMembershipRepairPaths)
       : null;
-    const parsed = membershipRepairedSpec
-      ? parseArchitectureResponse(JSON.stringify({ archicodeImport: membershipRepairedSpec }))
+    const parsed: ParsedArchitectureResponse = membershipRepairedSpec
+      ? {
+          // The repair parser already validates exact node ids, exact repository
+          // paths, and one assignment per missing path. Keep that typed result
+          // directly rather than feeding it through the initial-response parser.
+          spec: membershipRepairedSpec,
+          diagnostics: {
+            attempts: 1,
+            architectureNodesRetained: membershipRepairedSpec.architecture.length,
+            architectureNodesDropped: 0,
+            lensIdsRetained: [],
+            missingLensIds: [],
+            lensNodesDropped: 0,
+            lensEdgesDropped: 0,
+            invalidOptionalFieldsIgnored: 0,
+            providerConfidenceFieldsIgnored: 0,
+            issues: []
+          }
+        }
       : parseArchitectureResponse(raw);
     if (!membershipRepairBase) {
       // Preserve every healthy semantic lens the provider happened to return.
@@ -1322,7 +1342,19 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       hierarchySpec = { ...refined.spec, lenses: [] };
       attemptRefinements = refined.refinements;
     }
-    const validated = parseArchitectureResponse(JSON.stringify({ archicodeImport: hierarchySpec }));
+    // hierarchySpec is already schema-validated provider output or a validated
+    // exact-membership repair. Re-check its schema without serializing it
+    // through the lossy initial-response parser.
+    const validatedResult = architectureSpecSchema.safeParse(hierarchySpec);
+    const validated: ParsedArchitectureResponse = {
+      spec: validatedResult.success ? validatedResult.data : null,
+      diagnostics: {
+        ...parsed.diagnostics,
+        architectureNodesRetained: validatedResult.success ? validatedResult.data.architecture.length : 0,
+        architectureNodesDropped: validatedResult.success ? 0 : hierarchySpec.architecture.length,
+        issues: validatedResult.success ? parsed.diagnostics.issues : ["The hierarchy failed schema validation after normalization."]
+      }
+    };
     const validationIssues = [
       ...((validated.spec?.architecture.length ?? 0) < 2 ? ["No usable functional hierarchy was returned."] : []),
       ...validated.diagnostics.issues
@@ -1355,12 +1387,24 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     }
 
     const comparison = compareArchitectureCandidates(input.moduleGraph, transformed.moduleGraph, input.scan);
-    const unclaimedPaths = unclaimedArchitectureFiles(hierarchySpec, input.scan);
-    const unclaimed = autoAssignedFileCount(transformed.notes);
+    // This is the authoritative post-normalization ownership result. Checking
+    // the raw provider spec separately can disagree when two raw node ids
+    // normalize to the same graph id, which previously caused full retries
+    // instead of repairing the exact missing memberships.
+    const unclaimedPaths = transformed.autoAssignedFiles;
+    if (membershipRepairedSpec) {
+      const remainingRequestedPaths = requestedMembershipRepairPaths.filter((file) => unclaimedPaths.includes(file));
+      if (remainingRequestedPaths.length) {
+        throw new Error(
+          `Internal architecture ownership invariant failed: an accepted exact-membership repair still left `
+          + `${remainingRequestedPaths.join(", ")} unclaimed. No additional provider calls were made.`
+        );
+      }
+    }
     const hierarchyIssues = [
       ...comparison.reasons,
-      ...(unclaimedPaths.length || unclaimed
-        ? [`${Math.max(unclaimedPaths.length, unclaimed)} repository paths were not claimed by the provider-authored architecture.`]
+      ...(unclaimedPaths.length
+        ? [`${unclaimedPaths.length} repository paths were not claimed by the provider-authored architecture: ${unclaimedPaths.join(", ")}.`]
         : [])
     ];
     if (!comparison.accepted || hierarchyIssues.length) {
@@ -1382,7 +1426,13 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     frozenSpec = hierarchySpec;
     frozenTransform = transformed;
     hierarchyDiagnostics = validated.diagnostics;
-    canonicalRefinements = attemptRefinements;
+    canonicalRefinements = [
+      ...attemptRefinements,
+      ...transformed.notes.filter((note) =>
+        note.startsWith("Normalized colliding architecture node id")
+        || note.startsWith("Ignored ") && note.includes("architecture member claim")
+      )
+    ];
     break;
   }
 
@@ -1512,6 +1562,8 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
     "The canonical evidence hierarchy and every healthy lens are already accepted and MUST NOT be returned or changed.",
     "The prior plans passed JSON-level checks but failed after evidence paths were resolved, unsupported nodes were dropped, types were canonicalized, and generic relationships were filtered.",
     "Return truthful human-scale flows that a skilled engineer or architect would use. Do not invent repository implementation or deployment state.",
+    "Perspective-specific generation and validation contracts:",
+    ...perspectiveContractLines(requestedLensIds.map(perspectiveKindForLens)).map((contract) => `- ${contract}`),
     "Every non-context node needs at least one exact repository file or directory in evidenceMembers. Only a user-journey actor/context note may set contextOnly=true.",
     "Natural-language prompts and policies prove declared behavior only. Do not turn them into durable storage, a completed external action, or an embedded dataset unless the deterministic evidence contains a matching sink, channel, or catalog.",
     "Use these canonical semantic roles (synonyms will be normalized):",

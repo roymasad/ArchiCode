@@ -2812,5 +2812,7 @@
   "Use Regenerate to write a report for this run.": "「再生成」を使うと、この実行のレポートを作成できます。",
   "Unreadable card ({{kind}})": "読み取れないカード ({{kind}})",
   "Unreadable message": "読み取れないメッセージ",
-  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "このメッセージは別のバージョンの ArchiCode で作成されたため表示できません。保存されたチャットにそのまま残っています。"
+  "This message was written by a different version of ArchiCode and cannot be shown. It is kept in the saved chat and left untouched.": "このメッセージは別のバージョンの ArchiCode で作成されたため表示できません。保存されたチャットにそのまま残っています。",
+  "Perspective quality": "視点ごとの品質",
+  "Resumed {{value1}} time(s) · {{value2}} earlier checks preserved · {{value3}} checks completed in this resume": "{{value1}} 回再開 · 以前の {{value2}} 件のチェックを保持 · 今回の再開で {{value3}} 件を完了"
 }

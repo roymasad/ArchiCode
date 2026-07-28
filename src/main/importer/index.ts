@@ -184,7 +184,8 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     emitProgress({
       phase: "annotate",
       label: `Resuming codebase import after ${savedCheckpoint.stage}`,
-      detail: "Repository contents and import settings match the saved checkpoint; completed stages will not be repeated."
+      detail: "Repository contents and import settings match the saved checkpoint; completed stages will not be repeated.",
+      resumable: true
     });
   }
   const hasReached = (stage: ImportCheckpointStage): boolean =>
@@ -193,7 +194,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     stage: ImportCheckpointStage,
     atlas?: ReturnTypeOfArchitectureAtlas,
     operations?: CodebaseImportOutcome["operations"]
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     checkpointStage = stage;
     await writeImportCheckpoint(input.projectRoot, {
       version: 1,
@@ -217,7 +218,19 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       atlas,
       operations
     }, input.persistKnowledgeSnapshot ?? false);
+    return input.persistKnowledgeSnapshot === true;
   };
+  if (input.callProvider && !hasReached("analysis-ready")) {
+    const resumable = await persistCheckpoint("analysis-ready");
+    if (resumable) {
+      emitProgress({
+        phase: "annotate",
+        label: "Prepared resumable architecture synthesis",
+        detail: "Repository analysis and import settings were saved before the first model call.",
+        resumable: true
+      });
+    }
+  }
   let callArchitectureProvider: CodebaseImportInput["callProvider"];
   if (input.callProvider) {
     callArchitectureProvider = async (prompt, options) => {
@@ -457,6 +470,14 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   let operations = enforceSemanticTruthOnAtlasOperations(atlas.operations, finalGraph);
   const preReviewQuality = enforceFinalImportQuality(operations);
   operations = preReviewQuality.operations;
+  const blockingHumanIssues = evaluateHumanFlowQuality(operations).filter((issue) => issue.severity === "blocking");
+  const requiredFlowIssues = [...new Set(blockingHumanIssues.map((issue) => issue.flowId))]
+    .map((flowId) => ({
+      flowId,
+      issues: blockingHumanIssues
+        .filter((issue) => issue.flowId === flowId)
+        .map((issue) => issue.message)
+    }));
   // The generated atlas must already be internally sound. Reviewer retries are for
   // proposed improvements, never for repairing an invalid starting graph.
   validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
@@ -476,6 +497,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         shouldCancel,
         persistLedger: input.persistKnowledgeSnapshot,
         maxUnits: input.reviewMaxUnits,
+        requiredFlowIssues,
         validateCandidateOperations: async (candidate, context) => {
           const semanticallyHardened = enforceSemanticTruthOnAtlasOperations(candidate, finalGraph);
           const semanticConflicts = describeOperationPresentationDifferences(candidate, semanticallyHardened);
@@ -508,7 +530,11 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   }
   validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
   assertHumanFlowQuality(operations);
-  const safeguards = [...semanticTruthSafeguardsForOperations(operations), ...preReviewQuality.safeguards];
+  const safeguards = [
+    ...semanticTruthSafeguardsForOperations(operations),
+    ...preReviewQuality.safeguards,
+    ...(atlas.omittedPerspectives ?? []).map((perspective) => perspective.reason)
+  ];
   if (input.persistKnowledgeSnapshot) {
     const evidenceWrite = rememberGraphEvidenceForFlows(
       input.projectRoot,
@@ -587,6 +613,8 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         reviewedSourceSlices: review.reviewedSourceSlices.length,
         totalSourceSlices: review.totalSourceSlices,
         citedSourceFiles: review.citedSourceFiles,
+        resumeCount: review.resumeCount,
+        invocations: review.invocations,
         units: review.unitResults.map((unit) => ({
           unitId: unit.unitId,
           flowId: unit.flowId,

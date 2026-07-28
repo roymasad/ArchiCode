@@ -624,6 +624,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
                 totalSteps: progress.totalSteps,
                 itemsDone: progress.itemsDone,
                 itemsTotal: progress.itemsTotal,
+                resumable: progress.resumable ?? state.codebaseOnboarding.mapping?.resumable ?? false,
                 error: null
               }
             }
@@ -632,7 +633,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     });
     set((state) => ({
       codebaseOnboarding: state.codebaseOnboarding
-        ? { ...state.codebaseOnboarding, mapping: { status: "Starting codebase import", startedAtMs: Date.now(), detail: "Preparing the selected provider and project folder.", step: 0, totalSteps: 10, error: null } }
+        ? { ...state.codebaseOnboarding, mapping: { status: "Starting codebase import", startedAtMs: Date.now(), detail: "Preparing the selected provider and project folder.", step: 0, totalSteps: 10, resumable: false, error: null } }
         : state.codebaseOnboarding,
       error: null
     }));
