@@ -54,7 +54,7 @@ export type ContentInventory = {
 
 export type ContentInteraction = {
   file: string;
-  kind: "ipc-handle" | "ipc-send" | "http-call" | "http-url" | "http-route" | "event-publish" | "event-subscribe" | "platform-host" | "shared-write" | "shared-read" | "data-entity" | "message-publish" | "message-consume" | "scheduler" | "websocket" | "grpc" | "public-command";
+  kind: "ipc-handle" | "ipc-send" | "http-call" | "http-url" | "http-route" | "event-publish" | "event-subscribe" | "platform-host" | "shared-write" | "shared-read" | "application-state" | "data-entity" | "message-publish" | "message-consume" | "scheduler" | "websocket" | "grpc" | "public-command";
   target: string;
   method?: string;
   reference?: string;
@@ -65,6 +65,7 @@ export type ContentInteraction = {
 const ARCHITECTURAL_INTERACTION_PRIORITY: Partial<Record<ContentInteraction["kind"], number>> = {
   "shared-write": 120,
   "shared-read": 110,
+  "application-state": 108,
   "http-route": 105,
   "ipc-handle": 105,
   "platform-host": 100,
@@ -473,6 +474,39 @@ function extractInteractions(file: string, text: string): ContentInventory["inte
   }
   for (const match of text.matchAll(/\bHomeWidget\s*\.\s*saveWidgetData(?:<[^>]+>)?\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
     add({ kind: "shared-write", target: match[1], line: lineForOffset(text, match.index ?? 0), confidence: 0.99 });
+  }
+  // Browser storage is a concrete data boundary even in repositories without a
+  // database dependency or storage-oriented filename. Keep the storage medium
+  // in the target so reads and writes join to the same evidence-backed channel.
+  for (const match of text.matchAll(/\b(?:window\s*\.\s*|globalThis\s*\.\s*)?(localStorage|sessionStorage)\s*\.\s*(setItem|getItem|removeItem)\s*\(\s*([^,\n)]+)/g)) {
+    const [, medium, operation, rawKey] = match;
+    const key = rawKey.trim().replace(/^(["'`])([\s\S]*)\1$/, "$2").slice(0, 120);
+    add({
+      kind: medium === "sessionStorage"
+        ? "application-state"
+        : operation === "getItem" ? "shared-read" : "shared-write",
+      target: `${medium}:${key}`,
+      line: lineForOffset(text, match.index ?? 0),
+      confidence: medium === "localStorage" ? 1 : 0.96
+    });
+  }
+  for (const match of text.matchAll(/\bindexedDB\s*\.\s*open\s*\(\s*["'`]([^"'`]+)["'`]/g)) {
+    add({
+      kind: "shared-read",
+      target: `indexedDB:${match[1]}`,
+      line: lineForOffset(text, match.index ?? 0),
+      confidence: 0.98
+    });
+  }
+  // Framework state APIs prove transient application state, not durability.
+  // This is deliberately API-shaped rather than based on generic `state` prose.
+  for (const match of text.matchAll(/\b(useState|useReducer|createStore|configureStore|createSignal|useSignal)\s*(?:<[^;\n()]{0,160}>)?\s*\(/g)) {
+    add({
+      kind: "application-state",
+      target: match[1],
+      line: lineForOffset(text, match.index ?? 0),
+      confidence: 0.95
+    });
   }
   // Durable file writes are architecture evidence too, even when a repository
   // does not use a database library. Keep these detectors API-shaped and

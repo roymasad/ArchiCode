@@ -174,6 +174,28 @@ describe("final importer quality boundary", () => {
     expect(evaluateHumanFlowQuality(operations).filter((issue) => issue.severity === "blocking")).toEqual([]);
   });
 
+  it("recognizes canonical hosting and managed-resource targets without keyword patching", () => {
+    const infrastructureFlow = (targetType: "hosting" | "managed-resource") => [{
+      kind: "create-flow",
+      flow: {
+        id: `infrastructure-${targetType}`,
+        name: "Declared delivery",
+        nodes: [
+          { id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} },
+          { id: "artifact", type: "build-artifact", title: "Build output", description: "", customProperties: {} },
+          { id: "target", type: targetType, title: "Declared target", description: "", customProperties: {} }
+        ],
+        edges: [{ id: "artifact-target", source: "artifact", target: "target" }],
+        subflows: [],
+        groups: [],
+        perspective: { kind: "cloud-infrastructure" }
+      }
+    }] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(infrastructureFlow("hosting")).filter((issue) => issue.severity === "blocking")).toEqual([]);
+    expect(evaluateHumanFlowQuality(infrastructureFlow("managed-resource")).filter((issue) => issue.severity === "blocking")).toEqual([]);
+  });
+
   it("distinguishes an existing flow defect from a newly introduced review regression", () => {
     const baseline = [{
       kind: "create-flow",
@@ -193,16 +215,26 @@ describe("final importer quality boundary", () => {
       }
     }] as unknown as ResearchGraphOperation[];
     const unchangedDefect = structuredClone(baseline);
-    const regressed = structuredClone(baseline);
-    if (regressed[0]?.kind !== "create-flow") throw new Error("Expected flow.");
-    regressed[0].flow.edges = [];
 
     expect(compareHumanFlowBlockingQuality(baseline, unchangedDefect, "infrastructure")).toMatchObject({
       baseline: [expect.objectContaining({ message: expect.stringContaining("delivery/runtime target") })],
       introduced: []
     });
-    expect(compareHumanFlowBlockingQuality(baseline, regressed, "infrastructure")).toMatchObject({
-      introduced: [expect.objectContaining({ message: expect.stringContaining("no visible build") })]
+    const publishable = structuredClone(baseline);
+    if (publishable[0]?.kind !== "create-flow") throw new Error("Expected flow.");
+    publishable[0].flow.nodes.push({
+      id: "release",
+      type: "deployable",
+      title: "Release",
+      description: "",
+      customProperties: {}
+    } as never);
+    publishable[0].flow.edges.push({ id: "automation-release", source: "automation", target: "release" } as never);
+    const regressed = structuredClone(publishable);
+    if (regressed[0]?.kind !== "create-flow") throw new Error("Expected flow.");
+    regressed[0].flow.edges = [];
+    expect(compareHumanFlowBlockingQuality(publishable, regressed, "infrastructure")).toMatchObject({
+      introduced: [expect.objectContaining({ message: expect.stringContaining("delivery/runtime target") })]
     });
   });
 

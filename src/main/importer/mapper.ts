@@ -5,8 +5,9 @@ import { architectureLensEdgeSchema, architectureLensNodeSchema, architectureLen
 import { normalizedProviderLensNodeType, type LensCompilationDiagnostics } from "./lensFlows";
 import type { ContentInventory } from "./inventory";
 import { perspectiveContractLines, perspectiveKindForLens } from "./perspectiveContracts";
-import type {
-  CodebaseImportDetail,
+import {
+  CodebaseImportCancelledError,
+  type CodebaseImportDetail,
   CodebaseImportInput,
   CodebaseImportProviderCallOptions,
   CodebaseImportLevels,
@@ -24,6 +25,7 @@ import {
   ARCHICODE_IMPORT_OUTPUT_SCHEMA,
   architectureLensOutputSchema
 } from "./structuredOutput";
+import { PROVIDER_SEMANTIC_LENS_IDS } from "./semanticRoles";
 
 type MapperInput = {
   projectRoot: string;
@@ -61,6 +63,12 @@ export type ImportArchitectureValidationDiagnostics = {
   invalidOptionalFieldsIgnored: number;
   providerConfidenceFieldsIgnored: number;
   canonicalRefinements?: string[];
+  omittedLensIds?: Array<{
+    id: ArchitectureLensPlan["id"];
+    status: "not-applicable" | "uncertain";
+    reason: string;
+    evidenceMembers: string[];
+  }>;
   evidenceBudget?: ImportEvidenceBudgetDiagnostics;
   issues: string[];
 };
@@ -111,6 +119,7 @@ async function callArchitectureProviderWithTransportRetry(input: {
         attempts: attempt
       };
     } catch (error) {
+      if (error instanceof CodebaseImportCancelledError) throw error;
       lastError = error instanceof Error ? error : new Error(String(error));
       if (attempt < ARCHITECTURE_TRANSPORT_ATTEMPTS) {
         input.onProgress?.(
@@ -582,7 +591,8 @@ function organizePrompt(input: MapperInput): string {
     "- Treat behavioralEvidenceHotspots as routed evidence: use route/UI/state snippets for journeys, human-facing rules and domain vocabulary for Product Capabilities, runtime contracts for Runtime/Infrastructure, and state/schema/read-write snippets for Data. They supplement—not override—file membership and observed relationships.",
     "- behavioralContracts with evidenceMode=declared come from prompts, policies, prose rules, or configured dialogue. They prove that the repository declares an intended behavior, but do NOT prove a database write, durable persistence, submitted order, registered rating, completed payment, deployed resource, external side effect, embedded catalog, or other implementation outcome.",
     "- Claim durable storage or completed external effects only when ground truth contains a concrete matching sink/channel such as a database/repository/schema/migration, shared write, matching HTTP/IPC/event operation, or catalog item. A generic application store/state module is transient unless stronger evidence proves otherwise.",
-    "- Return a lenses object for every supplied architectureLenses entry whose id is functional, user-journey, runtime, data, infrastructure, or code. The importer requested only lenses for which deterministic evidence was detected.",
+    "- Assess every semantic lens id: functional, user-journey, runtime, data, infrastructure, and code. Technology-specific hints are optional evidence adapters, never the definition of applicability.",
+    "- Return every supported perspective in lenses. For every unsupported or genuinely unresolved perspective, return an omittedLenses entry with status not-applicable or uncertain, a concrete reason, and exact repository evidenceMembers. Unknown technology is uncertain, never proof that a perspective is absent.",
     "- Product Capabilities must be written as user/business value (what the product lets someone accomplish), not folders, screens, providers, widgets, or technical layers. A capability may anchor to files across several folders.",
     "- Derive Product Capabilities first from observable interfaces in architectureEvidence (routes, CLI commands, runtime entrypoints, and public API symbols), then enrich them with behavioralContracts and UI/domain evidence. Do not require prose contracts when implemented interfaces exist.",
     "- Product coverage must include each distinct user-visible/domain outcome evidenced by routes, UI actions, catalogs, long human-facing rules/prompts, or state actions. Do not reduce the product to its transport mechanism when domain behavior is present.",
@@ -641,6 +651,14 @@ function organizePrompt(input: MapperInput): string {
               { id: "start-work", title: "Starts Work", type: "journey-step", description: "The first source-observed interaction step.", evidenceMembers: ["src/features/work/start.ts"] }
             ],
             edges: [{ source: "person", target: "start-work", label: "starts the journey by" }]
+          }
+        ],
+        omittedLenses: [
+          {
+            id: "infrastructure",
+            status: "not-applicable",
+            reason: "The repository contains application source but no evidenced build, delivery, hosting, or runtime-target chain.",
+            evidenceMembers: ["package.json"]
           }
         ],
         edgeLabels: [{ source: "core-domain", target: "content-catalog", label: "…" }],
@@ -877,6 +895,28 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
     const parsed = architectureLensPlanSchema.safeParse({ id, nodes, edges });
     return parsed.success ? [parsed.data] : [];
   });
+  const omittedLensIds = (Array.isArray(envelope.omittedLenses) ? envelope.omittedLenses : [])
+    .slice(0, PROVIDER_SEMANTIC_LENS_IDS.length)
+    .flatMap((candidate) => {
+      const value = objectRecord(candidate);
+      if (!value) return [];
+      const id = value.id;
+      const status = value.status;
+      const reason = typeof value.reason === "string" ? value.reason.trim() : "";
+      const evidenceMembers = textArray(value.evidenceMembers, 24);
+      if (
+        !PROVIDER_SEMANTIC_LENS_IDS.includes(id as typeof PROVIDER_SEMANTIC_LENS_IDS[number])
+        || (status !== "not-applicable" && status !== "uncertain")
+        || !reason
+        || !evidenceMembers.length
+      ) return [];
+      return [{
+        id: id as ArchitectureLensPlan["id"],
+        status: status as "not-applicable" | "uncertain",
+        reason,
+        evidenceMembers
+      }];
+    });
   const rawEdgeLabels = Array.isArray(envelope.edgeLabels) ? envelope.edgeLabels : [];
   const edgeLabels = rawEdgeLabels.slice(0, 240).flatMap((candidate) => {
     const value = objectRecord(candidate);
@@ -920,6 +960,7 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
       lensEdgesDropped,
       invalidOptionalFieldsIgnored,
       providerConfidenceFieldsIgnored,
+      ...(omittedLensIds.length ? { omittedLensIds } : {}),
       issues
     }
   };
@@ -1256,6 +1297,108 @@ function mergeAcceptedLensPlans(
   }
 }
 
+type LensOmission = NonNullable<ImportArchitectureValidationDiagnostics["omittedLensIds"]>[number];
+
+function normalizedEvidenceMember(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function evidenceMemberMatchesFile(member: string, file: string): boolean {
+  const normalized = normalizedEvidenceMember(member);
+  return Boolean(normalized) && (file === normalized || file.startsWith(`${normalized}/`));
+}
+
+function validatedLensOmissions(
+  candidates: LensOmission[] | undefined,
+  scan: RepoScan
+): Map<ArchitectureLensPlan["id"], LensOmission> {
+  const knownFiles = scan.files.map((file) => file.relPath);
+  const result = new Map<ArchitectureLensPlan["id"], LensOmission>();
+  for (const candidate of candidates ?? []) {
+    if (result.has(candidate.id)) continue;
+    const evidenceMembers = candidate.evidenceMembers.filter((member) =>
+      knownFiles.some((file) => evidenceMemberMatchesFile(member, file))
+    );
+    if (!evidenceMembers.length) continue;
+    result.set(candidate.id, { ...candidate, evidenceMembers });
+  }
+  return result;
+}
+
+function evidenceClusterIdsForPlan(plan: ArchitectureLensPlan, graph: ModuleGraph): string[] {
+  const selected = new Set<string>();
+  for (const member of plan.nodes.flatMap((node) => node.contextOnly ? [] : node.evidenceMembers)) {
+    const candidates = graph.clusters.filter((cluster) =>
+      cluster.files.some((file) => evidenceMemberMatchesFile(member, file))
+    );
+    const deepestTier = Math.max(0, ...candidates.map((cluster) => cluster.tier));
+    for (const cluster of candidates) {
+      if (cluster.tier === deepestTier) selected.add(cluster.id);
+    }
+  }
+  return [...selected];
+}
+
+function reconcileProviderLensApplicability(input: {
+  graph: ModuleGraph;
+  plans: ReadonlyMap<ArchitectureLensPlan["id"], ArchitectureLensPlan>;
+  omissions: ReadonlyMap<ArchitectureLensPlan["id"], LensOmission>;
+  confirmedApplicableOmissionIds: ReadonlySet<ArchitectureLensPlan["id"]>;
+}): ModuleGraph {
+  return {
+    ...input.graph,
+    projections: input.graph.projections?.map((projection) => {
+      if (!PROVIDER_SEMANTIC_LENS_IDS.includes(projection.id as typeof PROVIDER_SEMANTIC_LENS_IDS[number])) {
+        return projection;
+      }
+      const id = projection.id as ArchitectureLensPlan["id"];
+      const plan = input.plans.get(id);
+      const providerClusterIds = plan ? evidenceClusterIdsForPlan(plan, input.graph) : [];
+      if (plan && providerClusterIds.length) {
+        return {
+          ...projection,
+          clusterIds: [...new Set([...projection.clusterIds, ...providerClusterIds])],
+          applicability: {
+            status: "applicable",
+            reason: `${projection.title} is supported by provider-identified repository evidence.`,
+            evidence: [...new Set([
+              ...projection.evidenceBasis,
+              ...plan.nodes.flatMap((node) => node.evidenceMembers)
+            ])]
+          }
+        };
+      }
+      const omission = input.omissions.get(id);
+      if (
+        omission
+        && !plan
+        && (
+          input.confirmedApplicableOmissionIds.has(id)
+          || projection.applicability?.status !== "applicable"
+        )
+      ) {
+        return {
+          ...projection,
+          applicability: {
+            status: omission.status,
+            reason: omission.reason,
+            evidence: omission.evidenceMembers
+          }
+        };
+      }
+      if (projection.applicability?.status === "applicable") return projection;
+      return {
+        ...projection,
+        applicability: {
+          status: "uncertain",
+          reason: `${projection.title} was not established by deterministic evidence and the provider returned neither a grounded lens nor an evidence-backed not-applicable decision.`,
+          evidence: [...projection.evidenceBasis]
+        }
+      };
+    })
+  };
+}
+
 function lensValidationIssues(parsed: ParsedArchitectureResponse, requestedLensIds: ArchitectureLensPlan["id"][]): string[] {
   if (!parsed.spec) return parsed.diagnostics.issues.length
     ? parsed.diagnostics.issues
@@ -1278,8 +1421,11 @@ function architectureLensStagePrompt(input: {
   return [
     "archicodeLensRepair",
     "The canonical code hierarchy has passed validation and is now frozen. Do not return or modify it.",
-    "Generate only the requested missing architecture perspective lenses from the immutable repository evidence.",
+    "Assess every requested architecture perspective against the immutable repository evidence.",
     `Requested lens ids: ${input.requestedLensIds.join(", ")}.`,
+    "For each requested id, return exactly one of: (a) a grounded lens in lenses, or (b) an entry in omittedLenses with status not-applicable or uncertain, a concrete reason, and exact repository evidenceMembers.",
+    "Technology names and deterministic candidate lists are discovery hints, not applicability gates. Inspect paths, symbols, imports, manifests, behavioral evidence, and source excerpts. A technology you do not recognize means uncertain, never not-applicable.",
+    "Use not-applicable only when repository evidence affirmatively shows that the perspective does not exist. Do not use an omission to avoid repairing a malformed lens.",
     "Perspective-specific generation and validation contracts:",
     ...perspectiveContractLines(input.requestedLensIds.map(perspectiveKindForLens)).map((contract) => `- ${contract}`),
     input.acceptedLensIds.length ? `Already accepted and frozen lens ids: ${input.acceptedLensIds.join(", ")}.` : "",
@@ -1292,7 +1438,7 @@ function architectureLensStagePrompt(input: {
     "Data distinguishes data-owner, data-entity, data-state, data-store, data-transform, data-sync, and migration. Never invent durable storage.",
     "Infrastructure connects delivery-automation, build-artifact, deployable, hosting, managed-resource, and external-boundary subjects proven by repository evidence.",
     "Code uses module and component roles to explain selective peer collaboration without copying the canonical ownership tree.",
-    "Do not create a lens merely to fill a category. If the evidence cannot support a requested lens, omit it; the import will fail clearly.",
+    "Do not create a lens merely to fill a category. If evidence is genuinely insufficient, return an evidence-backed uncertain omission.",
     input.failures.length ? `Previous targeted validation failures:\n${input.failures.slice(-8).map((failure) => `- ${failure}`).join("\n")}` : "",
     "Frozen hierarchy summary for orientation only:",
     JSON.stringify(input.hierarchy.architecture.map((node) => ({
@@ -1308,7 +1454,8 @@ function architectureLensStagePrompt(input: {
           id,
           nodes: [{ id: "local-id", parentId: "optional-drilldown-parent-id", title: "Concrete title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }],
           edges: [{ source: "local-id", target: "another-local-id", label: "specific directional relationship" }]
-        }))
+        })),
+        omittedLenses: []
       }
     }, null, 2)
   ].filter(Boolean).join("\n\n");
@@ -1331,7 +1478,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
         }. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
       : `The complete ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()}-character evidence set fits the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window and will be reused for every retry.`
   );
-  const providerLensIds: ArchitectureLensPlan["id"][] = ["functional", "user-journey", "runtime", "data", "infrastructure", "code"];
+  const providerLensIds: ArchitectureLensPlan["id"][] = [...PROVIDER_SEMANTIC_LENS_IDS];
   const acceptedLensPlans = new Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>();
   const rejectedAttempts: NonNullable<ImportArchitectureValidationDiagnostics["rejectedAttempts"]> = [];
   const hierarchyFailures: string[] = [];
@@ -1486,8 +1633,26 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     + "The hierarchy is frozen while remaining lenses are completed."
   );
 
-  const finalizedProjectionIds = new Set(frozenTransform.moduleGraph.projections?.map((projection) => projection.id) ?? []);
-  const requiredLensIds = providerLensIds.filter((id) => finalizedProjectionIds.has(id));
+  const acceptedOmissions = validatedLensOmissions(hierarchyDiagnostics.omittedLensIds, input.scan);
+  const confirmedApplicableOmissionIds = new Set<ArchitectureLensPlan["id"]>();
+  frozenTransform = {
+    ...frozenTransform,
+    moduleGraph: reconcileProviderLensApplicability({
+      graph: frozenTransform.moduleGraph,
+      plans: acceptedLensPlans,
+      omissions: acceptedOmissions,
+      confirmedApplicableOmissionIds
+    })
+  };
+  const applicableLensIds = (): ArchitectureLensPlan["id"][] => {
+    const applicable = new Set(
+      frozenTransform?.moduleGraph.projections
+        ?.filter((projection) => projection.applicability?.status === "applicable")
+        .map((projection) => projection.id) ?? []
+    );
+    return providerLensIds.filter((id) => applicable.has(id));
+  };
+  let requiredLensIds = applicableLensIds();
   const lensAttempts: Partial<Record<ArchitectureLensPlan["id"], number>> = {};
   const lensFailures: string[] = [];
   let lensProviderCalls = 0;
@@ -1518,7 +1683,23 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       lensProviderCalls += providerResult.attempts;
       const parsed = parseArchitectureResponse(providerResult.raw);
       mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, missingLensIds);
-      const stillMissing = missingLensIds.filter((id) => !acceptedLensPlans.has(id));
+      for (const [id, omission] of validatedLensOmissions(parsed.diagnostics.omittedLensIds, input.scan)) {
+        if (missingLensIds.includes(id) && !acceptedLensPlans.has(id)) {
+          acceptedOmissions.set(id, omission);
+          confirmedApplicableOmissionIds.add(id);
+        }
+      }
+      frozenTransform = {
+        ...frozenTransform,
+        moduleGraph: reconcileProviderLensApplicability({
+          graph: frozenTransform.moduleGraph,
+          plans: acceptedLensPlans,
+          omissions: acceptedOmissions,
+          confirmedApplicableOmissionIds
+        })
+      };
+      requiredLensIds = applicableLensIds();
+      const stillMissing = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
       if (stillMissing.length) {
         const issues = lensValidationIssues(parsed, stillMissing);
         lensFailures.push(issues.join(" "));
@@ -1540,11 +1721,12 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     }
   }
 
+  requiredLensIds = applicableLensIds();
   const missingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
   if (missingLensIds.length) {
     throw new Error(
-      `Targeted architecture-lens generation failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. Missing: ${missingLensIds.join(", ")}. `
-      + lensFailures.join(" ")
+      `Applicable architecture-lens generation failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. Missing: ${missingLensIds.join(", ")}. `
+      + `${lensFailures.join(" ")} The detected repository evidence still marks these lenses applicable, so they were not silently omitted.`
     );
   }
 
@@ -1559,6 +1741,19 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
     rejectedAttempts,
     lensIdsRetained: lensPlans.map((lens) => lens.id),
     missingLensIds: [],
+    omittedLensIds: (frozenTransform.moduleGraph.projections ?? []).flatMap((projection) => {
+      if (
+        !PROVIDER_SEMANTIC_LENS_IDS.includes(projection.id as typeof PROVIDER_SEMANTIC_LENS_IDS[number])
+        || projection.applicability?.status === "applicable"
+        || !projection.applicability
+      ) return [];
+      return [{
+        id: projection.id as ArchitectureLensPlan["id"],
+        status: projection.applicability.status,
+        reason: projection.applicability.reason,
+        evidenceMembers: projection.applicability.evidence
+      }];
+    }),
     evidenceBudget: evidenceContext.diagnostics,
     ...(canonicalRefinements.length ? { canonicalRefinements } : {}),
     issues: [
@@ -1569,7 +1764,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   };
   input.onProgress?.(
     "Architecture synthesis validation complete",
-    `${diagnostics.architectureNodesRetained} hierarchy nodes and ${lensPlans.length}/${requiredLensIds.length} requested lenses passed independently without replacing accepted components.`
+    `${diagnostics.architectureNodesRetained} hierarchy nodes and ${lensPlans.length}/${requiredLensIds.length} applicable lenses passed independently without replacing accepted components.`
   );
   return {
     annotations: sanitizeAnnotations(frozenTransform.annotations, frozenTransform.moduleGraph),
@@ -1668,17 +1863,17 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
     .filter((plan) => !replacementsById.has(plan.id))
     .concat(replacements);
   const replacementLensIds = replacements.map((plan) => plan.id);
-  if (replacementLensIds.length < requestedLensIds.length) {
-    const missingReplacementIds = requestedLensIds.filter((id) => !replacementsById.has(id));
-    const relevantIssues = parsed.diagnostics.issues.filter((issue) =>
-      requestedLensIds.some((id) => issue.startsWith(`${id} lens`))
-    );
+  const missingReplacementIds = requestedLensIds.filter((id) => !replacementsById.has(id));
+  const relevantIssues = parsed.diagnostics.issues.filter((issue) =>
+    requestedLensIds.some((id) => issue.startsWith(`${id} lens`))
+  );
+  if (missingReplacementIds.length) {
     const rejectionReasons = relevantIssues.length
       ? relevantIssues.join(" ")
       : "The response contained no usable requested lens plan.";
     throw new Error(
-      `Compiled-lens repair returned ${replacementLensIds.length}/${requestedLensIds.length} required replacement lens plans. `
-      + `Missing: ${missingReplacementIds.join(", ")}. ${rejectionReasons}`
+      `Compiled-lens repair returned ${replacementLensIds.length}/${requestedLensIds.length} applicable replacement lens plans. `
+      + `Missing: ${missingReplacementIds.join(", ")}. ${rejectionReasons} Applicable lenses were not silently omitted.`
     );
   }
   return {

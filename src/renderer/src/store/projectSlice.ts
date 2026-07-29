@@ -808,7 +808,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       codebaseOnboarding: state.codebaseOnboarding?.mapping
         ? {
             ...state.codebaseOnboarding,
-            mapping: { ...state.codebaseOnboarding.mapping, status: "Cancelling import…", detail: "Stopping after the current step. Semantic indexing progress is kept for next time." }
+            mapping: { ...state.codebaseOnboarding.mapping, status: "Cancelling import…", detail: "Stopping active import work now. Saved analysis and semantic indexing progress are kept for next time." }
           }
         : state.codebaseOnboarding
     }));

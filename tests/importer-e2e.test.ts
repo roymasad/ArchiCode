@@ -24,6 +24,47 @@ describe("importer end-to-end (dogfood on this repository)", () => {
     await expect(promise).rejects.toBeInstanceOf(CodebaseImportCancelledError);
   });
 
+  it("aborts an in-flight architecture provider call without transport retries", async () => {
+    const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-import-provider-cancel-"));
+    await mkdir(path.join(projectRoot, "src"));
+    await writeFile(path.join(projectRoot, "src", "main.ts"), "import { value } from './value';\nexport const main = () => value;\n", "utf8");
+    await writeFile(path.join(projectRoot, "src", "value.ts"), "export const value = 'ready';\n", "utf8");
+    const controller = new AbortController();
+    let providerCalls = 0;
+    let markProviderStarted: (() => void) | undefined;
+    const providerStarted = new Promise<void>((resolve) => {
+      markProviderStarted = resolve;
+    });
+
+    const promise = runCodebaseImport({
+      projectRoot,
+      flowId: "flow-provider-cancelled",
+      levels: "1",
+      detail: "light",
+      granularity: "system",
+      codebaseHints: ["TypeScript"],
+      semanticEnabled: false,
+      reviewEnabled: false,
+      signal: controller.signal,
+      callProvider: (_prompt, options) => new Promise((_resolve, reject) => {
+        providerCalls += 1;
+        markProviderStarted?.();
+        if (options?.signal?.aborted) {
+          reject(new Error("provider aborted"));
+          return;
+        }
+        options?.signal?.addEventListener("abort", () => reject(new Error("provider aborted")), { once: true });
+      })
+    });
+
+    await providerStarted;
+    const cancelledAt = Date.now();
+    controller.abort();
+    await expect(promise).rejects.toBeInstanceOf(CodebaseImportCancelledError);
+    expect(Date.now() - cancelledAt).toBeLessThan(1_000);
+    expect(providerCalls).toBe(1);
+  }, 3_000);
+
   it("honors an expired import deadline during repository scanning", async () => {
     await expect(runCodebaseImport({
       projectRoot: path.resolve(process.cwd()),
@@ -67,7 +108,7 @@ describe("importer end-to-end (dogfood on this repository)", () => {
     expect(latest).toMatchObject({
       version: 2,
       runId: outcome.stats.provenance?.runId,
-      importerVersion: "architecture-atlas-v3",
+      importerVersion: "architecture-atlas-v4",
       provider: {
         id: "openrouter-test",
         kind: "openai-compatible",
@@ -85,7 +126,7 @@ describe("importer end-to-end (dogfood on this repository)", () => {
 
   it("reports lower-fidelity structural parsing instead of silently hiding it", async () => {
     const progress: string[] = [];
-    await expect(runCodebaseImport({
+    const outcome = await runCodebaseImport({
       projectRoot: path.resolve(process.cwd()),
       flowId: "flow-dogfood",
       levels: "3",
@@ -93,8 +134,10 @@ describe("importer end-to-end (dogfood on this repository)", () => {
       granularity: "component",
       codebaseHints: ["TypeScript", "Electron", "React"],
       onProgress: (item) => progress.push(`${item.label}: ${item.detail ?? ""}`)
-    })).rejects.toThrow("Human architecture quality gate failed");
+    });
     expect(progress.join("\n")).toContain("Using structural evidence for unsupported parser languages");
     expect(progress.join("\n")).toContain("symbol and call fidelity is lower");
+    expect(outcome.perspectiveFlowIds).toContain("flow-dogfood--product-capabilities");
+    expect(outcome.stats.quality?.flowQuality?.filter((item) => item.status === "fail") ?? []).toEqual([]);
   }, 60_000);
 });

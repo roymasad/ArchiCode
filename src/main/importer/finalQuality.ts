@@ -1,6 +1,13 @@
 import type { ArchicodeNode, Flow, ResearchGraphOperation } from "../../shared/schema";
 import { isGenericEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
 import { PERSPECTIVE_CONTRACTS } from "./perspectiveContracts";
+import {
+  hasDirectedRolePath,
+  semanticRoleFamilies,
+  semanticRoleFamily,
+  DETERMINISTIC_SEMANTIC_FALLBACK_LIMITATION,
+  type SemanticRoleFamily
+} from "./semanticRoles";
 
 const NEGATIVE_DURABILITY_BOUNDARY = /\s*(?:Repository evidence does not (?:prove durable persistence[^.]*|show this concept as a durable dataset or completed external write)|No durable persistence sink was observed[^.]*)\.?/gi;
 const STRONG_DURABLE_PROSE = /\b(?:persist(?:s|ed|ing)?|sav(?:e|es|ed|ing)|stor(?:e|es|ed|ing)|writ(?:e|es|ten|ing))\b.{0,100}\b(?:durably|to (?:a |the )?(?:file|database|disk)|in (?:a |the )?(?:database|persistent store))\b/i;
@@ -96,6 +103,10 @@ function addPerspectiveContractIssues(
 ): void {
   const kind = flow.perspective?.kind;
   if (!kind) return;
+  const semanticSeverity: HumanFlowQualityIssue["severity"] =
+    flow.perspective?.limitations?.includes(DETERMINISTIC_SEMANTIC_FALLBACK_LIMITATION)
+      ? "warning"
+      : "blocking";
   if (kind === "system-context" && nodes.length >= 3 && !nodes.some(explainsObservedBoundary)) {
     add("blocking", "the system overview contains only internal implementation areas and no observed actor, system, entrypoint, or external boundary");
   }
@@ -106,38 +117,33 @@ function addPerspectiveContractIssues(
     add("warning", "the execution view lacks a clearly identified entrypoint, process, effect, or integration boundary");
   }
   if (kind === "user-journeys" && nodes.length >= 3) {
-    if (!nodes.some((node) => nodeMatches(node, /\b(?:actor|persona|user|operator|trigger)\b/i))) {
-      add("blocking", "the journey has no observed actor or initiating context");
+    if (!nodes.some((node) => semanticRoleFamily("user-journey", node.type) === "actor")) {
+      add(semanticSeverity, "the journey has no observed actor or initiating context");
     }
-    if (!nodes.some((node) => nodeMatches(node, /\b(?:outcome|result|effect|goal)\b/i))) {
-      add("blocking", "the journey has no visible user outcome");
+    if (!nodes.some((node) => semanticRoleFamily("user-journey", node.type) === "outcome")) {
+      add(semanticSeverity, "the journey has no visible user outcome");
     }
-    if (!hasDirectedStory(edges)) add("blocking", "the journey has no ordered path from an actor or trigger to an outcome");
+    if (!hasDirectedStory(edges)) add(semanticSeverity, "the journey has no ordered path from an actor or trigger to an outcome");
   }
   if (kind === "data-persistence" && nodes.length >= 3) {
-    const roles = [
-      nodes.some((node) => nodeMatches(node, /\b(?:data-owner|owner|source|producer)\b/i)),
-      nodes.some((node) => nodeMatches(node, /\b(?:data-transform|transform|convert|derive|parse|serialize)\b/i)),
-      nodes.some((node) => nodeMatches(node, /\b(?:data-store|store|database|file|cache|sink|destination|persistent)\b/i)),
-      nodes.some((node) => nodeMatches(node, /\b(?:data-entity|data-state|entity|state|record|dataset)\b/i))
-    ].filter(Boolean).length;
-    if (roles < 2) add("blocking", "the data view does not distinguish owners or sources, transformations, state, and destinations");
-    if (!hasDirectedStory(edges)) add("blocking", "the data view has no visible movement or transformation path");
+    const roles = semanticRoleFamilies("data", nodes.map((node) => node.type));
+    if (roles.size < 2) add(semanticSeverity, "the data view does not distinguish owners, entities, transformations, state, stores, and movement");
+    if (!hasDirectedStory(edges)) add(semanticSeverity, "the data view has no visible movement or transformation path");
   }
   if (kind === "cloud-infrastructure" && nodes.length >= 3) {
-    const hasSourceOrBuild = nodes.some((node) => nodeMatches(node, /\b(?:source|build|compile|package|artifact|image|delivery-automation)\b/i));
-    // `deployable` is the canonical internal type used after provider roles such
-    // as runtime-target and delivery are normalized. Keep this contract on
-    // structured roles so display-language titles cannot decide publication.
-    const hasRuntimeTarget = nodes.some((node) => nodeMatches(node, /\b(?:deployable|deploy|runtime|host|platform|environment|external-boundary|target)\b/i));
-    if (!hasSourceOrBuild || !hasRuntimeTarget) {
-      add("blocking", "the infrastructure view does not connect a source/build or artifact stage to a delivery/runtime target");
+    if (!hasDirectedRolePath({
+      lensId: "infrastructure",
+      nodes,
+      edges,
+      sourceFamilies: new Set<SemanticRoleFamily>(["delivery", "artifact"]),
+      targetFamilies: new Set<SemanticRoleFamily>(["runtime", "boundary"])
+    })) {
+      add(semanticSeverity, "the infrastructure view does not connect a source/build or artifact stage to a delivery/runtime target");
     }
-    if (!hasDirectedStory(edges)) add("blocking", "the infrastructure view has no visible build, delivery, or deployment chain");
   }
   if (kind === "product-capabilities" && nodes.length >= 3) {
-    const capabilityNodes = nodes.filter((node) => nodeMatches(node, /\b(?:capability|outcome|feature|ability)\b/i));
-    if (!capabilityNodes.length) add("warning", "the capability view contains implementation responsibilities but no explicit user-meaningful capability or outcome");
+    const capabilityNodes = nodes.filter((node) => semanticRoleFamily("functional", node.type) === "capability");
+    if (!capabilityNodes.length) add(semanticSeverity, "the capability view contains no explicit user-meaningful capability");
     const connectedIds = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
     if (capabilityNodes.length && capabilityNodes.every((node) => !connectedIds.has(node.id))) {
       add("warning", "the capabilities are not connected to adjacent capabilities or the implementation that enables them");

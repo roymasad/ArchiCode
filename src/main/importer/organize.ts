@@ -5,6 +5,12 @@ import { enrichModuleGraph } from "./insights";
 import { buildObservedArchitectureEvidence } from "./architectureEvidence";
 import { rankClusterSymbolRefs } from "./symbolRanking";
 import { rankArchitectureInteractions, type ContentInventory } from "./inventory";
+import {
+  hasDirectedRolePath,
+  semanticRoleFamilies,
+  semanticRoleFamily,
+  type SemanticRoleFamily
+} from "./semanticRoles";
 import type {
   ArchitectureLensPlan,
   CodebaseImportDetail,
@@ -130,37 +136,24 @@ export function lensPlanQualityIssues(plan: ArchitectureLensPlan): string[] {
     if (!outcomeCount) issues.push("has no outcome");
   }
   if (plan.id === "data") {
-    const roles = new Set<string>();
-    for (const type of types) {
-      if (/owner|entity|record|model/.test(type)) roles.add("entity");
-      if (/state|store|database|repository|ledger/.test(type)) roles.add("store");
-      if (/transform|project|derive|validation/.test(type)) roles.add("transform");
-      if (/migration|sync|backup|replication/.test(type)) roles.add("movement");
-    }
-    if (roles.size < 2) issues.push("does not distinguish data owners, stores, transformations, or movement");
+    const roles = semanticRoleFamilies("data", types);
+    if (roles.size < 2) issues.push("does not distinguish data owners, entities, state, stores, transformations, or movement");
   }
   if (plan.id === "infrastructure") {
-    const roles = new Set<string>();
-    for (const type of types) {
-      if (type === "delivery-automation") {
-        roles.add("delivery");
-      } else if (type === "build-artifact") {
-        roles.add("artifact");
-      } else if (type === "deployable" || type === "hosting" || type === "managed-resource") {
-        roles.add("runtime");
-      } else if (type === "external-boundary") {
-        roles.add("boundary");
-      } else {
-        if (/pipeline|workflow|build-job|deploy-job|automation/.test(type)) roles.add("delivery");
-        if (/artifact|package|image|bundle/.test(type)) roles.add("artifact");
-        if (/runtime|host|service|target|resource/.test(type)) roles.add("runtime");
-        if (/external|boundary|managed|provider/.test(type)) roles.add("boundary");
-      }
-    }
+    const roles = semanticRoleFamilies("infrastructure", types);
     if (roles.size < 2) issues.push("does not connect delivery, artifacts, runtimes, or external boundaries");
+    if (!hasDirectedRolePath({
+      lensId: "infrastructure",
+      nodes: plan.nodes,
+      edges: plan.edges,
+      sourceFamilies: new Set<SemanticRoleFamily>(["delivery", "artifact"]),
+      targetFamilies: new Set<SemanticRoleFamily>(["runtime", "boundary"])
+    })) {
+      issues.push("does not contain a directed delivery/artifact-to-runtime/boundary path");
+    }
   }
   if (plan.id === "runtime") {
-    const runtimeRoles = types.filter((type) => /runtime|entry|process|event|contract|boundary|effect/.test(type)).length;
+    const runtimeRoles = types.filter((type) => semanticRoleFamily("runtime", type)).length;
     if (runtimeRoles < Math.max(2, Math.ceil(plan.nodes.length / 2))) issues.push("is dominated by static implementation inventory instead of execution and integration roles");
   }
   if (plan.id === "code") {

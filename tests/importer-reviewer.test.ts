@@ -473,7 +473,10 @@ describe("agentic importer architecture review", () => {
         const core = candidate.find((operation) =>
           operation.kind === "create-node" && operation.flowId === "flow-base" && operation.node.id === "node-core");
         if (core?.kind === "create-node" && core.node.title === "Rejected Candidate") {
-          throw new Error("Human publication gate rejected this candidate.");
+          return {
+            acceptPatch: false,
+            reason: "Human publication gate rejected this candidate."
+          };
         }
       }
     });
@@ -503,6 +506,7 @@ describe("agentic importer architecture review", () => {
       maxUnits: 1,
       callProvider: async () => {
         calls += 1;
+        if (calls > 1) return response([]);
         return response([{
           kind: "update-node",
           flowId: "flow-base",
@@ -526,11 +530,11 @@ describe("agentic importer architecture review", () => {
       }
     });
 
-    expect(calls).toBe(1);
-    expect(result.ledger.status).toBe("complete");
-    expect(result.ledger.reviewedUnits).toBe(1);
+    expect(calls).toBe(2);
+    expect(result.ledger.status).toBe("partial");
+    expect(result.ledger.reviewedUnits).toBe(0);
     expect(result.ledger.appliedEdits).toBe(0);
-    expect(result.ledger.rejectedBatches).toBe(1);
+    expect(result.ledger.rejectedBatches).toBe(2);
     expect(result.ledger.rejectedBatchReasons[0].reasons.join(" ")).toContain(
       "changed protected evidence property Claim basis"
     );

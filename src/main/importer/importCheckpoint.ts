@@ -19,7 +19,7 @@ import type { LensCompilationDiagnostics } from "./lensFlows";
 const IMPORT_CHECKPOINT_FILE = "import-checkpoint.json";
 const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
 const CHECKPOINT_VERSION = 1;
-export const IMPORTER_VERSION = "architecture-atlas-v3";
+export const IMPORTER_VERSION = "architecture-atlas-v4";
 
 export type ImportCheckpointStage =
   | "analysis-ready"

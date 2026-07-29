@@ -6,6 +6,7 @@ import { emitArchitectureAtlasOperations } from "../src/main/importer/atlas";
 import { buildFileDependencyGraph } from "../src/main/importer/fileGraph";
 import { buildContentInventory } from "../src/main/importer/inventory";
 import { enrichModuleGraph } from "../src/main/importer/insights";
+import { evaluateHumanFlowQuality } from "../src/main/importer/finalQuality";
 import { layoutScopeByDependencyDepth } from "../src/main/importer/layout";
 import { parseFiles } from "../src/main/importer/parsers";
 import { compareArchitectureCandidates, evaluateArchitectureNavigability, evaluateImportQuality } from "../src/main/importer/quality";
@@ -108,6 +109,115 @@ describe("importer architecture quality", () => {
     expect(projections.get("data")?.clusterIds).toContain("cluster-data");
     expect(projections.get("infrastructure")?.clusterIds).toContain("cluster-infra");
     expect(enriched.clusters).toHaveLength(graph.clusters.length);
+  });
+
+  it("makes configuration and UI state a Data lens when browser persistence is observed", () => {
+    const files = ["src/ui/App.tsx", "src/screensaver/config.ts"];
+    const scan: RepoScan = {
+      files: files.map((relPath) => ({
+        relPath,
+        ext: path.extname(relPath),
+        sizeBytes: 100,
+        language: relPath.endsWith(".tsx") ? "tsx" : "typescript",
+        role: "production"
+      })),
+      truncated: false,
+      stats: { totalFiles: files.length, byLanguage: { tsx: 1, typescript: 1 } }
+    };
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "component",
+      entrypoints: ["src/ui/App.tsx"],
+      clusters: [
+        {
+          id: "cluster-ui",
+          path: "src/ui/App.tsx",
+          title: "Scene UI",
+          unit: "component",
+          tier: 1,
+          files: ["src/ui/App.tsx"],
+          ownedFiles: ["src/ui/App.tsx"],
+          loc: 100,
+          languages: ["tsx"],
+          topFiles: ["src/ui/App.tsx"],
+          externalDeps: [],
+          docTitles: [],
+          symbols: ["App"],
+          interactions: [{ file: "src/ui/App.tsx", kind: "application-state", target: "useState", confidence: 0.95 }]
+        },
+        {
+          id: "cluster-config",
+          path: "src/screensaver/config.ts",
+          title: "Screensaver Configuration",
+          unit: "component",
+          tier: 1,
+          files: ["src/screensaver/config.ts"],
+          ownedFiles: ["src/screensaver/config.ts"],
+          loc: 100,
+          languages: ["typescript"],
+          topFiles: ["src/screensaver/config.ts"],
+          externalDeps: [],
+          docTitles: [],
+          symbols: ["readScreensaverConfig", "saveLocalScreensaverConfig", "normalizeScreensaverConfig"],
+          interactions: [
+            { file: "src/screensaver/config.ts", kind: "shared-read", target: "localStorage:virtuality:screensaver", confidence: 1 },
+            { file: "src/screensaver/config.ts", kind: "shared-write", target: "localStorage:virtuality:screensaver", confidence: 1 }
+          ]
+        }
+      ],
+      edges: [{
+        source: "cluster-ui",
+        target: "cluster-config",
+        importCount: 1,
+        sampleImports: ["../screensaver/config"],
+        importedNames: ["readScreensaverConfig", "saveLocalScreensaverConfig"],
+        relationKinds: ["calls"]
+      }]
+    };
+
+    const data = enrichModuleGraph(graph, scan).projections?.find((projection) => projection.id === "data");
+    expect(data).toMatchObject({
+      title: "Data Ownership & Persistence",
+      applicability: { status: "applicable" }
+    });
+    expect(data?.clusterIds).toEqual(expect.arrayContaining(["cluster-ui", "cluster-config"]));
+    expect(data?.edgePairs).toContainEqual({ source: "cluster-ui", target: "cluster-config" });
+  });
+
+  it("does not make ubiquitous framework-local state sufficient for a Data lens", () => {
+    const scan: RepoScan = {
+      files: [{ relPath: "src/ui/App.tsx", ext: ".tsx", sizeBytes: 100, language: "tsx", role: "production" }],
+      truncated: false,
+      stats: { totalFiles: 1, byLanguage: { tsx: 1 } }
+    };
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "component",
+      entrypoints: ["src/ui/App.tsx"],
+      clusters: [{
+        id: "cluster-ui",
+        path: "src/ui/App.tsx",
+        title: "UI",
+        unit: "component",
+        tier: 1,
+        files: ["src/ui/App.tsx"],
+        ownedFiles: ["src/ui/App.tsx"],
+        loc: 100,
+        languages: ["tsx"],
+        topFiles: ["src/ui/App.tsx"],
+        externalDeps: [],
+        docTitles: [],
+        symbols: ["App"],
+        interactions: [{ file: "src/ui/App.tsx", kind: "application-state", target: "useState", confidence: 0.95 }]
+      }],
+      edges: []
+    };
+
+    const data = enrichModuleGraph(graph, scan).projections?.find((projection) => projection.id === "data");
+    expect(data).toMatchObject({
+      clusterIds: [],
+      applicability: { status: "uncertain" }
+    });
   });
 
   it("detects an interaction perspective from source evidence instead of provider-authored cluster titles", () => {
@@ -294,6 +404,61 @@ describe("importer architecture quality", () => {
     });
     expect(atlas.omittedPerspectives).not.toContainEqual(expect.objectContaining({ id: "code" }));
     expect(atlas.perspectiveFlowIds).toContain("flow-main--modules-components");
+  });
+
+  it("records an uncertain optional perspective as omitted even when candidate subjects exist", () => {
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "system",
+      entrypoints: ["src/main.ts"],
+      clusters: [{
+        id: "cluster-main",
+        path: "src",
+        title: "Application",
+        unit: "area",
+        tier: 1,
+        files: ["src/main.ts"],
+        ownedFiles: ["src/main.ts"],
+        loc: 10,
+        languages: ["typescript"],
+        topFiles: ["src/main.ts"],
+        externalDeps: [],
+        docTitles: [],
+        symbols: []
+      }],
+      edges: [],
+      projections: [{
+        id: "infrastructure",
+        title: "Cloud & Infrastructure",
+        question: "How is it delivered?",
+        description: "Candidate delivery evidence.",
+        evidenceBasis: ["deployment configuration"],
+        confidence: "medium",
+        applicability: {
+          status: "uncertain",
+          reason: "The focused correction could not ground a publishable delivery path.",
+          evidence: ["deployment configuration"]
+        },
+        clusterIds: ["cluster-main"],
+        edgePairs: []
+      }]
+    };
+    const atlas = emitArchitectureAtlasOperations({
+      baseFlowId: "flow-main",
+      moduleGraph: graph,
+      annotations: null,
+      projectName: "demo",
+      codebaseHints: [],
+      checkedAt: "2026-07-29T00:00:00.000Z",
+      expectLensPlans: true
+    });
+
+    expect(atlas.perspectiveFlowIds).not.toContain("flow-main--cloud-infrastructure");
+    expect(atlas.omittedPerspectives).toContainEqual(expect.objectContaining({
+      id: "infrastructure",
+      reason: expect.stringContaining("could not ground a publishable delivery path")
+    }));
+    expect(atlas.lensDiagnostics).toEqual([]);
   });
 
   it("keeps System Context at human-scale boundaries when a provider emits many roots", () => {
@@ -731,6 +896,62 @@ describe("importer architecture quality", () => {
         ? operation.flow.nodes.filter((node) => node.id !== "node-project" && node.subjectRef?.kind === "concept")
         : []
     )).toEqual([]);
+  });
+
+  it("retains an applicable deterministic UX map when no provider is configured", () => {
+    const clusters: ModuleGraph["clusters"] = [
+      {
+        id: "cluster-ui", path: "src/ui/App.ts", title: "Application UI", unit: "component", tier: 1,
+        files: ["src/ui/App.ts"], ownedFiles: ["src/ui/App.ts"], loc: 20, languages: ["typescript"],
+        topFiles: ["src/ui/App.ts"], externalDeps: [], docTitles: [], symbols: ["App"]
+      },
+      {
+        id: "cluster-scenes", path: "src/scenes/registry.ts", title: "Scene Selection", unit: "component", tier: 1,
+        files: ["src/scenes/registry.ts"], ownedFiles: ["src/scenes/registry.ts"], loc: 20, languages: ["typescript"],
+        topFiles: ["src/scenes/registry.ts"], externalDeps: [], docTitles: [], symbols: ["scenes"]
+      }
+    ];
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "component",
+      entrypoints: ["src/ui/App.ts"],
+      clusters,
+      edges: [{ source: "cluster-ui", target: "cluster-scenes", importCount: 1, sampleImports: ["../scenes/registry"] }],
+      projections: [{
+        id: "user-journey",
+        title: "User Journeys & UX",
+        question: "How does the visible interaction unfold?",
+        description: "Observed UI subjects.",
+        evidenceBasis: ["UI symbols and paths"],
+        confidence: "exploratory",
+        applicability: {
+          status: "applicable",
+          reason: "A source-observed UI entrypoint and scene selector exist.",
+          evidence: ["src/ui/App.ts", "src/scenes/registry.ts"]
+        },
+        clusterIds: clusters.map((cluster) => cluster.id),
+        edgePairs: [{ source: "cluster-ui", target: "cluster-scenes" }]
+      }]
+    };
+    const atlas = emitArchitectureAtlasOperations({
+      baseFlowId: "flow-main",
+      moduleGraph: graph,
+      annotations: null,
+      projectName: "virtuality",
+      codebaseHints: [],
+      checkedAt: "2026-07-29T00:00:00.000Z"
+    });
+
+    expect(atlas.perspectiveFlowIds).toContain("flow-main--user-journeys");
+    expect(atlas.omittedPerspectives).not.toContainEqual(expect.objectContaining({ id: "user-journey" }));
+    expect(evaluateHumanFlowQuality(atlas.operations).filter((issue) =>
+      issue.flowId === "flow-main--user-journeys" && issue.severity === "blocking"
+    )).toEqual([]);
+    const journey = atlas.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-main--user-journeys"
+    );
+    expect(journey?.kind === "create-flow" ? journey.flow.perspective?.limitations.join(" ") : "")
+      .toContain("semantic narrative roles require provider refinement");
   });
 
   it("keeps real app and runtime boundaries in System Context ahead of nested indexes and development helpers", () => {

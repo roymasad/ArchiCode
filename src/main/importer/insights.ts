@@ -555,8 +555,18 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
   const observedDataClusterIds = new Set((evidenceGraph.architectureEvidence?.subjects ?? [])
     .filter((subject) => subject.kind === "data-store")
     .flatMap((subject) => subject.relatedClusterIds));
+  // Transient framework state is useful evidence inside a Data lens, but it is
+  // too ubiquitous to make that lens applicable by itself. Reads, writes,
+  // entities, repository structure, or a provider-grounded semantic assessment
+  // must establish the architecture-level data story.
+  const dataInteractionKinds = new Set(["shared-write", "shared-read", "data-entity"]);
   const dataSeeds = deepestMatches(new Set(clusters
-    .filter((cluster) => hasRoleForArchitecture(cluster) && (cluster.role === "migration" || dataPattern.test(clusterSearchText(cluster)) || observedDataClusterIds.has(cluster.id)))
+    .filter((cluster) => hasRoleForArchitecture(cluster) && (
+      cluster.role === "migration"
+      || dataPattern.test(clusterSearchText(cluster))
+      || observedDataClusterIds.has(cluster.id)
+      || Boolean(cluster.interactions?.some((interaction) => dataInteractionKinds.has(interaction.kind)))
+    ))
     .map((cluster) => cluster.id)), clusters);
   const durableDataSeeds = new Set([...dataSeeds].filter((clusterId) => {
     const cluster = byId.get(clusterId);
@@ -651,9 +661,9 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
   const projections = [
     projection("system", "System Context", "What are the major systems and boundaries?", "Top-level process, trust, deployable, and external boundaries; internal functional areas remain in their dedicated lenses.", ["entrypoints", "runtime and trust boundaries", "external service evidence", "repository manifests"], "high", system, evidenceGraph),
     projection("functional", "Product Capabilities", "What does the product expose or enable, and where are those responsibilities owned?", "User, API, CLI, and library-facing capabilities grounded in observable interfaces and source behavior.", ["public routes and entrypoints", "exported public surface", "production responsibilities", "source-observed behavioral contracts"], "medium", functional, evidenceGraph),
-    ...(userJourney.length ? [projection("user-journey", "User Journeys & UX", "How do user-facing routes and interactions traverse the system?", "Route- and UI-bearing components with their direct production collaborators. This is code-observed interaction structure, not a claimed product specification.", ["routes", "UI symbols and paths", "direct dependencies", "ordered source-observed behavioral contracts"], "exploratory", userJourney, evidenceGraph)] : []),
-    ...(runtime.length ? [projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints, public runtime contracts, connected system boundaries, external services, and evidence-bearing communication relationships.", ["entrypoints", "runtime relation kinds", "connected system boundaries", "public routes", "external SDK and endpoint evidence"], "medium", runtime, evidenceGraph, runtimeIntegrationEdge)] : []),
-    ...(data.length ? [projection(
+    projection("user-journey", "User Journeys & UX", "How do user-facing routes and interactions traverse the system?", "Route- and UI-bearing components with their direct production collaborators. This is code-observed interaction structure, not a claimed product specification.", ["routes", "UI symbols and paths", "direct dependencies", "ordered source-observed behavioral contracts"], "exploratory", userJourney, evidenceGraph),
+    projection("runtime", "Runtime & Integration Flows", "What executes, calls, hosts, or communicates at runtime?", "Entrypoints, public runtime contracts, connected system boundaries, external services, and evidence-bearing communication relationships.", ["entrypoints", "runtime relation kinds", "connected system boundaries", "public routes", "external SDK and endpoint evidence"], "medium", runtime, evidenceGraph, runtimeIntegrationEdge),
+    projection(
       "data",
       hasDurableData ? "Data Ownership & Persistence" : "Data Ownership & Runtime State",
       hasDurableData ? "Where is data owned, transformed, stored, and migrated?" : "Where is runtime data owned, transformed, and passed through the system?",
@@ -667,12 +677,36 @@ export function enrichModuleGraph(graph: ModuleGraph, scan: RepoScan): ModuleGra
       data,
       evidenceGraph,
       (edge) => (dataSeeds.has(edge.source) || dataSeeds.has(edge.target)) && meaningfulDataEdge(edge)
-    )] : []),
-    ...(infrastructure.length ? [projection("infrastructure", "Cloud & Infrastructure", "How is the system deployed, hosted, and connected to managed infrastructure?", "Deployment, cloud, container, gateway, delivery, and managed external-service evidence detected in the repository.", ["infrastructure paths and symbols", "cloud SDK usage", "deployment configuration"], "medium", infrastructure, evidenceGraph, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target))] : []),
-    ...(tracePairs.length ? [projection("execution-traces", "Entrypoint & Request Traces", "Where does observed execution travel after entering the system?", "Bounded call/runtime paths from source-observed entrypoints and routes. Import-only reachability is deliberately excluded.", ["entrypoints and routes", "resolved calls", "runtime contracts", "maximum three architecture hops"], "high", [...traceClusterIds], evidenceGraph, (edge) => tracePairKeys.has(`${edge.source}\u0000${edge.target}`))] : []),
+    ),
+    projection("infrastructure", "Cloud & Infrastructure", "How is the system deployed, hosted, and connected to managed infrastructure?", "Deployment, cloud, container, gateway, delivery, and managed external-service evidence detected in the repository.", ["infrastructure paths and symbols", "cloud SDK usage", "deployment configuration"], "medium", infrastructure, evidenceGraph, (edge) => infrastructureSeeds.has(edge.source) || infrastructureSeeds.has(edge.target)),
+    projection("execution-traces", "Entrypoint & Request Traces", "Where does observed execution travel after entering the system?", "Bounded call/runtime paths from source-observed entrypoints and routes. Import-only reachability is deliberately excluded.", ["entrypoints and routes", "resolved calls", "runtime contracts", "maximum three architecture hops"], "high", [...traceClusterIds], evidenceGraph, (edge) => tracePairKeys.has(`${edge.source}\u0000${edge.target}`)),
     projection("code", "Modules & Components", "Which implementation responsibilities collaborate to deliver the system?", "A concise peer map of important implementation responsibilities and their observed dependencies; exhaustive ownership and hierarchy remain in Codebase Structure.", ["architectural importance", "entrypoints and boundaries", "observed static collaboration"], "high", code, evidenceGraph),
     projection("dependency-health", "Dependency Health", "Where are coupling, hubs, and cycles likely to make change risky?", "Named, evidence-backed dependency cycles and high-coupling hotspots connected to the affected implementation areas.", ["dependency centrality", "strongly connected components", "source-located import evidence"], "high", health, evidenceGraph)
   ];
+  const absenceReasons: Record<GraphProjection["id"], string> = {
+    system: "Deterministic analysis found no verified top-level system boundary; detector absence is not proof that the perspective is inapplicable.",
+    functional: "Deterministic analysis found no verified public capability or production responsibility; detector absence is not proof that the perspective is inapplicable.",
+    "user-journey": "Deterministic analysis found no route, UI, CLI interaction, or ordered user-facing behavior; detector absence is not proof that the perspective is inapplicable.",
+    runtime: "Deterministic analysis found no verified runtime entrypoint, integration, or communication boundary; detector absence is not proof that the perspective is inapplicable.",
+    data: "Deterministic analysis found no verified store, runtime state, transformation, or data movement; detector absence is not proof that the perspective is inapplicable.",
+    infrastructure: "Deterministic analysis found no verified build, delivery, deployment, hosting, or managed-infrastructure evidence; detector absence is not proof that the perspective is inapplicable.",
+    "execution-traces": "Deterministic analysis could not resolve a bounded execution path from an entrypoint; detector absence is not proof that the perspective is inapplicable.",
+    code: "Deterministic analysis found no implementation module or component; detector absence is not proof that the perspective is inapplicable.",
+    "dependency-health": "Deterministic analysis found no evidence-backed dependency cycle or high-coupling hotspot; detector absence is not proof that the perspective is inapplicable."
+  };
+  for (const item of projections) {
+    item.applicability = item.clusterIds.length
+      ? {
+          status: "applicable",
+          reason: `${item.title} has verified repository subjects.`,
+          evidence: [...item.evidenceBasis]
+        }
+      : {
+          status: "uncertain",
+          reason: absenceReasons[item.id],
+          evidence: [...item.evidenceBasis]
+        };
+  }
   Object.assign(projections.find((item) => item.id === "system") ?? {}, evidenceSelection(system, (subject) =>
     ["runtime-entrypoint", "public-interface", "external-system", "data-store", "message-broker", "actor"].includes(subject.kind)
   ));

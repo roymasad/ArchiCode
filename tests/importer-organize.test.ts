@@ -22,6 +22,7 @@ import type { ContentInventory } from "../src/main/importer/inventory";
 import type { FileDependencyGraph, ModuleGraph, ParsedFile, RepoScan, SupportedLanguage } from "../src/main/importer/types";
 
 const FLAT_APP = path.resolve(process.cwd(), "fixtures", "importer", "flat-app");
+const CLOJURE_STATE = path.resolve(process.cwd(), "fixtures", "importer", "clojure-state");
 
 describe("native importer output contracts", () => {
   it("constrains the nested architecture format instead of only its outer envelope", () => {
@@ -34,6 +35,7 @@ describe("native importer output contracts", () => {
       "projectNode",
       "architecture",
       "lenses",
+      "omittedLenses",
       "edgeLabels",
       "summary"
     ]);
@@ -80,16 +82,26 @@ describe("native importer output contracts", () => {
       expect.objectContaining({ required: ["archicodeImport"] })
     );
     const lensRoot = (ARCHICODE_LENS_OUTPUT_SCHEMA.properties as Record<string, any>).archicodeImport;
-    expect(lensRoot.required).toEqual(["lenses"]);
+    expect(lensRoot.required).toEqual(["lenses", "omittedLenses"]);
     expect(lensRoot.additionalProperties).toBe(false);
+    expect(lensRoot.properties.omittedLenses.items).toMatchObject({
+      required: ["id", "status", "reason", "evidenceMembers"],
+      additionalProperties: false
+    });
   });
 
   it("constrains a compiled-lens repair to the exact requested perspectives and minimum roles", () => {
     const schema = architectureLensOutputSchema(["user-journey", "runtime"]);
     const lensArray = ((schema.properties as Record<string, any>).archicodeImport.properties as Record<string, any>).lenses;
-    const [journey, runtime] = lensArray.prefixItems;
+    const journeySchema = architectureLensOutputSchema(["user-journey"]);
+    const runtimeSchema = architectureLensOutputSchema(["runtime"]);
+    const journeyArray = ((journeySchema.properties as Record<string, any>).archicodeImport.properties as Record<string, any>).lenses;
+    const runtimeArray = ((runtimeSchema.properties as Record<string, any>).archicodeImport.properties as Record<string, any>).lenses;
+    const journey = journeyArray.items;
+    const runtime = runtimeArray.items;
 
-    expect(lensArray).toMatchObject({ minItems: 2, maxItems: 2 });
+    expect(lensArray).toMatchObject({ minItems: 0, maxItems: 2 });
+    expect(lensArray.items.properties.id.enum).toEqual(["user-journey", "runtime"]);
     expect(journey.properties.id.enum).toEqual(["user-journey"]);
     expect(journey.properties.nodes.prefixItems.map((node: any) => node.properties.type.enum)).toEqual([
       ["actor"],
@@ -99,7 +111,7 @@ describe("native importer output contracts", () => {
     expect(runtime.properties.id.enum).toEqual(["runtime"]);
     expect(runtime.properties.nodes.prefixItems.map((node: any) => node.properties.type.enum)).toEqual([
       ["runtime-step"],
-      ["external-boundary", "data-contract", "event"]
+      ["runtime-step", "external-boundary", "data-contract", "event"]
     ]);
   });
 });
@@ -973,7 +985,7 @@ describe("organize mode end-to-end with a mock provider", () => {
     }));
   });
 
-  it("resumes a failed review from the compiled architecture without regenerating earlier stages", async () => {
+  it("publishes the safe compiled architecture when an optional global review partition fails", async () => {
     const projectRoot = await mkdtemp(path.join(os.tmpdir(), "archicode-import-pipeline-resume-"));
     await cp(FLAT_APP, projectRoot, { recursive: true });
     let firstArchitectureCalls = 0;
@@ -1005,38 +1017,15 @@ describe("organize mode end-to-end with a mock provider", () => {
       reviewMaxUnits: 2
     };
 
-    await expect(runCodebaseImport({
-      ...common,
-      callProvider: async (prompt) => providerResponse(prompt, "fail-after-first")
-    })).rejects.toThrow("Selected architecture review did not complete safely (1/2 partitions)");
-    expect(firstArchitectureCalls).toBeGreaterThan(0);
-
-    const architectureCallsBeforeResume = firstArchitectureCalls;
-    let resumedReviewCalls = 0;
-    const progress: string[] = [];
     const outcome = await runCodebaseImport({
       ...common,
-      onProgress: (item) => progress.push(item.label),
-      callProvider: async (prompt) => {
-        if (!prompt.includes("archicodeImportReview")) {
-          firstArchitectureCalls += 1;
-          throw new Error("A completed architecture stage was repeated.");
-        }
-        resumedReviewCalls += 1;
-        return JSON.stringify({ archicodeImportReview: { summary: "Reviewed.", findings: [], edits: [], unresolved: [] } });
-      }
+      callProvider: async (prompt) => providerResponse(prompt, "fail-after-first")
     });
-
-    expect(firstArchitectureCalls).toBe(architectureCallsBeforeResume);
-    expect(resumedReviewCalls).toBe(1);
-    expect(outcome.stats.review?.status).toBe("complete");
-    expect(outcome.stats.review?.resumeCount).toBe(1);
-    expect(progress).toContain("Resuming codebase import after review-ready");
-    expect(progress.some((label) => label.includes("Resuming generated architecture review (1/2)"))).toBe(true);
-    expect(progress).not.toContain("Parsing source files");
-    expect(progress).not.toContain("Building the local semantic map");
-    expect(progress).not.toContain("Resolving import statements");
-    expect(progress).not.toContain("Clustering files into modules");
+    expect(firstArchitectureCalls).toBeGreaterThan(0);
+    expect(firstReviewCalls).toBe(3);
+    expect(outcome.stats.review?.status).toBe("partial");
+    expect(outcome.stats.degraded.join(" ")).toContain("Safe accepted edits were retained");
+    expect(outcome.operations.length).toBeGreaterThan(0);
   });
 
   it("does not publish code topology when every architecture attempt fails", async () => {
@@ -1322,6 +1311,11 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(result.diagnostics?.stageAttempts?.hierarchy).toBe(1);
     expect(Object.values(result.diagnostics?.stageAttempts?.lenses ?? {}).every((attempts) => attempts === 2)).toBe(true);
     const expectedLensIds = (result.organizedGraph?.projections ?? [])
+      .filter((projection) =>
+        projection.clusterIds.length > 0
+        && projection.applicability?.status !== "not-applicable"
+        && projection.applicability?.status !== "uncertain"
+      )
       .map((projection) => projection.id)
       .filter((id) => ["functional", "user-journey", "runtime", "data", "infrastructure", "code"].includes(id));
     expect(result.lensPlans?.map((lens) => lens.id)).toEqual(expectedLensIds);
@@ -1332,6 +1326,40 @@ describe("organize mode end-to-end with a mock provider", () => {
       constrained: false
     });
     expect(result.organizedGraph?.clusters.map((cluster) => cluster.title)).toEqual(expect.arrayContaining(["Frontend Shell", "Scene System"]));
+  });
+
+  it("does not turn a detected UI journey into an omission when focused generation still fails", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    const envelope = flatArchitectureEnvelope();
+    const withoutJourney = {
+      ...envelope.archicodeImport,
+      lenses: envelope.archicodeImport.lenses.filter((lens) => lens.id !== "user-journey")
+    };
+    let calls = 0;
+
+    await expect(requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      callProvider: async () => {
+        calls += 1;
+        return JSON.stringify({
+          archicodeImport: calls === 1 ? withoutJourney : { lenses: [] }
+        });
+      }
+    })).rejects.toThrow(/Missing: user-journey.*not silently omitted/);
+    expect(calls).toBe(2);
   });
 
   it("requests lenses detected only after the hierarchy is reorganized", async () => {
@@ -1379,6 +1407,171 @@ describe("organize mode end-to-end with a mock provider", () => {
       hierarchy: 1,
       lenses: { functional: 1, "user-journey": 2, runtime: 1, code: 1 }
     });
+  });
+
+  it("promotes a provider-grounded lens that deterministic technology hints missed", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    const initial = flatArchitectureEnvelope();
+    initial.archicodeImport.lenses.push({
+      id: "data",
+      nodes: [
+        { id: "owner", title: "Scene Definition Owner", type: "data-owner", description: "The registry owns selectable scene definitions.", evidenceMembers: ["src/scenes/registry.ts"] },
+        { id: "entity", title: "Scene Definition", type: "data-entity", description: "A scene definition is selected for rendering.", evidenceMembers: ["src/scenes/registry.ts"] },
+        { id: "transform", title: "Scene Rendering", type: "data-transform", description: "The engine transforms a selected definition into output.", evidenceMembers: ["src/engine/draw.ts"] }
+      ],
+      edges: [
+        { source: "owner", target: "entity", label: "provides selectable definitions as" },
+        { source: "entity", target: "transform", label: "supplies rendering input to" }
+      ]
+    });
+
+    const result = await requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      callProvider: async () => JSON.stringify(initial)
+    });
+
+    expect(result.lensPlans?.map((lens) => lens.id)).toContain("data");
+    expect(result.organizedGraph?.projections?.find((projection) => projection.id === "data")).toMatchObject({
+      applicability: { status: "applicable" }
+    });
+    expect(result.organizedGraph?.projections?.find((projection) => projection.id === "data")?.clusterIds.length).toBeGreaterThan(0);
+  });
+
+  it("uses evidence paths rather than a known technology list when promoting a missed lens", async () => {
+    const scan = await scanRepository(CLOJURE_STATE);
+    const parsed = await parseFiles(CLOJURE_STATE, scan.files);
+    const fileGraph = await buildFileDependencyGraph(CLOJURE_STATE, scan, parsed);
+    const inventory = await buildContentInventory(CLOJURE_STATE, scan);
+    const moduleGraph = buildModuleGraph({
+      scan,
+      parsed,
+      fileGraph,
+      inventory,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    expect(moduleGraph.projections?.find((projection) => projection.id === "data")?.clusterIds).toEqual([]);
+
+    const response = {
+      archicodeImport: {
+        analysis: "A small Clojure process owns and mutates an in-memory preference model.",
+        projectNode: { title: "Memory Service", description: "Stores process-local preferences.", techStack: ["Clojure"], acceptanceCriteria: [] },
+        architecture: [
+          { id: "process", parentId: null, title: "Process Lifecycle", type: "system", description: "Starts the process.", techStack: ["Clojure"], acceptanceCriteria: [], members: ["src/memory_service/core.clj"], catalogItems: [] },
+          { id: "preference-memory", parentId: null, title: "Preference Memory", type: "system", description: "Owns preference mutation and lookup.", techStack: ["Clojure"], acceptanceCriteria: [], members: ["src/memory_service/memory.clj"], catalogItems: [] }
+        ],
+        lenses: [
+          {
+            id: "functional",
+            nodes: [
+              { id: "remember", title: "Remember a Preference", type: "capability", description: "Records a preference for the running process.", evidenceMembers: ["src/memory_service/memory.clj"] },
+              { id: "recall", title: "Recall a Preference", type: "capability", description: "Retrieves a recorded preference.", evidenceMembers: ["src/memory_service/memory.clj"] }
+            ],
+            edges: [{ source: "remember", target: "recall", label: "makes preferences available to" }]
+          },
+          {
+            id: "data",
+            nodes: [
+              { id: "owner", title: "Preference Owner", type: "data-owner", description: "The memory namespace owns process-local preferences.", evidenceMembers: ["src/memory_service/memory.clj"] },
+              { id: "state", title: "Current Preferences", type: "data-state", description: "The atom holds transient preference state.", evidenceMembers: ["src/memory_service/memory.clj"] },
+              { id: "transform", title: "Preference Mutation", type: "data-transform", description: "Mutation associates a key and value into current state.", evidenceMembers: ["src/memory_service/memory.clj"] }
+            ],
+            edges: [
+              { source: "owner", target: "state", label: "owns process-local state in" },
+              { source: "state", target: "transform", label: "is updated through" }
+            ]
+          },
+          {
+            id: "code",
+            nodes: [
+              { id: "core", title: "Process Entry", type: "component", description: "Starts the service.", evidenceMembers: ["src/memory_service/core.clj"] },
+              { id: "memory", title: "Preference Memory", type: "module", description: "Owns preference operations.", evidenceMembers: ["src/memory_service/memory.clj"] }
+            ],
+            edges: [
+              { source: "core", target: "memory", label: "invokes preference operations in" },
+              { source: "memory", target: "core", label: "returns preference values to" }
+            ]
+          }
+        ],
+        omittedLenses: [
+          { id: "user-journey", status: "not-applicable", reason: "No human-facing interaction surface is present.", evidenceMembers: ["project.clj"] },
+          { id: "runtime", status: "uncertain", reason: "The bounded evidence does not establish a useful multi-step runtime perspective.", evidenceMembers: ["src/memory_service/core.clj"] },
+          { id: "infrastructure", status: "not-applicable", reason: "No delivery or hosting chain is declared.", evidenceMembers: ["project.clj"] }
+        ],
+        edgeLabels: [],
+        summary: "A Clojure process with transient preference state."
+      }
+    };
+
+    const result = await requestImportAnnotations({
+      projectRoot: CLOJURE_STATE,
+      scan,
+      parsed,
+      fileGraph,
+      inventory,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      callProvider: async () => JSON.stringify(response)
+    });
+
+    expect(result.lensPlans?.map((lens) => lens.id)).toContain("data");
+    expect(result.organizedGraph?.projections?.find((projection) => projection.id === "data")).toMatchObject({
+      applicability: {
+        status: "applicable",
+        reason: expect.stringContaining("provider-identified repository evidence")
+      }
+    });
+  });
+
+  it("keeps an unassessed detector miss explicit as uncertain instead of not-applicable", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+
+    const result = await requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      // Legacy/non-conforming providers may omit the required assessment list.
+      // That absence must not be interpreted as proof that a perspective is absent.
+      callProvider: async () => JSON.stringify(flatArchitectureEnvelope())
+    });
+
+    const infrastructure = result.organizedGraph?.projections?.find((projection) => projection.id === "infrastructure");
+    expect(infrastructure?.applicability).toMatchObject({
+      status: "uncertain",
+      reason: expect.stringContaining("neither a grounded lens nor an evidence-backed not-applicable decision")
+    });
+    expect(result.diagnostics?.omittedLensIds).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "infrastructure", status: "uncertain" })
+    ]));
   });
 
   it("reports why a compiled-lens repair response was unusable", async () => {
@@ -1434,7 +1627,7 @@ describe("organize mode end-to-end with a mock provider", () => {
           }]
         }
       })
-    })).rejects.toThrow(/Missing: user-journey.*fewer than two useful nodes/);
+    })).rejects.toThrow(/Missing: user-journey.*fewer than two useful nodes.*not silently omitted/);
   });
 
   it("splits a proven server/trust boundary from client application state before lenses compile", async () => {

@@ -260,6 +260,12 @@ export type GraphProjection = {
   /** Signals used to include nodes; useful when presenting the limits of the reverse-engineered view. */
   evidenceBasis: string[];
   confidence: "high" | "medium" | "exploratory";
+  /** Explicit applicability keeps an unsupported optional perspective from becoming a publication blocker. */
+  applicability?: {
+    status: "applicable" | "not-applicable" | "uncertain";
+    reason: string;
+    evidence: string[];
+  };
   clusterIds: string[];
   /** Per-subject inclusion rationale shown in generated perspective flows. */
   subjectEvidence?: Array<{ clusterId: string; signals: string[] }>;
@@ -416,6 +422,8 @@ export type CodebaseImportInput = {
   reviewEffort?: CodebaseImportReviewEffort;
   /** Optional review-partition ceiling. Omitted values use the selected review-effort budget. */
   reviewMaxUnits?: number;
+  /** Immediately aborts active provider/network work for this import. */
+  signal?: AbortSignal;
   shouldCancel?: () => boolean;
   /** Internal incremental-resync fast path: current scan plus cached parser output for unchanged files. */
   analysisSeed?: {

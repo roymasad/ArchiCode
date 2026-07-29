@@ -170,7 +170,7 @@ let sleepBlockerId: number | null = null;
 const notifiedRunStatuses = new Map<string, Run["status"]>();
 const semanticWarmupJobs = new Map<string, Promise<void>>();
 let semanticWarmupGeneration = 0;
-const activeCodebaseMappings = new Map<string, { cancelled: boolean }>();
+const activeCodebaseMappings = new Map<string, { cancelled: boolean; controller: AbortController }>();
 const activeCodebaseResyncs = new Map<string, { cancelled: boolean }>();
 
 class SemanticWarmupCancelledError extends Error {}
@@ -3271,11 +3271,12 @@ ipcMain.handle("archicode:retry-run", async (_event, projectRoot, runId, guidanc
   ipcMain.handle("archicode:apply-research-graph-change-set", async (_event, input) => applyResearchGraphChangeSet(input));
   ipcMain.handle("archicode:map-existing-codebase", async (_event, input) => {
     const projectRoot = path.resolve(input.projectRoot);
-    const token = { cancelled: false };
+    const token = { cancelled: false, controller: new AbortController() };
     activeCodebaseMappings.set(projectRoot, token);
     try {
       const result = await withSleepBlocked(`codebase-map:${input.projectRoot}`, () => mapExistingCodebase({
         ...input,
+        signal: token.controller.signal,
         shouldCancel: () => token.cancelled,
         onProgress: publishCodebaseMappingProgress
       }));
@@ -3319,7 +3320,10 @@ ipcMain.handle("archicode:retry-run", async (_event, projectRoot, runId, guidanc
   );
   ipcMain.handle("archicode:cancel-codebase-mapping", async (_event, projectRoot: string) => {
     const token = activeCodebaseMappings.get(path.resolve(projectRoot));
-    if (token) token.cancelled = true;
+    if (token) {
+      token.cancelled = true;
+      token.controller.abort();
+    }
     return Boolean(token);
   });
 }

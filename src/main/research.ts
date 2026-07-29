@@ -4252,6 +4252,7 @@ export type CodebaseMappingInput = {
   granularity?: CodebaseMappingGranularity;
   codebaseHints?: string[];
   onProgress?: (progress: CodebaseMappingProgress) => void;
+  signal?: AbortSignal;
   shouldCancel?: () => boolean;
 };
 
@@ -4489,6 +4490,7 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
       semanticEnabled: bundle.project.settings.semanticIndex.enabled,
       persistKnowledgeSnapshot: true,
       callProvider,
+      signal: input.signal,
       shouldCancel: input.shouldCancel,
       onProgress: (progress) => emitProgress(stepForPhase[progress.phase] ?? 5, progress.label, labelDetail(progress), {
         phase: progress.phase,

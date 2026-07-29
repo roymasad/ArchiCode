@@ -1,5 +1,6 @@
 import type { ArchitecturePerspectiveKind } from "../../shared/schema";
 import type { ArchitectureLensId } from "./types";
+import { semanticNodeTypes } from "./semanticRoles";
 
 export type PerspectiveContract = {
   question: string;
@@ -25,19 +26,19 @@ export const PERSPECTIVE_CONTRACTS: Record<ArchitecturePerspectiveKind, Perspect
     question: "What does the product let a person or integrating system accomplish?",
     generation: "Describe user/business capabilities and outcomes, then connect them to adjacent capabilities or implementing responsibilities. Do not rename screens, folders, providers, or technical layers as capabilities.",
     validation: "A useful result is predominantly capability/outcome concepts and reads as a product mental model rather than an implementation inventory.",
-    conceptTypes: ["capability", "outcome"]
+    conceptTypes: semanticNodeTypes("functional")
   },
   "user-journeys": {
     question: "How does an observed user-facing journey unfold?",
     generation: "Build ordered actor or initiating context → trigger/action/decision steps → outcome paths. Generate this perspective only when interaction evidence supports a journey.",
     validation: "A useful result has initiating context, ordered steps, an outcome, and a connected direction of travel.",
-    conceptTypes: ["actor", "trigger", "journey-step", "decision", "outcome"]
+    conceptTypes: semanticNodeTypes("user-journey")
   },
   "runtime-integrations": {
     question: "What executes, communicates, or crosses a runtime boundary?",
     generation: "Trace observed entrypoints through runtime steps, data contracts, events, and external boundaries to an effect or destination. Preserve distinct entrypoint-to-destination lanes: never merge separate entrypoints into one shared step that then fans out to mutually exclusive backends; converge them only where the implementation genuinely shares runtime behavior. A local program may legitimately have a short runtime path.",
     validation: "A useful result contains a visible execution/integration path and does not invent channels or external systems absent from source.",
-    conceptTypes: ["runtime-step", "external-boundary", "data-contract", "event"]
+    conceptTypes: semanticNodeTypes("runtime")
   },
   "execution-traces": {
     question: "Where does observed execution travel after entering the system?",
@@ -49,19 +50,19 @@ export const PERSPECTIVE_CONTRACTS: Record<ArchitecturePerspectiveKind, Perspect
     question: "Where is data owned, transformed, moved, and—when proven—stored?",
     generation: "Distinguish owners/entities, transient state, transformations, movement/synchronization, and concrete durable stores. Describe runtime state honestly when no durable sink exists.",
     validation: "A useful result preserves at least two evidenced data roles and connects them as ownership, lineage, transformation, or movement rather than listing data-related files.",
-    conceptTypes: ["data-owner", "data-state", "data-store", "data-entity", "data-transform", "data-sync", "migration"]
+    conceptTypes: semanticNodeTypes("data")
   },
   "cloud-infrastructure": {
     question: "How does source become a delivered or runnable system?",
     generation: "Connect repository-proven build/delivery automation, artifacts, deployables, hosting/runtime targets, managed resources, and external boundaries. Never claim live deployment state from declarations alone.",
     validation: "A useful result preserves at least two evidenced delivery roles and connects them into a build, delivery, hosting, or runtime chain.",
-    conceptTypes: ["delivery-automation", "build-artifact", "deployable", "hosting", "managed-resource", "external-boundary"]
+    conceptTypes: semanticNodeTypes("infrastructure")
   },
   "modules-components": {
     question: "Which implementation responsibilities collaborate to deliver the system?",
     generation: "Present a concise peer map of the most important modules and components, prioritizing entrypoints, central responsibilities, runtime boundaries, and observed collaborators. Do not reproduce the parent/child ownership hierarchy already shown by Codebase Structure.",
     validation: "A useful result explains collaboration between responsibilities, stays materially more selective than the exhaustive evidence hierarchy, and does not reuse the same top-level organization.",
-    conceptTypes: []
+    conceptTypes: semanticNodeTypes("code")
   },
   "dependency-health": {
     question: "Where can coupling make change risky?",

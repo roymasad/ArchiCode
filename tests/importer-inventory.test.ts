@@ -101,6 +101,32 @@ describe("importer content inventory", () => {
     expect(inventory.interactions.some((interaction) => interaction.file === "Console.c" && interaction.kind === "shared-write")).toBe(false);
   });
 
+  it("recognizes browser persistence and framework state without relying on storage filenames", async () => {
+    const root = await makeRepo({
+      "src/screensaver/config.ts": [
+        'const key = "virtuality:screensaver";',
+        'window.localStorage.setItem("virtuality:screensaver", JSON.stringify(config));',
+        'const raw = window.localStorage.getItem("virtuality:screensaver");'
+      ].join("\n"),
+      "src/ui/App.tsx": [
+        'const [settings, setSettings] = useState<SceneSettings>(defaults);',
+        'const [panelOpen, setPanelOpen] = useState(false);'
+      ].join("\n"),
+      "src/ui/Temporary.ts": 'sessionStorage.setItem("preview", value);'
+    });
+    const inventory = await buildContentInventory(root, await scanRepository(root));
+
+    expect(inventory.interactions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ file: "src/screensaver/config.ts", kind: "shared-write", target: "localStorage:virtuality:screensaver" }),
+      expect.objectContaining({ file: "src/screensaver/config.ts", kind: "shared-read", target: "localStorage:virtuality:screensaver" }),
+      expect.objectContaining({ file: "src/ui/App.tsx", kind: "application-state", target: "useState" }),
+      expect.objectContaining({ file: "src/ui/Temporary.ts", kind: "application-state", target: "sessionStorage:preview" })
+    ]));
+    expect(inventory.interactions.some((interaction) =>
+      interaction.file === "src/ui/Temporary.ts" && interaction.kind === "shared-write"
+    )).toBe(false);
+  });
+
   it("extracts named data entities and message channels as architecture evidence", async () => {
     const root = await makeRepo({
       "src/orders.ts": [

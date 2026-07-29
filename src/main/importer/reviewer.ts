@@ -29,6 +29,11 @@ import {
   perspectiveContractText
 } from "./perspectiveContracts";
 import { ARCHICODE_IMPORT_REVIEW_OUTPUT_SCHEMA } from "./structuredOutput";
+import {
+  isSemanticNodeType,
+  semanticLensIdForPerspective,
+  semanticRoleFamilies
+} from "./semanticRoles";
 
 const REVIEW_LEDGER_FILE = "import-review-latest.json";
 const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
@@ -620,14 +625,8 @@ function perspectiveAnomalies(flow: ReviewFlow, inventory?: ContentInventory): {
     }
   }
   if (kind === "data-persistence") {
-    const dataNodes = nodes.filter((node) => /^(data-owner|data-state|data-store|data-entity|data-transform|data-sync|migration)$/.test(node.type));
-    const roles = new Set(dataNodes.flatMap((node) => {
-      if (node.type === "data-owner") return ["owner"];
-      if (node.type === "data-store" || node.type === "data-state") return ["store"];
-      if (node.type === "data-entity") return ["entity"];
-      if (node.type === "data-transform") return ["transform"];
-      return ["movement"];
-    }));
+    const dataNodes = nodes.filter((node) => isSemanticNodeType("data", node.type));
+    const roles = semanticRoleFamilies("data", dataNodes.map((node) => node.type));
     const requiredRoles = nodes.length >= 6 ? 3 : 2;
     if (dataNodes.length / Math.max(1, nodes.length) < 0.6 || roles.size < requiredRoles) {
       priority += 70;
@@ -643,14 +642,9 @@ function perspectiveAnomalies(flow: ReviewFlow, inventory?: ContentInventory): {
     }
   }
   if (kind === "cloud-infrastructure") {
-    const infrastructureNodes = nodes.filter((node) => /^(delivery-automation|build-artifact|deployable|hosting|managed-resource|external-boundary)$/.test(node.type));
+    const infrastructureNodes = nodes.filter((node) => isSemanticNodeType("infrastructure", node.type));
     const deliveryEdges = flow.edges.filter((edge) => edge.evidence?.relationKinds.includes("delivery-flow"));
-    const roles = new Set(infrastructureNodes.flatMap((node) => {
-      if (node.type === "delivery-automation") return ["delivery"];
-      if (node.type === "build-artifact") return ["artifact"];
-      if (node.type === "external-boundary") return ["boundary"];
-      return ["runtime"];
-    }));
+    const roles = semanticRoleFamilies("infrastructure", infrastructureNodes.map((node) => node.type));
     const requiredRoles = nodes.length >= 6 ? 3 : 2;
     if (infrastructureNodes.length / Math.max(1, nodes.length) < 0.6 || roles.size < requiredRoles || (nodes.length >= 3 && !deliveryEdges.length)) {
       priority += 75;
@@ -1501,6 +1495,16 @@ export function validateReviewedOperations(
       if (original) for (const property of PROTECTED_PROPERTIES) {
         if (node.customProperties[property] !== original.customProperties[property]) throw new Error(`${flow.id}/${node.id} changed protected evidence property ${property}.`);
       }
+      const semanticLensId = semanticLensIdForPerspective(flow.perspective?.kind);
+      if (
+        semanticLensId
+        && node.id !== "node-project"
+        && original
+        && node.type !== original.type
+        && !isSemanticNodeType(semanticLensId, node.type)
+      ) {
+        throw new Error(`${flow.id}/${node.id} uses ${node.type}, which is not a canonical ${flow.perspective?.kind} role.`);
+      }
       for (const claim of node.implementationScope?.claims ?? []) {
         const normalized = normalizedRepoPath(claim.path);
         const knownDirectory = normalized === "." || (normalized !== null && [...knownPaths].some((knownPath) => knownPath === normalized || knownPath.startsWith(`${normalized}/`)));
@@ -2088,6 +2092,9 @@ export async function reviewArchitectureAtlasOperations(input: {
           const reason = validation.reason ?? "The proposed patch would regress a deterministic publication invariant.";
           recordRejectedBatch(attempt + 1, [reason]);
           appliedChanges = [];
+          validationErrors = [reason];
+          response = null;
+          continue;
         } else {
           const validatedOperations = validation?.operations ?? candidateOperations;
           try {
@@ -2107,6 +2114,9 @@ export async function reviewArchitectureAtlasOperations(input: {
               `Deterministic post-processing rejected the review patch: ${reason} The pre-review graph was preserved.`
             ]);
             appliedChanges = [];
+            validationErrors = [`Deterministic post-processing rejected the review patch: ${reason}`];
+            response = null;
+            continue;
           }
         }
         validationErrors = undefined;
@@ -2114,7 +2124,7 @@ export async function reviewArchitectureAtlasOperations(input: {
       } catch (error) {
         validationErrors = [error instanceof Error ? error.message : String(error)];
         recordRejectedBatch(attempt + 1, validationErrors);
-        const fingerprint = createHash("sha256").update(JSON.stringify(response.edits)).digest("hex");
+        const fingerprint = createHash("sha256").update(JSON.stringify(response?.edits ?? [])).digest("hex");
         if (rejectedFingerprints.has(fingerprint)) {
           validationErrors = [`Provider repeated an already rejected edit set. ${validationErrors[0]}`];
           response = null;

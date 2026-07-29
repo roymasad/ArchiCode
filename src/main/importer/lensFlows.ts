@@ -16,6 +16,12 @@ import {
   normalizeProjectionSemanticScope,
   normalizeSemanticLensClaim
 } from "./semanticTruth";
+import {
+  hasDirectedRolePath,
+  isSemanticNodeType,
+  semanticRoleFamilies,
+  type SemanticRoleFamily
+} from "./semanticRoles";
 import type { ArchitectureLensPlan, GraphProjection, ModuleCluster, ModuleGraph } from "./types";
 
 const TYPE_FALLBACK: Record<ArchitectureLensPlan["id"], string> = {
@@ -104,14 +110,14 @@ export function semanticType(plan: ArchitectureLensPlan, type: string, contextOn
     return "journey-step";
   }
   if (plan.id === "runtime") {
-    if (/^(runtime-step|external-boundary|data-contract|event)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("runtime", normalized)) return normalized;
     if (/external|boundary|platform|provider|terminal|operating-system|device/.test(normalized)) return "external-boundary";
     if (/contract|payload|protocol|interface/.test(normalized)) return "data-contract";
     if (/event|signal|message|channel|notification/.test(normalized)) return "event";
     return "runtime-step";
   }
   if (plan.id === "data") {
-    if (/^(data-owner|data-state|data-store|data-entity|data-transform|data-sync|migration)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("data", normalized)) return normalized;
     if (/migration|schema-change/.test(normalized)) return "migration";
     if (/sync|backup|replicat|transfer|movement|import|export/.test(normalized)) return "data-sync";
     if (/transform|project|derive|normaliz|validat|aggregate|mapping|mapper|projection/.test(normalized)) return "data-transform";
@@ -121,7 +127,7 @@ export function semanticType(plan: ArchitectureLensPlan, type: string, contextOn
     return "data-owner";
   }
   if (plan.id === "infrastructure") {
-    if (/^(delivery-automation|build-artifact|deployable|hosting|managed-resource|external-boundary)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("infrastructure", normalized)) return normalized;
     if (/artifact|package|image|bundle|build-output|release/.test(normalized)) return "build-artifact";
     if (/pipeline|workflow|ci-cd|automation|deploy-job|build-job/.test(normalized) || normalized === "build" || normalized === "deploy") return "delivery-automation";
     if (/external|boundary|third-party|provider|managed-service/.test(normalized)) return "external-boundary";
@@ -166,7 +172,7 @@ export function normalizedProviderLensNodeType(input: {
     return normalized;
   }
   if (input.lensId === "runtime") {
-    if (/^(runtime-step|external-boundary|data-contract|event)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("runtime", normalized)) return normalized;
     if (/external|boundary|platform|provider|terminal|operating-system|device|kernel|system-call|framework|daemon/.test(meaning)) return "external-boundary";
     if (/contract|payload|protocol|interface/.test(meaning)) return "data-contract";
     if (/event|signal|message|channel|notification/.test(meaning)) return "event";
@@ -174,7 +180,7 @@ export function normalizedProviderLensNodeType(input: {
     return normalized;
   }
   if (input.lensId === "data") {
-    if (/^(data-owner|data-state|data-store|data-entity|data-transform|data-sync|migration)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("data", normalized)) return normalized;
     if (/migration|schema-change/.test(meaning)) return "migration";
     if (/sync|backup|replicat|transfer|movement|import|export/.test(meaning)) return "data-sync";
     if (/transform|project|derive|normaliz|validat|aggregate|mapping|mapper|projection|parse|format/.test(meaning)) return "data-transform";
@@ -185,7 +191,7 @@ export function normalizedProviderLensNodeType(input: {
     return normalized;
   }
   if (input.lensId === "infrastructure") {
-    if (/^(delivery-automation|build-artifact|deployable|hosting|managed-resource|external-boundary)$/.test(normalized)) return normalized;
+    if (isSemanticNodeType("infrastructure", normalized)) return normalized;
     if (/pipeline|workflow|ci-cd|automation|deploy-job|build-job|build-tool|autotool|compile|test-tool/.test(meaning)) return "delivery-automation";
     if (/artifact|package|image|bundle|build-output|release|binary|executable/.test(meaning)) return "build-artifact";
     if (/external|boundary|third-party|provider|managed-service|kernel|operating-system|system-call|terminal|ncurses|framework|daemon|api/.test(meaning)) return "external-boundary";
@@ -235,39 +241,29 @@ function compiledLensIssues(plan: ArchitectureLensPlan, nodes: ArchicodeNode[], 
     if (ordered < 2) issues.push("the compiled journey lacks ordered trigger, step, decision, or outcome roles");
   }
   if (plan.id === "data") {
-    const roles = new Set(nodes.flatMap((node) => {
-      if (node.type === "data-owner") return ["owner"];
-      if (node.type === "data-entity") return ["entity"];
-      if (node.type === "data-store" || node.type === "data-state") return ["store"];
-      if (node.type === "data-transform") return ["transform"];
-      if (node.type === "data-sync" || node.type === "migration") return ["movement"];
-      return [];
-    }));
+    const roles = semanticRoleFamilies("data", nodes.map((node) => node.type));
     const requiredRoles = nodes.length >= 6 ? 3 : 2;
-    if (roles.size < requiredRoles) issues.push(`compiled data roles collapse to ${roles.size}/${requiredRoles} required owner/entity/store/transform/movement roles`);
+    if (roles.size < requiredRoles) issues.push(`compiled data roles collapse to ${roles.size}/${requiredRoles} required owner/entity/state/store/transform/movement roles`);
     if (nodes.length >= 4 && isolated > Math.max(1, Math.floor(nodes.length * 0.2))) issues.push(`${isolated}/${nodes.length} compiled data subjects are isolated`);
   }
   if (plan.id === "infrastructure") {
-    const roles = new Set(nodes.flatMap((node) => {
-      if (node.type === "delivery-automation") return ["delivery"];
-      if (node.type === "build-artifact") return ["artifact"];
-      if (node.type === "deployable" || node.type === "hosting" || node.type === "managed-resource") return ["runtime"];
-      if (node.type === "external-boundary") return ["boundary"];
-      return [];
-    }));
+    const roles = semanticRoleFamilies("infrastructure", nodes.map((node) => node.type));
     const requiredRoles = nodes.length >= 6 ? 3 : 2;
     if (roles.size < requiredRoles) issues.push(`compiled infrastructure roles collapse to ${roles.size}/${requiredRoles} required delivery/artifact/runtime/boundary roles`);
+    if (!hasDirectedRolePath({
+      lensId: "infrastructure",
+      nodes,
+      edges,
+      sourceFamilies: new Set<SemanticRoleFamily>(["delivery", "artifact"]),
+      targetFamilies: new Set<SemanticRoleFamily>(["runtime", "boundary"])
+    })) {
+      issues.push("compiled infrastructure has no directed delivery/artifact-to-runtime/boundary path");
+    }
     if (nodes.length >= 4 && isolated > Math.max(1, Math.floor(nodes.length * 0.2))) issues.push(`${isolated}/${nodes.length} compiled infrastructure subjects are isolated`);
   }
   if (plan.id === "runtime") {
-    const roles = new Set(nodes.flatMap((node) => {
-      if (node.type === "runtime-step") return ["step"];
-      if (node.type === "event") return ["event"];
-      if (node.type === "data-contract") return ["contract"];
-      if (node.type === "external-boundary") return ["boundary"];
-      return [];
-    }));
-    if (roles.size < 2) issues.push("compiled runtime roles do not distinguish execution, events, contracts, or external boundaries");
+    const roles = semanticRoleFamilies("runtime", nodes.map((node) => node.type));
+    if (!roles.size) issues.push("compiled runtime does not contain a canonical execution, event, contract, or boundary role");
   }
   if (plan.id === "code") {
     const collaborationEdges = edges.filter((edge) => edge.evidence?.relationKinds?.includes("collaboration")).length;

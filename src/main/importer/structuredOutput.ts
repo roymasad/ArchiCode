@@ -1,34 +1,15 @@
+import {
+  PROVIDER_SEMANTIC_LENS_IDS,
+  semanticNodeTypes,
+  type ProviderSemanticLensId
+} from "./semanticRoles";
+
 const stringArray = {
   type: "array",
   items: { type: "string" }
 };
 
-const lensNodeTypes = [
-  "capability",
-  "outcome",
-  "actor",
-  "trigger",
-  "journey-step",
-  "decision",
-  "runtime-step",
-  "external-boundary",
-  "data-contract",
-  "event",
-  "data-owner",
-  "data-state",
-  "data-store",
-  "data-entity",
-  "data-transform",
-  "data-sync",
-  "migration",
-  "delivery-automation",
-  "build-artifact",
-  "deployable",
-  "hosting",
-  "managed-resource",
-  "module",
-  "component"
-];
+const lensNodeTypes = [...new Set(PROVIDER_SEMANTIC_LENS_IDS.flatMap((id) => semanticNodeTypes(id)))];
 
 const visual = {
   type: "object",
@@ -112,16 +93,19 @@ const lensPlan = {
   additionalProperties: false
 };
 
-type StructuredLensId = "functional" | "user-journey" | "runtime" | "data" | "infrastructure" | "code";
-
-const lensRoles: Record<StructuredLensId, string[]> = {
-  functional: ["capability", "outcome"],
-  "user-journey": ["actor", "trigger", "journey-step", "decision", "outcome"],
-  runtime: ["runtime-step", "external-boundary", "data-contract", "event"],
-  data: ["data-owner", "data-state", "data-store", "data-entity", "data-transform", "data-sync", "migration"],
-  infrastructure: ["delivery-automation", "build-artifact", "deployable", "hosting", "managed-resource", "external-boundary"],
-  code: ["module", "component"]
-};
+function omittedLensDecision(ids: ProviderSemanticLensId[]): Record<string, unknown> {
+  return {
+    type: "object",
+    properties: {
+      id: { type: "string", enum: ids },
+      status: { type: "string", enum: ["not-applicable", "uncertain"] },
+      reason: { type: "string" },
+      evidenceMembers: stringArray
+    },
+    required: ["id", "status", "reason", "evidenceMembers"],
+    additionalProperties: false
+  };
+}
 
 function typedLensNode(types: string[]): Record<string, unknown> {
   return {
@@ -133,10 +117,10 @@ function typedLensNode(types: string[]): Record<string, unknown> {
   };
 }
 
-function focusedLensPlan(id: StructuredLensId): Record<string, unknown> {
+function focusedLensPlan(id: ProviderSemanticLensId): Record<string, unknown> {
   const nodeArray: Record<string, unknown> = {
     type: "array",
-    items: typedLensNode(lensRoles[id]),
+    items: typedLensNode([...semanticNodeTypes(id)]),
     minItems: 2,
     maxItems: 16
   };
@@ -152,7 +136,7 @@ function focusedLensPlan(id: StructuredLensId): Record<string, unknown> {
   } else if (id === "runtime") {
     nodeArray.prefixItems = [
       typedLensNode(["runtime-step"]),
-      typedLensNode(["external-boundary", "data-contract", "event"])
+      typedLensNode([...semanticNodeTypes("runtime")])
     ];
   }
   return {
@@ -174,7 +158,17 @@ function focusedLensPlan(id: StructuredLensId): Record<string, unknown> {
  * replace requested lenses with healthy or duplicate perspectives. The
  * user-journey and runtime tuples also encode their minimum semantic roles.
  */
-export function architectureLensOutputSchema(requestedLensIds: StructuredLensId[]): Record<string, unknown> {
+export function architectureLensOutputSchema(requestedLensIds: ProviderSemanticLensId[]): Record<string, unknown> {
+  const requestedPlans = requestedLensIds.map(focusedLensPlan);
+  const requestedPlan = requestedLensIds.length === 1
+    ? requestedPlans[0]
+    : {
+        ...lensPlan,
+        properties: {
+          ...lensPlan.properties,
+          id: { type: "string", enum: requestedLensIds }
+        }
+      };
   return {
     type: "object",
     properties: {
@@ -183,13 +177,18 @@ export function architectureLensOutputSchema(requestedLensIds: StructuredLensId[
         properties: {
           lenses: {
             type: "array",
-            items: lensPlan,
-            prefixItems: requestedLensIds.map(focusedLensPlan),
-            minItems: requestedLensIds.length,
+            items: requestedPlan,
+            minItems: 0,
+            maxItems: requestedLensIds.length
+          },
+          omittedLenses: {
+            type: "array",
+            items: omittedLensDecision(requestedLensIds),
+            minItems: 0,
             maxItems: requestedLensIds.length
           }
         },
-        required: ["lenses"],
+        required: ["lenses", "omittedLenses"],
         additionalProperties: false
       }
     },
@@ -203,6 +202,11 @@ const importProperties = {
   projectNode,
   architecture: { type: "array", items: architectureNode },
   lenses: { type: "array", items: lensPlan },
+  omittedLenses: {
+    type: "array",
+    items: omittedLensDecision([...PROVIDER_SEMANTIC_LENS_IDS]),
+    maxItems: PROVIDER_SEMANTIC_LENS_IDS.length
+  },
   edgeLabels: { type: "array", items: directionalEdge },
   subflowNames: stringArray,
   summary: { type: "string" }
@@ -219,7 +223,7 @@ export const ARCHICODE_IMPORT_OUTPUT_SCHEMA: Record<string, unknown> = {
     archicodeImport: {
       type: "object",
       properties: importProperties,
-      required: ["analysis", "projectNode", "architecture", "lenses", "edgeLabels", "summary"],
+      required: ["analysis", "projectNode", "architecture", "lenses", "omittedLenses", "edgeLabels", "summary"],
       additionalProperties: false
     }
   },
@@ -228,12 +232,7 @@ export const ARCHICODE_IMPORT_OUTPUT_SCHEMA: Record<string, unknown> = {
 };
 
 export const ARCHICODE_LENS_OUTPUT_SCHEMA: Record<string, unknown> = architectureLensOutputSchema([
-  "functional",
-  "user-journey",
-  "runtime",
-  "data",
-  "infrastructure",
-  "code"
+  ...PROVIDER_SEMANTIC_LENS_IDS
 ]);
 
 export const ARCHICODE_HIERARCHY_OUTPUT_SCHEMA: Record<string, unknown> = {

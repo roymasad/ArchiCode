@@ -12,6 +12,7 @@ import { applyAnnotationMerges, emitImportOperations, prepareModuleGraphForEmiss
 import { withArchitectureFindings } from "./architectureEvidence";
 import { compileLensPlan, type LensCompilationDiagnostics } from "./lensFlows";
 import { normalizeProjectionSemanticScope } from "./semanticTruth";
+import { DETERMINISTIC_SEMANTIC_FALLBACK_LIMITATION } from "./semanticRoles";
 import type { ArchitectureLensPlan, GraphProjection, ImportAnnotations, ModuleCluster, ModuleEdge, ModuleGraph } from "./types";
 
 const PERSPECTIVE_KIND: Record<GraphProjection["id"], ArchitecturePerspectiveKind> = {
@@ -608,11 +609,19 @@ export function emitArchitectureAtlasOperations(input: {
   const semanticLensIds = new Set<ArchitectureLensPlan["id"]>(["functional", "user-journey", "runtime", "data", "infrastructure", "code"]);
   const repairAttempted = new Set(input.repairAttemptedLensIds ?? []);
   for (const projection of merged.graph.projections ?? []) {
+    if (projection.applicability && projection.applicability.status !== "applicable") {
+      omittedPerspectives.push({
+        id: projection.id,
+        title: projection.title,
+        reason: `${projection.title} was omitted: ${projection.applicability.reason} No substitute graph was generated.`
+      });
+      continue;
+    }
     if (!projection.clusterIds.length) {
       omittedPerspectives.push({
         id: projection.id,
         title: projection.title,
-        reason: `${projection.title} was not generated because repository analysis found no verified subjects for it. No substitute graph was generated.`
+        reason: `${projection.title} was omitted because repository analysis found no verified subjects for it. No substitute graph was generated.`
       });
       continue;
     }
@@ -672,6 +681,18 @@ export function emitArchitectureAtlasOperations(input: {
     const compilationFailure = lensDiagnostic?.publicationBlocked
       ? `Provider-authored ${effectiveProjection.title} could not be compiled safely (${lensDiagnostic.issues.join("; ")}). This flow is not eligible for publication.`
       : undefined;
+    const deterministicSemanticFallback = semanticLensId && !plan && !input.expectLensPlans && baseFlow.perspective
+      ? flowSchema.parse({
+          ...baseFlow,
+          perspective: {
+            ...baseFlow.perspective,
+            limitations: [...new Set([
+              ...baseFlow.perspective.limitations,
+              DETERMINISTIC_SEMANTIC_FALLBACK_LIMITATION
+            ])]
+          }
+        })
+      : baseFlow;
     // This technical projection is only an in-memory compilation scaffold.
     // The caller retries full-quality generation and aborts before graph writes
     // whenever the diagnostic remains marked as failed.
@@ -681,7 +702,7 @@ export function emitArchitectureAtlasOperations(input: {
         ...baseFlow.perspective,
         limitations: [...new Set([...baseFlow.perspective.limitations, compilationFailure])]
       }
-    }) : baseFlow);
+    }) : deterministicSemanticFallback);
     const emittedFlow = augmentFlowWithArchitectureEvidence({
       flow: selectedFlow,
       projection: effectiveProjection,

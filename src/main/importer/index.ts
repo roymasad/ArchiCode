@@ -20,6 +20,7 @@ import { reviewArchitectureAtlasOperations, validateReviewedOperations, type Imp
 import { projectStatePath, writeJson } from "../storage/persistence";
 import { createImportSourceReader } from "./sourceCache";
 import { assertHumanFlowQuality, compareHumanFlowBlockingQuality, enforceFinalImportQuality, evaluateHumanFlowQuality } from "./finalQuality";
+import { semanticLensIdForPerspective } from "./semanticRoles";
 import {
   checkpointReached,
   IMPORTER_VERSION,
@@ -51,7 +52,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   const importStartedAt = new Date(importStartedAtMs).toISOString();
   const importRunId = `import-${importStartedAt.replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 8)}`;
   const deadlineMs = input.deadlineMs;
-  const shouldCancel = input.shouldCancel ?? (() => false);
+  const shouldCancel = (): boolean => Boolean(input.signal?.aborted || input.shouldCancel?.());
   const assertNotCancelled = (): void => {
     if (shouldCancel()) throw new CodebaseImportCancelledError();
   };
@@ -304,6 +305,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
   let callArchitectureProvider: CodebaseImportInput["callProvider"];
   if (input.callProvider) {
     callArchitectureProvider = async (prompt, options) => {
+      assertNotCancelled();
       const sequence = ++architectureProviderSequence;
       const purpose = prompt.includes("archicodeCompiledLensRepair")
         ? "lens-repair" as const
@@ -316,8 +318,15 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
           : "architecture-generation" as const;
       const startedAtMs = Date.now();
       const startedAt = new Date(startedAtMs).toISOString();
+      const controller = new AbortController();
+      const sourceSignals = [input.signal, options?.signal].filter((signal): signal is AbortSignal => Boolean(signal));
+      const abort = (): void => controller.abort();
+      for (const signal of sourceSignals) {
+        if (signal.aborted) controller.abort();
+        else signal.addEventListener("abort", abort, { once: true });
+      }
       try {
-        const response = await input.callProvider!(prompt, options);
+        const response = await input.callProvider!(prompt, { ...options, signal: controller.signal });
         if (!response.trim()) throw new Error("Provider returned an empty response.");
         const completedAtMs = Date.now();
         const preview = providerResponsePreview(response);
@@ -349,7 +358,10 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
           promptChars: prompt.length,
           stableContextChars: options?.stableContext?.length ?? 0
         });
+        if (shouldCancel()) throw new CodebaseImportCancelledError();
         throw error;
+      } finally {
+        for (const signal of sourceSignals) signal.removeEventListener("abort", abort);
       }
     };
   }
@@ -571,10 +583,10 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
     });
     failedCompiledLenses = atlas.lensDiagnostics.filter((diagnostic) => diagnostic.publicationBlocked);
     if (failedCompiledLenses.length) {
-      throw new Error(`Architecture lens compilation failed after one focused content correction. ${[
+      throw new Error(`Applicable architecture lens compilation failed after one focused content correction. ${[
         ...failures,
         ...failedCompiledLenses.map((diagnostic) => `${diagnostic.lensId}: ${diagnostic.issues.join("; ")}`)
-      ].join(" ")}`);
+      ].join(" ")} The repository still marks these lenses applicable, so they were not silently omitted.`);
     }
   }
   lensCompilation = atlas.lensDiagnostics;
@@ -591,8 +603,21 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
         .filter((issue) => issue.flowId === flowId)
         .map((issue) => issue.message)
     }));
-  // The generated atlas must already be internally sound. Reviewer retries are for
-  // proposed improvements, never for repairing an invalid starting graph.
+  const requiredRepairFlowIds = new Set(requiredFlowIssues.map((item) => item.flowId));
+  const applicableSemanticLensIds = new Set(
+    (finalGraph.projections ?? [])
+      .filter((projection) => projection.applicability?.status === "applicable")
+      .map((projection) => projection.id)
+  );
+  const applicableSemanticFlowIds = new Set(
+    operations.flatMap((operation) => {
+      if (operation.kind !== "create-flow") return [];
+      const lensId = semanticLensIdForPerspective(operation.flow.perspective?.kind);
+      return lensId && applicableSemanticLensIds.has(lensId) ? [operation.flow.id] : [];
+    })
+  );
+  // Structural identity must already be sound. Perspective quality blockers are
+  // routed as required reviewer repairs and must be resolved before acceptance.
   validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
   if (!hasReached("review-ready")) await persistCheckpoint("review-ready", atlas);
   let review: ImportReviewLedger | undefined;
@@ -632,34 +657,91 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
                   : `The required review patch introduced a new blocking issue: ${reasons}. The existing failing flow was preserved without misrepresenting it as publishable.`
               };
             }
+            if (requiredRepairFlowIds.has(context.flowId) && comparison.candidate.length) {
+              return {
+                operations: semanticallyHardened,
+                acceptPatch: false,
+                reason: `The required repair did not resolve this flow's publication blockers: ${comparison.candidate.map((issue) => issue.message).join("; ")}`
+              };
+            }
           }
           return { operations: candidateQuality.operations };
         }
       });
-      if (reviewed.ledger.status !== "complete") {
-        const failedPartitions = reviewed.ledger.unitResults
-          .filter((unit) => unit.unresolved.some((item) => /could not produce a valid safe patch/i.test(item)))
-          .slice(-3)
-          .map((unit) => `${unit.flowId}: ${unit.unresolved.at(-1)}`)
-          .filter((item): item is string => Boolean(item));
-        throw new Error(
-          `Selected architecture review did not complete safely (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} partitions).`
-          + (failedPartitions.length ? ` ${failedPartitions.join(" ")}` : "")
-        );
-      }
       operations = reviewed.operations;
       review = reviewed.ledger;
+      if (reviewed.ledger.status !== "complete") {
+        const failedUnits = reviewed.ledger.unitResults
+          .filter((unit) => unit.unresolved.some((item) => /could not produce a valid safe patch/i.test(item)));
+        const requiredApplicableRepairFailed = failedUnits.some((unit) =>
+          requiredRepairFlowIds.has(unit.flowId)
+          && (unit.flowId === input.flowId || applicableSemanticFlowIds.has(unit.flowId))
+        );
+        if (requiredApplicableRepairFailed) {
+          const failures = failedUnits
+            .filter((unit) => requiredRepairFlowIds.has(unit.flowId))
+            .slice(-3)
+            .map((unit) => `${unit.flowId}: ${unit.unresolved.at(-1)}`)
+            .filter((item): item is string => Boolean(item));
+          throw new Error(
+            `An applicable architecture flow still failed its required review (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} partitions).`
+            + (failures.length ? ` ${failures.join(" ")}` : "")
+            + " The flow was retained as applicable; resume can retry it instead of publishing an incomplete atlas."
+          );
+        }
+        degraded.push(
+          `Architecture review completed partially (${reviewed.ledger.reviewedUnits}/${reviewed.ledger.totalUnits} selected partitions). `
+          + "Safe accepted edits were retained; unresolved optional perspective repairs are omitted at publication."
+        );
+      }
     } catch (error) {
       if (error instanceof CodebaseImportCancelledError || shouldCancel()) throw new CodebaseImportCancelledError();
       throw new Error(`Agentic architecture review failed. ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   validateReviewedOperations(operations, operations, input.flowId, new Set(scan.files.map((file) => file.relPath)));
+  const publicationOmissions: string[] = [];
+  const remainingBlockingIssues = evaluateHumanFlowQuality(operations).filter((issue) => issue.severity === "blocking");
+  const optionalBlockingFlowIds = new Set(
+    remainingBlockingIssues
+      .map((issue) => issue.flowId)
+      .filter((flowId) => flowId !== input.flowId && !applicableSemanticFlowIds.has(flowId))
+  );
+  if (optionalBlockingFlowIds.size) {
+    for (const flowId of optionalBlockingFlowIds) {
+      const reasons = remainingBlockingIssues
+        .filter((issue) => issue.flowId === flowId)
+        .map((issue) => issue.message);
+      publicationOmissions.push(
+        `Optional perspective ${flowId} was omitted after bounded generation and review because it remained unpublishable: ${reasons.join("; ")}`
+      );
+    }
+    operations = operations.filter((operation) =>
+      operation.kind !== "create-flow" || !optionalBlockingFlowIds.has(operation.flow.id)
+    );
+    atlas = {
+      ...atlas,
+      flowIds: atlas.flowIds.filter((flowId) => !optionalBlockingFlowIds.has(flowId)),
+      perspectiveFlowIds: atlas.perspectiveFlowIds.filter((flowId) => !optionalBlockingFlowIds.has(flowId))
+    };
+    degraded.push(...publicationOmissions);
+  }
+  const applicableBlockingIssues = remainingBlockingIssues.filter((issue) =>
+    applicableSemanticFlowIds.has(issue.flowId)
+  );
+  if (applicableBlockingIssues.length) {
+    throw new Error(
+      `Applicable architecture perspectives remain unpublishable after bounded repair. ${
+        applicableBlockingIssues.map((issue) => `${issue.flowName}: ${issue.message}`).join(" ")
+      } The perspectives were not omitted; resume can retry their repair.`
+    );
+  }
   assertHumanFlowQuality(operations);
   const safeguards = [
     ...semanticTruthSafeguardsForOperations(operations),
     ...preReviewQuality.safeguards,
-    ...(atlas.omittedPerspectives ?? []).map((perspective) => perspective.reason)
+    ...(atlas.omittedPerspectives ?? []).map((perspective) => perspective.reason),
+    ...publicationOmissions
   ];
   if (input.persistKnowledgeSnapshot) {
     const evidenceWrite = rememberGraphEvidenceForFlows(
