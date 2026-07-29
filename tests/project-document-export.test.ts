@@ -44,6 +44,10 @@ describe("project document export", () => {
     expect(html).toContain("Node index");
     expect(html).toContain('<table class="node-index-table">');
     expect(html).not.toContain("columns: 2 340px");
+    expect(html).toContain("@media screen and (max-width: 760px)");
+    expect(html).toContain('role="region" aria-label="Scrollable diagram:');
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain(".node-index-table td:empty { display: none; }");
     expect(html).toContain(`${seed.flow.nodes.length} nodes`);
     expect(html).toContain(`<code>${graphVersion}</code>`);
     expect(html).toContain("<strong>ArchiCode v0.3.8</strong>");
@@ -106,7 +110,7 @@ describe("project document export", () => {
     });
 
     const html = createProjectExportHtml(bundle, [flow.id], "0.3.8");
-    const diagrams = html.match(/<div class="diagram">[\s\S]*?<\/svg><\/div>/g) ?? [];
+    const diagrams = html.match(/<div class="diagram"[^>]*>[\s\S]*?<\/svg><\/div>/g) ?? [];
 
     expect(diagrams).toHaveLength(2);
     expect(diagrams[0]).toContain("Root canvas node");

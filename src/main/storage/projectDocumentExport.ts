@@ -388,7 +388,7 @@ function flowDiagram(flow: Flow, edgePathStyle: EdgePathStyle = "current"): stri
     return `<g class="node">${nodeShapeMarkup(node, background)}${svgText([meta.toUpperCase()], textX, node.position.y + 22, { className: "node-meta", fill: foreground, textAnchor })}${svgText(titleLines, textX, node.position.y + 50, { className: "node-title", lineHeight: 22, fill: foreground, textAnchor })}${svgText(descriptionLines, textX, node.position.y + 98, { className: "node-description", lineHeight: 18, fill: foreground, textAnchor })}</g>`;
   }).join("");
 
-  return `<div class="diagram"><svg role="img" aria-label="${escapeHtml(flow.name)} diagram" viewBox="${viewBox.join(" ")}" preserveAspectRatio="xMidYMid meet"><defs>${markerDefinitions}</defs>${groups}${edges}${edgeLabels.join("")}${nodes}</svg></div>`;
+  return `<div class="diagram" role="region" aria-label="Scrollable diagram: ${escapeHtml(flow.name)}" tabindex="0"><svg role="img" aria-label="${escapeHtml(flow.name)} diagram" viewBox="${viewBox.join(" ")}" preserveAspectRatio="xMidYMid meet"><defs>${markerDefinitions}</defs>${groups}${edges}${edgeLabels.join("")}${nodes}</svg></div>`;
 }
 
 function exportAnchorId(flow: Flow, section: "diagram" | "explainers"): string {
@@ -563,6 +563,52 @@ export function createProjectExportHtml(bundle: ProjectBundle, flowIds: string[]
     .node-detail ul { margin: 8px 0 0; padding-left: 18px; }
     .metadata { margin: 4px 0 8px !important; color: #667085; }
     .archicode-attribution { width: min(1180px, calc(100% - 40px)); margin: 0 auto 18px; color: #7a8495; font-size: 10px; line-height: 1; text-align: right; }
+    @media screen and (max-width: 760px) {
+      :root { background: white; }
+      html, body { max-width: 100%; overflow-x: hidden; }
+      .cover, .contents, main, .archicode-attribution { width: 100%; margin-right: 0; margin-left: 0; }
+      .cover { min-height: 0; margin-top: 0; margin-bottom: 0; padding: 28px 20px 24px; border-radius: 0; box-shadow: none; }
+      .cover-brand { flex-wrap: wrap; gap: 12px; }
+      .cover-body { padding: 42px 0 32px; }
+      .cover h1 { font-size: clamp(32px, 11vw, 44px); overflow-wrap: anywhere; }
+      .cover-lede { margin-top: 14px; font-size: 16px; }
+      .cover-panels { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 26px; }
+      .cover-panel { min-width: 0; padding: 17px; }
+      .cover-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cover-stat { min-width: 0; padding-left: 10px; }
+      .cover-stat strong { font-size: 21px; }
+      .cover-stat span { overflow-wrap: anywhere; font-size: 8px; }
+      .cover-meta { grid-template-columns: minmax(0, 1fr); gap: 13px; padding-top: 18px; }
+      .contents { min-height: 0; margin-top: 0; margin-bottom: 0; padding: 30px 20px; border-right: 0; border-left: 0; border-radius: 0; box-shadow: none; }
+      .contents h1 { margin-bottom: 18px; font-size: 28px; }
+      .contents ol { grid-template-columns: minmax(0, 1fr); }
+      .contents li, .contents li.is-detail { grid-template-columns: 30px minmax(0, 1fr); padding: 14px 0; }
+      .contents li.is-detail { padding-left: 0; }
+      .contents-title { font-size: 16px; line-height: 1.3; }
+      .contents-context { overflow: visible; white-space: normal; }
+      .contents-links { gap: 6px 12px; font-size: 11px; line-height: 1.4; }
+      .contents-links a { padding: 3px 0; }
+      main { margin-top: 0; margin-bottom: 0; }
+      .flow { margin: 0; padding: 28px 16px 20px; overflow: hidden; border-right: 0; border-left: 0; border-radius: 0; box-shadow: none; }
+      .flow-header { flex-direction: column; align-items: flex-start; gap: 9px; }
+      .flow h1 { font-size: 23px; line-height: 1.18; overflow-wrap: anywhere; }
+      .flow-description { font-size: 14px; line-height: 1.45; }
+      .flow-stats { white-space: normal; }
+      .diagram { height: min(72vh, 620px); min-height: 420px; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y pinch-zoom; -webkit-overflow-scrolling: touch; }
+      .diagram:focus-visible { outline: 3px solid #6750d8; outline-offset: 3px; }
+      .diagram svg { width: max(900px, 100%); max-width: none; height: auto; min-height: 100%; }
+      .node-index { margin: 0; padding: 28px 16px 18px; }
+      .node-index > h2 { margin-bottom: 14px; font-size: 22px; line-height: 1.22; overflow-wrap: anywhere; }
+      .node-index-table, .node-index-table tbody, .node-index-table tr, .node-index-table td { display: block; width: 100%; }
+      .node-index-table { border-spacing: 0; }
+      .node-index-table tr { margin: 0; }
+      .node-index-table td, .node-index-table td:first-child, .node-index-table td:last-child { padding: 0 0 12px; }
+      .node-index-table td:empty { display: none; }
+      .node-detail { padding: 17px; }
+      .node-detail h3 { font-size: 17px; line-height: 1.3; }
+      .node-detail p, .node-detail li { font-size: 14px; line-height: 1.55; }
+      .archicode-attribution { padding: 18px 16px; text-align: left; }
+    }
     @media print {
       @page { size: A4 landscape; margin: 10mm 10mm 15mm; }
       * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
