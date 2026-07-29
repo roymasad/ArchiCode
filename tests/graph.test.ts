@@ -4,7 +4,7 @@ import { flowSchema } from "../src/shared/schema";
 import flowFixture from "../fixtures/sample-project/.archicode/flows/flow-main.json";
 
 describe("graph authoring helpers", () => {
-  it("pins the evidence flow while sorting other top-level flows alphabetically", () => {
+  it("pins the evidence flow while sorting same-value top-level flows alphabetically", () => {
     const base = flowSchema.parse(flowFixture);
     const flows = [
       { ...base, id: "flow-z", name: "Zebra", ignored: false },
@@ -14,6 +14,34 @@ describe("graph authoring helpers", () => {
     ].sort(compareTopLevelFlows);
 
     expect(flows.map((flow) => flow.id)).toEqual(["flow-evidence", "flow-a", "flow-z", "flow-ignored"]);
+  });
+
+  it("sorts architecture perspectives by narrative value", () => {
+    const base = flowSchema.parse(flowFixture);
+    const perspective = (kind: NonNullable<typeof base.perspective>["kind"]) => ({
+      kind,
+      source: "codebase-importer" as const,
+      generated: true,
+      question: `Question for ${kind}`,
+      confidence: "medium" as const,
+      evidenceBasis: [],
+      limitations: []
+    });
+    const flows = [
+      { ...base, id: "flow-cloud", name: "Cloud", perspective: perspective("cloud-infrastructure") },
+      { ...base, id: "flow-system", name: "System", perspective: perspective("system-context") },
+      { ...base, id: "flow-journey", name: "Journey", perspective: perspective("user-journeys") },
+      { ...base, id: "flow-runtime", name: "Runtime", perspective: perspective("runtime-integrations") },
+      { ...base, id: "flow-evidence", name: "Structure", evidenceBackbone: true }
+    ].sort(compareTopLevelFlows);
+
+    expect(flows.map((flow) => flow.id)).toEqual([
+      "flow-evidence",
+      "flow-journey",
+      "flow-system",
+      "flow-runtime",
+      "flow-cloud"
+    ]);
   });
 
   it("protects the evidence suffix while leaving its descriptive name editable", () => {

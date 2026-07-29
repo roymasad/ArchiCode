@@ -20,11 +20,38 @@ export function normalizeEvidenceFlow(flow: Flow): Flow {
   return { ...flow, name: flowDisplayName(flow), evidenceBackbone: true };
 }
 
+/**
+ * Stable narrative order for architecture lenses. Reports and navigation should
+ * lead with the canonical evidence map, then move from user behavior and system
+ * boundaries toward increasingly implementation-specific or diagnostic views.
+ */
+const perspectiveValueOrder: Partial<Record<NonNullable<Flow["perspective"]>["kind"], number>> = {
+  "user-journeys": 1,
+  "system-context": 2,
+  "product-capabilities": 3,
+  "runtime-integrations": 4,
+  "execution-traces": 5,
+  "modules-components": 6,
+  "data-persistence": 7,
+  "cloud-infrastructure": 8,
+  "dependency-health": 9,
+  "analysis-notes": 10,
+  custom: 11
+};
+
+export function topLevelFlowValue(flow: Pick<Flow, "name" | "perspective" | "evidenceBackbone">): number {
+  if (isEvidenceFlow(flow)) return 0;
+  if (flow.perspective) return perspectiveValueOrder[flow.perspective.kind] ?? 11;
+  return 11;
+}
+
 export function compareTopLevelFlows(left: Flow, right: Flow): number {
   const evidenceOrder = Number(isEvidenceFlow(right)) - Number(isEvidenceFlow(left));
   if (evidenceOrder) return evidenceOrder;
   const ignoredOrder = Number(left.ignored) - Number(right.ignored);
   if (ignoredOrder) return ignoredOrder;
+  const valueOrder = topLevelFlowValue(left) - topLevelFlowValue(right);
+  if (valueOrder) return valueOrder;
   return flowDisplayName(left).localeCompare(flowDisplayName(right), undefined, { sensitivity: "base", numeric: true })
     || left.id.localeCompare(right.id);
 }

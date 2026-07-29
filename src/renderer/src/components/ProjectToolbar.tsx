@@ -49,7 +49,7 @@ import { useShallow } from "zustand/react/shallow";
 import { codexRealtimeModels, codexRealtimeV2Voices, defaultAtlasRealtimeVoice, defaultCodexRealtimeModel, defaultCodexRealtimeV2Voice, defaultPhaseModelPolicies, defaultSubagentModelPolicies, runTargetProfileSchema, type CodeIdeApplication, type CodeIdeSettings, type CodexRealtimeModel, type CodexRealtimeVoice, type DebugIncident, type LlmPhase, type PhaseModelPolicy, type ProjectSettings, type RunEffort, type RunScope, type RuntimeService, type SpeechSettings, type SubagentModelProfile, type TtsSettings, type VoiceSettings } from "@shared/schema";
 import { gaiaAgent, pandoraAgent } from "@shared/agentIdentities";
 import { deriveContextBudgetPlan } from "@shared/contextBudget";
-import { isSubflowIgnored } from "@shared/graph";
+import { compareTopLevelFlows, isSubflowIgnored } from "@shared/graph";
 import { providerHasCompletedCapabilityCheck, providerImageInputSupportStatus, providerModelOutputTokenLimit } from "@shared/providerCapabilities";
 import { researchPersonalities, type GlobalResearchPersonality, type GlobalResearchVerbosity } from "@shared/researchPersonality";
 import { runtimeInsight } from "@shared/runtimeInsights";
@@ -2659,7 +2659,7 @@ export function ProjectToolbar({
               </div>
             </div>
             <div className="project-export-flow-list">
-              {bundle?.flows.map((flow) => {
+              {bundle?.flows.slice().sort(compareTopLevelFlows).map((flow) => {
                 const selected = selectedExportFlowIds.includes(flow.id);
                 return (
                   <label className={`project-export-flow${selected ? " is-selected" : ""}`} key={flow.id}>
