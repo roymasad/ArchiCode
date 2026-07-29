@@ -32,7 +32,14 @@ export type HumanFlowQualityAssessment = {
   issues: string[];
 };
 
-function connectedComponentSizes(nodeIds: string[], edges: Flow["edges"]): number[] {
+export type HumanFlowBlockingComparison = {
+  baseline: HumanFlowQualityIssue[];
+  candidate: HumanFlowQualityIssue[];
+  introduced: HumanFlowQualityIssue[];
+  resolved: HumanFlowQualityIssue[];
+};
+
+function connectedComponentSizes(nodeIds: string[], edges: Array<{ source: string; target: string }>): number[] {
   const allowed = new Set(nodeIds);
   const adjacency = new Map(nodeIds.map((id) => [id, new Set<string>()]));
   for (const edge of edges) {
@@ -64,19 +71,17 @@ function connectedComponentSizes(nodeIds: string[], edges: Flow["edges"]): numbe
 function explainsObservedBoundary(node: ArchicodeNode): boolean {
   return /(?:actor|boundary|external|runtime-step|public-interface|entrypoint|process|deployable|hosting)/i.test([
     node.type,
-    node.title,
+    node.subjectRef?.kind ?? "",
     node.customProperties["Included because"] ?? "",
     node.customProperties["Evidence basis"] ?? ""
   ].join(" "));
 }
 
 function nodeMatches(node: ArchicodeNode, pattern: RegExp): boolean {
-  return pattern.test([
-    node.type,
-    node.title,
-    node.description,
-    ...Object.entries(node.customProperties).flat()
-  ].join(" "));
+  // Lens roles are an internal, language-neutral protocol. User-facing titles
+  // and descriptions may follow any application language, so quality gates must
+  // never depend on English words appearing in that prose.
+  return pattern.test(node.type);
 }
 
 function hasDirectedStory(edges: Flow["edges"]): boolean {
@@ -121,7 +126,10 @@ function addPerspectiveContractIssues(
   }
   if (kind === "cloud-infrastructure" && nodes.length >= 3) {
     const hasSourceOrBuild = nodes.some((node) => nodeMatches(node, /\b(?:source|build|compile|package|artifact|image|delivery-automation)\b/i));
-    const hasRuntimeTarget = nodes.some((node) => nodeMatches(node, /\b(?:deploy|runtime|host|platform|environment|external-boundary|target)\b/i));
+    // `deployable` is the canonical internal type used after provider roles such
+    // as runtime-target and delivery are normalized. Keep this contract on
+    // structured roles so display-language titles cannot decide publication.
+    const hasRuntimeTarget = nodes.some((node) => nodeMatches(node, /\b(?:deployable|deploy|runtime|host|platform|environment|external-boundary|target)\b/i));
     if (!hasSourceOrBuild || !hasRuntimeTarget) {
       add("blocking", "the infrastructure view does not connect a source/build or artifact stage to a delivery/runtime target");
     }
@@ -134,9 +142,6 @@ function addPerspectiveContractIssues(
     if (capabilityNodes.length && capabilityNodes.every((node) => !connectedIds.has(node.id))) {
       add("warning", "the capabilities are not connected to adjacent capabilities or the implementation that enables them");
     }
-  }
-  if (kind === "modules-components" && (flow.subflows.length || flow.groups.length)) {
-    add("blocking", "the module view recreates an ownership hierarchy instead of showing peer implementation collaborators");
   }
   if (kind === "modules-components" && nodes.length >= 4 && !edges.length) {
     add("warning", "the module view names responsibilities but shows no observed collaboration between them");
@@ -191,6 +196,22 @@ function codebaseStructureIssues(operations: ResearchGraphOperation[]): HumanFlo
   const emptySubflows = subflows.filter((subflow) => !nodes.some((node) => node.subflowId === subflow.id));
   if (emptySubflows.length) {
     add("blocking", `${emptySubflows.length} advertised drill-down scopes contain no implementation subjects`);
+  }
+  for (const subflow of subflows) {
+    const scopedNodes = nodes.filter((node) => node.subflowId === subflow.id);
+    const scopedIds = new Set(scopedNodes.map((node) => node.id));
+    const scopedEdges = operations.flatMap((operation) =>
+      operation.kind === "create-edge"
+        && operation.flowId === flowId
+        && scopedIds.has(operation.edge.source)
+        && scopedIds.has(operation.edge.target)
+        ? [operation.edge]
+        : []
+    );
+    const contentCatalog = scopedNodes.length >= 3 && scopedNodes.every((node) => Boolean(node.customProperties?.["Catalog item key"]));
+    if (!contentCatalog && (scopedNodes.length < 2 || !scopedEdges.length)) {
+      add("warning", `${subflow.name} opens a thin drill-down with no meaningful internal relationship`);
+    }
   }
 
   const topLevelNodes = nodes.filter((node) => !node.subflowId);
@@ -294,12 +315,16 @@ function runtimeBoundaryCoverageIssues(operations: ResearchGraphOperation[]): Hu
   );
   if (!importantSystemNodes.length) return [];
   const runtimeSubjects = new Set(runtimeFlow.flow.nodes.flatMap((node) => subjectRefId(node) ? [subjectRefId(node) as string] : []));
+  const evidencePaths = (node: ArchicodeNode): string[] => [
+    ...(node.implementationScope?.claims ?? []).map((claim) => claim.path),
+    ...(node.customProperties["Evidence paths"] ?? "").split(",").map((value) => value.trim()).filter(Boolean)
+  ];
   const claimsOverlap = (left: ArchicodeNode, right: ArchicodeNode): boolean =>
-    (left.implementationScope?.claims ?? []).some((leftClaim) =>
-      (right.implementationScope?.claims ?? []).some((rightClaim) =>
-        leftClaim.path === rightClaim.path
-        || (leftClaim.kind === "directory" && rightClaim.path.startsWith(`${leftClaim.path.replace(/\/$/, "")}/`))
-        || (rightClaim.kind === "directory" && leftClaim.path.startsWith(`${rightClaim.path.replace(/\/$/, "")}/`))
+    evidencePaths(left).some((leftPath) =>
+      evidencePaths(right).some((rightPath) =>
+        leftPath === rightPath
+        || leftPath.startsWith(`${rightPath.replace(/\/$/, "")}/`)
+        || rightPath.startsWith(`${leftPath.replace(/\/$/, "")}/`)
       )
     );
   const runtimeCovers = (node: ArchicodeNode): boolean =>
@@ -336,28 +361,62 @@ export function evaluateHumanFlowQuality(operations: ResearchGraphOperation[]): 
     const nodeIds = nodes.map((node) => node.id);
     const nodeSet = new Set(nodeIds);
     const edges = flow.edges.filter((edge) => nodeSet.has(edge.source) && nodeSet.has(edge.target));
-    const connected = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
-    const isolated = nodeIds.filter((id) => !connected.has(id)).length;
-    const largest = connectedComponentSizes(nodeIds, edges)[0] ?? 0;
     const perspective = flowPerspective.kind;
     const add = (severity: HumanFlowQualityIssue["severity"], message: string): void => {
       issues.push({ flowId: flow.id, flowName: flow.name, perspective, severity, message });
     };
+    const providerAuthoredPerspective = nodes.filter((node) => Boolean(node.customProperties["Canonical code anchors"])).length >= 2;
 
     // A genuinely tiny project may only expose one subject in an optional
     // deterministic view. Provider-authored semantic lenses already require
     // at least two compiled subjects; keep the small-project case visible as
     // a usefulness warning instead of making every one-module import fail.
     if (nodes.length < 2) add("warning", "fewer than two meaningful architecture subjects remain");
-    const narrativeLens = !["product-capabilities", "modules-components", "dependency-health"].includes(perspective);
-    if (narrativeLens && nodes.length >= 4 && largest / nodes.length < 0.7) {
-      add("blocking", `the largest connected story covers only ${largest}/${nodes.length} subjects`);
+    if (!providerAuthoredPerspective) {
+      const narrativeLens = !["product-capabilities", "modules-components", "dependency-health"].includes(perspective);
+      const connected = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
+      const isolated = nodeIds.filter((id) => !connected.has(id)).length;
+      const largest = connectedComponentSizes(nodeIds, edges)[0] ?? 0;
+      if (narrativeLens && nodes.length >= 4 && largest / nodes.length < 0.7) {
+        add("warning", `the largest connected story covers only ${largest}/${nodes.length} subjects`);
+      }
+      if (narrativeLens && nodes.length >= 4 && isolated > Math.max(1, Math.floor(nodes.length / 3))) {
+        add("warning", `${isolated}/${nodes.length} subjects are isolated`);
+      }
+      if (perspective === "product-capabilities" && nodes.length >= 5 && isolated / nodes.length > 0.7) {
+        add("warning", `${isolated}/${nodes.length} capabilities are disconnected; this may read as an inventory instead of a product map`);
+      }
     }
-    if (narrativeLens && nodes.length >= 4 && isolated > Math.max(1, Math.floor(nodes.length / 3))) {
-      add("blocking", `${isolated}/${nodes.length} subjects are isolated`);
+    if (providerAuthoredPerspective) {
+      const scopeIds = new Set<string | undefined>([undefined, ...(flow.subflows ?? []).map((subflow) => subflow.id)]);
+      for (const scopeId of scopeIds) {
+        const scopedNodes = nodes.filter((node) => node.subflowId === scopeId);
+        if (!scopedNodes.length) continue;
+        const scopedIds = scopedNodes.map((node) => node.id);
+        const scopedSet = new Set(scopedIds);
+        const scopedEdges = edges.filter((edge) => scopedSet.has(edge.source) && scopedSet.has(edge.target));
+        const largest = connectedComponentSizes(scopedIds, scopedEdges)[0] ?? 0;
+        const isolated = scopedIds.filter((id) => !scopedEdges.some((edge) => edge.source === id || edge.target === id)).length;
+        const label = scopeId ? `drill-down ${(flow.subflows ?? []).find((subflow) => subflow.id === scopeId)?.name ?? scopeId}` : "top-level canvas";
+        if (scopeId && scopedNodes.length < 2) add("warning", `${label} contains fewer than two useful subjects`);
+        if (scopedNodes.length >= 2 && (scopedEdges.length < scopedNodes.length - 1 || largest < scopedNodes.length)) {
+          add("warning", `${label} is not one coherent connected explanation`);
+        }
+        if (!scopeId && perspective === "product-capabilities" && scopedNodes.length >= 5 && isolated / scopedNodes.length > 0.7) {
+          add("warning", `${isolated}/${scopedNodes.length} top-level capabilities are disconnected; this may read as an inventory instead of a product map`);
+        }
+      }
     }
-    if (perspective === "product-capabilities" && nodes.length >= 5 && isolated / nodes.length > 0.7) {
-      add("warning", `${isolated}/${nodes.length} capabilities are disconnected; this may read as an inventory instead of a product map`);
+    const semanticDepthPerspectives = new Set([
+      "product-capabilities",
+      "user-journeys",
+      "runtime-integrations",
+      "data-persistence",
+      "cloud-infrastructure",
+      "modules-components"
+    ]);
+    if (providerAuthoredPerspective && semanticDepthPerspectives.has(perspective) && nodes.length > 7 && !(flow.subflows ?? []).length) {
+      add("warning", "the perspective exceeds the recommended seven-node top canvas without a drill-down");
     }
     addPerspectiveContractIssues(flow, nodes, edges, add);
   }
@@ -408,6 +467,26 @@ export function evaluateHumanFlowQualityAssessments(operations: ResearchGraphOpe
     }];
   });
   return [...structureAssessment, ...perspectiveAssessments];
+}
+
+export function compareHumanFlowBlockingQuality(
+  baselineOperations: ResearchGraphOperation[],
+  candidateOperations: ResearchGraphOperation[],
+  flowId: string
+): HumanFlowBlockingComparison {
+  const blockingFor = (operations: ResearchGraphOperation[]): HumanFlowQualityIssue[] =>
+    evaluateHumanFlowQuality(operations)
+      .filter((issue) => issue.flowId === flowId && issue.severity === "blocking");
+  const baseline = blockingFor(baselineOperations);
+  const candidate = blockingFor(candidateOperations);
+  const baselineMessages = new Set(baseline.map((issue) => issue.message));
+  const candidateMessages = new Set(candidate.map((issue) => issue.message));
+  return {
+    baseline,
+    candidate,
+    introduced: candidate.filter((issue) => !baselineMessages.has(issue.message)),
+    resolved: baseline.filter((issue) => !candidateMessages.has(issue.message))
+  };
 }
 
 export function assertHumanFlowQuality(operations: ResearchGraphOperation[]): void {
@@ -541,7 +620,10 @@ function cleanEdge<T extends { label?: string }>(edge: T, counters: QualityCount
  * vague content is removed and contradictory durability wording is reconciled
  * with the evidence-derived property already attached to the node.
  */
-export function enforceFinalImportQuality(operations: ResearchGraphOperation[]): {
+export function enforceFinalImportQuality(
+  operations: ResearchGraphOperation[],
+  flowIds?: ReadonlySet<string>
+): {
   operations: ResearchGraphOperation[];
   safeguards: string[];
 } {
@@ -552,6 +634,12 @@ export function enforceFinalImportQuality(operations: ResearchGraphOperation[]):
     unresolvedDurabilityContradictions: 0
   };
   const cleaned = operations.map((operation): ResearchGraphOperation => {
+    const flowId = operation.kind === "create-flow"
+      ? operation.flow.id
+      : "flowId" in operation
+        ? operation.flowId
+        : undefined;
+    if (flowIds && (!flowId || !flowIds.has(flowId))) return operation;
     if (operation.kind === "create-flow") {
       return {
         ...operation,

@@ -68,6 +68,7 @@ export function anthropicThinkingBudget(effort: "low" | "medium" | "high", maxTo
 export function supportsAnthropicAdaptiveThinking(model: string | undefined): boolean {
   const normalized = (model ?? "").toLowerCase();
   return (
+    normalized.includes("claude-opus-5") ||
     normalized.includes("claude-sonnet-5") ||
     normalized.includes("claude-sonnet-4-6") ||
     normalized.includes("claude-opus-4-6") ||

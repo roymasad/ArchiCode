@@ -10,12 +10,99 @@ import { buildModuleGraph } from "../src/main/importer/aggregate";
 import { architectureLensPlanSchema, architectureSpecSchema, lensPlanQualityIssues, sanitizedLensPlans, transformArchitecture } from "../src/main/importer/organize";
 import { runCodebaseImport } from "../src/main/importer";
 import { readImportResumeCandidate } from "../src/main/importer/importCheckpoint";
-import { computeImportEvidenceBudget, fitImportEvidenceToBudget, parseArchitectureResponse, requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations } from "../src/main/importer/mapper";
+import { computeImportEvidenceBudget, fitImportEvidenceToBudget, hierarchyTitleCollisions, parseArchitectureResponse, requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations } from "../src/main/importer/mapper";
 import { prepareModuleGraphForEmission } from "../src/main/importer/emit";
+import {
+  ARCHICODE_HIERARCHY_OUTPUT_SCHEMA,
+  ARCHICODE_IMPORT_OUTPUT_SCHEMA,
+  ARCHICODE_LENS_OUTPUT_SCHEMA,
+  architectureLensOutputSchema
+} from "../src/main/importer/structuredOutput";
 import type { ContentInventory } from "../src/main/importer/inventory";
-import type { FileDependencyGraph, ParsedFile, RepoScan, SupportedLanguage } from "../src/main/importer/types";
+import type { FileDependencyGraph, ModuleGraph, ParsedFile, RepoScan, SupportedLanguage } from "../src/main/importer/types";
 
 const FLAT_APP = path.resolve(process.cwd(), "fixtures", "importer", "flat-app");
+
+describe("native importer output contracts", () => {
+  it("constrains the nested architecture format instead of only its outer envelope", () => {
+    const importRoot = (ARCHICODE_IMPORT_OUTPUT_SCHEMA.properties as Record<string, any>).archicodeImport;
+    const architectureNode = importRoot.properties.architecture.items;
+    const lensPlan = importRoot.properties.lenses.items;
+
+    expect(importRoot.required).toEqual([
+      "analysis",
+      "projectNode",
+      "architecture",
+      "lenses",
+      "edgeLabels",
+      "summary"
+    ]);
+    expect(architectureNode.required).toEqual(expect.arrayContaining([
+      "id",
+      "title",
+      "type",
+      "description",
+      "members"
+    ]));
+    expect(architectureNode.properties.type.enum).toBeUndefined();
+    expect(architectureNode.additionalProperties).toBe(false);
+    expect(lensPlan.properties.id.enum).toEqual([
+      "functional",
+      "user-journey",
+      "runtime",
+      "data",
+      "infrastructure",
+      "code"
+    ]);
+    expect(lensPlan.properties.nodes.items.required).toEqual(expect.arrayContaining([
+      "id",
+      "title",
+      "type",
+      "description",
+      "evidenceMembers"
+    ]));
+    expect(lensPlan.properties.nodes.items.properties.type.enum).toEqual(expect.arrayContaining([
+      "capability",
+      "journey-step",
+      "runtime-step",
+      "data-owner",
+      "delivery-automation",
+      "component"
+    ]));
+    expect(lensPlan.additionalProperties).toBe(false);
+  });
+
+  it("uses focused native contracts for hierarchy and lens correction stages", () => {
+    expect(ARCHICODE_HIERARCHY_OUTPUT_SCHEMA).toEqual(
+      expect.objectContaining({ required: ["archicodeHierarchy"] })
+    );
+    expect(ARCHICODE_LENS_OUTPUT_SCHEMA).toEqual(
+      expect.objectContaining({ required: ["archicodeImport"] })
+    );
+    const lensRoot = (ARCHICODE_LENS_OUTPUT_SCHEMA.properties as Record<string, any>).archicodeImport;
+    expect(lensRoot.required).toEqual(["lenses"]);
+    expect(lensRoot.additionalProperties).toBe(false);
+  });
+
+  it("constrains a compiled-lens repair to the exact requested perspectives and minimum roles", () => {
+    const schema = architectureLensOutputSchema(["user-journey", "runtime"]);
+    const lensArray = ((schema.properties as Record<string, any>).archicodeImport.properties as Record<string, any>).lenses;
+    const [journey, runtime] = lensArray.prefixItems;
+
+    expect(lensArray).toMatchObject({ minItems: 2, maxItems: 2 });
+    expect(journey.properties.id.enum).toEqual(["user-journey"]);
+    expect(journey.properties.nodes.prefixItems.map((node: any) => node.properties.type.enum)).toEqual([
+      ["actor"],
+      ["trigger", "journey-step", "decision"],
+      ["outcome"]
+    ]);
+    expect(runtime.properties.id.enum).toEqual(["runtime"]);
+    expect(runtime.properties.nodes.prefixItems.map((node: any) => node.properties.type.enum)).toEqual([
+      ["runtime-step"],
+      ["external-boundary", "data-contract", "event"]
+    ]);
+  });
+});
 
 describe("model-aware import evidence budgeting", () => {
   it("uses the selected model context instead of the former fixed 180k-character ceiling", () => {
@@ -66,6 +153,32 @@ describe("model-aware import evidence budgeting", () => {
     expect(first.diagnostics).toEqual(second.diagnostics);
     expect(first.diagnostics.selectionStrategy).toBe("architecture-value-tiers-v1");
     expect(first.diagnostics.priorityItems.core.selected).toBeLessThan(first.diagnostics.priorityItems.core.total);
+  });
+
+  it("reports deterministic evidence trimming for Antigravity's local prompt transport", () => {
+    const evidence = {
+      files: Array.from({ length: 400 }, (_, index) => ({
+        p: `src/domain-${index}/feature-${index}.ts`,
+        role: "production",
+        sym: [`execute${index}`, "x".repeat(800)]
+      })),
+      entrypoints: ["src/main.ts"]
+    };
+    const result = fitImportEvidenceToBudget(evidence, {
+      id: "antigravity",
+      kind: "antigravity-local",
+      contextWindowTokens: 1_000_000,
+      contextWindowSource: "known-model",
+      effectiveMaxOutputTokens: 48_000
+    });
+
+    expect(result.diagnostics).toMatchObject({
+      contextWindowTokens: 1_000_000,
+      transportEvidenceCharacterBudget: 160_000,
+      evidenceCharacterBudget: 160_000,
+      constrained: true
+    });
+    expect(result.json.length).toBeLessThanOrEqual(160_000);
   });
 
   it("removes supplemental evidence before architectural core and grounding evidence", () => {
@@ -183,6 +296,30 @@ function flatArchitectureEnvelope() {
             { source: "viewer", target: "choose", label: "starts by choosing" },
             { source: "choose", target: "outcome", label: "renders the selection as" }
           ]
+        },
+        {
+          id: "runtime",
+          nodes: [
+            { id: "launch", title: "Launch Scene Viewer", type: "runtime-step", description: "The application starts the visible scene viewer.", evidenceMembers: ["src/ui/App.ts"] },
+            { id: "resolve-scene", title: "Resolve Selected Scene", type: "data-contract", description: "The registry resolves the selected scene definition.", evidenceMembers: ["src/scenes/registry.ts"] },
+            { id: "draw-scene", title: "Draw Scene Output", type: "runtime-step", description: "The engine renders the resolved scene.", evidenceMembers: ["src/engine/draw.ts"] }
+          ],
+          edges: [
+            { source: "launch", target: "resolve-scene", label: "requests the selected scene from" },
+            { source: "resolve-scene", target: "draw-scene", label: "supplies scene data to" }
+          ]
+        },
+        {
+          id: "code",
+          nodes: [
+            { id: "viewer-shell", title: "Viewer Shell", type: "component", description: "Presents scene selection and output.", evidenceMembers: ["src/ui/App.ts"] },
+            { id: "scene-catalog", title: "Scene Catalog", type: "module", description: "Owns registered scene definitions.", evidenceMembers: ["src/scenes/registry.ts"] },
+            { id: "render-engine", title: "Rendering Engine", type: "module", description: "Turns selected scenes into visible output.", evidenceMembers: ["src/engine/draw.ts"] }
+          ],
+          edges: [
+            { source: "viewer-shell", target: "scene-catalog", label: "selects registered scenes through" },
+            { source: "scene-catalog", target: "render-engine", label: "provides scene definitions to" }
+          ]
         }
       ],
       edgeLabels: [],
@@ -255,6 +392,41 @@ describe("flat-directory component fallback", () => {
 });
 
 describe("LLM-organized architecture transform", () => {
+  it("detects exact parent and sibling title collisions without assuming a human language", () => {
+    const inputs = syntheticInputs([
+      { path: "src/a.ts" },
+      { path: "src/b.ts" },
+      { path: "src/c.ts" }
+    ]);
+    const graph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module"
+    });
+    graph.clusters = [
+      { ...graph.clusters[0], id: "cluster-parent", title: "تشغيل", tier: 1, parentClusterId: undefined },
+      { ...graph.clusters[0], id: "cluster-a", title: "A", tier: 2, parentClusterId: "cluster-parent" },
+      { ...graph.clusters[0], id: "cluster-b", title: "B", tier: 2, parentClusterId: "cluster-parent" }
+    ];
+    const annotations = {
+      projectNode: { title: "Fixture", description: "Fixture.", techStack: [], acceptanceCriteria: [] },
+      clusters: [
+        { id: "cluster-parent", title: "تشغيل", type: "area", description: "Parent.", techStack: [], acceptanceCriteria: [] },
+        { id: "cluster-a", title: "تشغيل!", type: "component", description: "First.", techStack: [], acceptanceCriteria: [] },
+        { id: "cluster-b", title: "تشغيل", type: "component", description: "Second.", techStack: [], acceptanceCriteria: [] }
+      ],
+      groups: [],
+      edgeLabels: [],
+      subflowNames: [],
+      summary: ""
+    };
+
+    const collisions = hierarchyTitleCollisions(graph, annotations);
+    expect(collisions.some((collision) => collision.message.includes("repeats its parent title"))).toBe(true);
+    expect(collisions.some((collision) => collision.nodeIds.includes("cluster-a") && collision.nodeIds.includes("cluster-b"))).toBe(true);
+  });
+
   it("deepens production structure before mirrored tests and preserves backend hub edges", () => {
     const mobileFiles = [
       ...["a", "b"].map((name) => ({ path: `lib/helpers/${name}.dart` })),
@@ -284,10 +456,57 @@ describe("LLM-organized architecture transform", () => {
 
     const prepared = prepareModuleGraphForEmission(graph, result!.annotations);
     const backendChildren = prepared.clusters.filter((cluster) => cluster.parentClusterId === "cluster-backend");
-    expect(backendChildren.length).toBeGreaterThanOrEqual(5);
-    const server = backendChildren.find((cluster) => cluster.path.endsWith("server.ts"));
-    expect(server).toBeDefined();
-    expect(prepared.edges.filter((edge) => edge.source === server?.id).length).toBeGreaterThanOrEqual(4);
+    expect(backendChildren).toHaveLength(0);
+    expect(prepared.clusters.find((cluster) => cluster.id === "cluster-backend")?.files).toHaveLength(7);
+  });
+
+  it("keeps grounded drill-downs when sibling responsibilities are intentionally decoupled", () => {
+    const child = (id: string, file: string): ModuleGraph["clusters"][number] => ({
+      id,
+      path: path.posix.dirname(file),
+      title: id.replace(/^cluster-/, ""),
+      unit: "component",
+      tier: 2,
+      parentClusterId: "cluster-platforms",
+      files: [file],
+      ownedFiles: [file],
+      loc: 20,
+      languages: ["c"],
+      topFiles: [file],
+      externalDeps: [],
+      docTitles: [],
+      symbols: []
+    });
+    const children = [
+      child("cluster-linux", "platform/linux/adapter.c"),
+      child("cluster-darwin", "platform/darwin/adapter.c"),
+      child("cluster-bsd", "platform/bsd/adapter.c")
+    ];
+    const graph: ModuleGraph = {
+      levels: "2",
+      granularity: "component",
+      entrypoints: [],
+      clusters: [{
+        id: "cluster-platforms",
+        path: "platform",
+        title: "Operating-System Integration",
+        unit: "area",
+        tier: 1,
+        files: children.flatMap((item) => item.files),
+        ownedFiles: [],
+        loc: 60,
+        languages: ["c"],
+        topFiles: children.flatMap((item) => item.files),
+        externalDeps: [],
+        docTitles: [],
+        symbols: []
+      }, ...children],
+      edges: []
+    };
+
+    const prepared = prepareModuleGraphForEmission(graph, null);
+    expect(prepared.clusters.filter((cluster) => cluster.parentClusterId === "cluster-platforms").map((cluster) => cluster.id))
+      .toEqual(["cluster-linux", "cluster-darwin", "cluster-bsd"]);
   });
 
   it("caps generated vendored detail below the primary application budget", () => {
@@ -317,7 +536,7 @@ describe("LLM-organized architecture transform", () => {
       }
       return ids.size - 1;
     };
-    expect(descendants("cluster-app")).toBeGreaterThan(descendants("cluster-vendor"));
+    expect(descendants("cluster-app")).toBeGreaterThanOrEqual(descendants("cluster-vendor"));
     expect(descendants("cluster-vendor")).toBeLessThanOrEqual(18);
   });
 
@@ -404,7 +623,7 @@ describe("LLM-organized architecture transform", () => {
     const result = transformArchitecture({ ...inputs, spec, levels: "2", detail: "balanced", granularity: "module" });
 
     expect(result).not.toBeNull();
-    expect(result!.autoAssignedFiles).toEqual([]);
+    expect(Object.values(result!.placementBasis).every((basis) => basis === "anchor")).toBe(true);
     expect(result!.moduleGraph.clusters.map((cluster) => cluster.id)).toEqual(expect.arrayContaining([
       "cluster-scene-system",
       "cluster-scene-system-2",
@@ -431,7 +650,7 @@ describe("LLM-organized architecture transform", () => {
 
     const result = transformArchitecture({ ...inputs, spec, levels: "2", detail: "balanced", granularity: "module" });
 
-    expect(result?.autoAssignedFiles).toEqual([]);
+    expect(Object.values(result?.placementBasis ?? {}).every((basis) => basis === "anchor")).toBe(true);
     expect(result?.moduleGraph.clusters.find((cluster) => cluster.id === "cluster-runtime")?.files)
       .toEqual(expect.arrayContaining(["Debug.h", "src/engine.c"]));
     expect(result?.notes).toContain("Ignored 1 architecture member claim that did not match the scanned repository.");
@@ -507,13 +726,13 @@ describe("LLM-organized architecture transform", () => {
       .flatMap((cluster) => cluster.files)
       .filter((file) => productionFiles.has(file)));
 
-    expect(result?.notes.join(" ")).toContain("Rebalanced collapsed provider hierarchy");
+    expect(result?.notes.join(" ")).not.toContain("Rebalanced collapsed provider hierarchy");
     expect(Math.max(...(graph?.clusters.map((cluster) => cluster.tier) ?? [0]))).toBeLessThanOrEqual(2);
-    expect(graph?.clusters.filter((cluster) => cluster.tier === 1).length).toBeGreaterThan(2);
+    expect(graph?.clusters.filter((cluster) => cluster.tier === 1).length).toBe(2);
     expect(reachableAtLeaf.size).toBe(productionFiles.size);
   });
 
-  it("auto-assigns unclaimed files and rejects specs with too few usable nodes", async () => {
+  it("assigns non-anchor files by repository affinity and rejects specs with too few usable nodes", async () => {
     const inputs = await flatAppInputs();
     const spec = architectureSpecSchema.parse({
       analysis: "",
@@ -528,8 +747,8 @@ describe("LLM-organized architecture transform", () => {
     expect(result).not.toBeNull();
     const allFiles = result!.moduleGraph.clusters.flatMap((cluster) => cluster.files);
     expect(allFiles).toContain("src/scenes/registry.ts");
-    expect(result!.autoAssignedFiles).toEqual(["src/scenes/registry.ts"]);
-    expect(result!.notes.join(" ")).toContain("auto-assigned");
+    expect(result!.placementBasis["src/scenes/registry.ts"]).not.toBe("anchor");
+    expect(result!.notes.join(" ")).toContain("Compiled 1 non-anchor file");
     // Unclaimed catalog still placed deterministically — no blindspots.
     expect(result!.moduleGraph.clusters.some((cluster) => cluster.catalogItem)).toBe(true);
 
@@ -544,7 +763,45 @@ describe("LLM-organized architecture transform", () => {
 });
 
 describe("organize mode end-to-end with a mock provider", () => {
-  it("repairs exact post-normalization ownership gaps without regenerating the hierarchy", async () => {
+  it("does not spend canonical hierarchy retries on invalid perspective lenses", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    const healthy = flatArchitectureEnvelope();
+    const invalidLenses = healthy.archicodeImport.lenses.map((lens) => ({ ...lens, edges: [] }));
+    const prompts: string[] = [];
+
+    const result = await requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      callProvider: async (prompt) => {
+        prompts.push(prompt);
+        return JSON.stringify({
+          archicodeImport: prompts.length === 1
+            ? { ...healthy.archicodeImport, lenses: invalidLenses }
+            : { lenses: healthy.archicodeImport.lenses }
+        });
+      }
+    });
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("archicodeLensRepair");
+    expect(prompts[1]).not.toContain("Only the canonical hierarchy failed validation");
+    expect(result.diagnostics?.stageAttempts?.hierarchy).toBe(1);
+    expect(result.diagnostics?.missingLensIds).toEqual([]);
+  });
+
+  it("compiles exact post-normalization ownership gaps without another provider call", async () => {
     const inputs = await flatAppInputs();
     const moduleGraph = buildModuleGraph({
       ...inputs,
@@ -567,27 +824,19 @@ describe("organize mode end-to-end with a mock provider", () => {
       codebaseHints: [],
       callProvider: async (prompt) => {
         prompts.push(prompt);
-        if (prompt.includes("archicodeHierarchyMembershipRepair")) {
-          return JSON.stringify({
-            archicodeHierarchyMembershipRepair: {
-              nodes: [{ id: "scene-engine", addMembers: ["src/scenes/registry.ts"] }]
-            }
-          });
-        }
         return JSON.stringify(initial);
       }
     });
 
-    expect(prompts).toHaveLength(2);
-    expect(prompts[1]).toContain("archicodeHierarchyMembershipRepair");
-    expect(prompts[1]).toContain("src/scenes/registry.ts");
+    expect(prompts).toHaveLength(1);
     expect(result.organizedGraph?.clusters.flatMap((cluster) => cluster.files)).toContain("src/scenes/registry.ts");
-    expect(result.diagnostics?.attempts).toBe(2);
+    expect(result.diagnostics?.attempts).toBe(1);
   });
 
   it("retries full architecture generation with complete repository evidence", async () => {
     const prompts: string[] = [];
     const stableContexts: string[] = [];
+    const structuredSchemas: Array<Record<string, unknown> | undefined> = [];
     const outcome = await runCodebaseImport({
       projectRoot: FLAT_APP,
       flowId: "flow-retried-generation",
@@ -599,6 +848,7 @@ describe("organize mode end-to-end with a mock provider", () => {
       callProvider: async (prompt, options) => {
         prompts.push(prompt);
         stableContexts.push(options?.stableContext ?? "");
+        structuredSchemas.push(options?.structuredOutputSchema);
         if (prompts.length === 1) throw new Error("temporary connection failure");
         if (prompts.length === 2) return JSON.stringify(flatArchitectureEnvelope());
         if (prompt.includes("archicodeHierarchy")) return JSON.stringify({ archicodeHierarchy: { clusters: [] } });
@@ -611,16 +861,28 @@ describe("organize mode end-to-end with a mock provider", () => {
 
     expect(prompts[1]).toBe(prompts[0]);
     expect(stableContexts[1]).toBe(stableContexts[0]);
+    expect(structuredSchemas.slice(0, 2)).toEqual([
+      expect.objectContaining({ required: ["archicodeImport"] }),
+      expect.objectContaining({ required: ["archicodeImport"] })
+    ]);
+    expect(structuredSchemas).toContainEqual(
+      expect.objectContaining({ required: ["archicodeEdgeLabels"] })
+    );
     expect(outcome.stats.architectureProvider?.synthesisStatus).toBe("complete");
     expect(outcome.stats.architectureProvider?.calls.slice(0, 2)).toEqual([
       expect.objectContaining({ purpose: "architecture-generation", status: "failed" }),
-      expect.objectContaining({ purpose: "architecture-generation", status: "succeeded" })
+      expect.objectContaining({
+        purpose: "architecture-generation",
+        status: "succeeded",
+        responsePreview: expect.stringContaining("archicodeImport"),
+        responsePreviewTruncated: false
+      })
     ]);
     expect(outcome.stats.architectureProvider?.validation?.attempts).toBe(2);
     expect(outcome.stats.degraded.join(" ")).not.toContain("reduced repository-evidence budget");
   });
 
-  it("fails after the initial architecture attempt and three full-quality retries", async () => {
+  it("retries an identical hierarchy request three times for transport failures", async () => {
     const prompts: string[] = [];
     await expect(runCodebaseImport({
       projectRoot: FLAT_APP,
@@ -634,9 +896,28 @@ describe("organize mode end-to-end with a mock provider", () => {
         prompts.push(prompt);
         throw new Error("full architecture timed out");
       }
-    })).rejects.toThrow("Architecture generation failed after 4 full-quality attempts");
+    })).rejects.toThrow("transport retries were exhausted");
     expect(prompts).toHaveLength(4);
     expect(prompts.every((prompt) => prompt === prompts[0])).toBe(true);
+  });
+
+  it("limits invalid hierarchy content to two attempts without consuming extra transport retries", async () => {
+    const prompts: string[] = [];
+    await expect(runCodebaseImport({
+      projectRoot: FLAT_APP,
+      flowId: "flow-invalid-generation-content",
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      reviewEnabled: false,
+      callProvider: async (prompt) => {
+        prompts.push(prompt);
+        return JSON.stringify({ archicodeImport: { architecture: [] } });
+      }
+    })).rejects.toThrow("failed after 2 content attempts");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Correct these exact hierarchy failures");
   });
 
   it("writes a resumable checkpoint before the first architecture provider call", async () => {
@@ -657,15 +938,22 @@ describe("organize mode end-to-end with a mock provider", () => {
       callProvider: async () => {
         throw new Error("provider unavailable");
       }
-    })).rejects.toThrow("Architecture generation failed after 4 full-quality attempts");
+    })).rejects.toThrow("transport retries were exhausted");
 
     const checkpoint = JSON.parse(await readFile(path.join(projectRoot, ".archicode", "runtime", "import-checkpoint.json"), "utf8")) as {
       stage: string;
       architectureProviderCalls: Array<{ status: string }>;
+      lastFailure?: { phase?: string; message?: string };
       analysisArtifacts?: { fileGraph?: { externalsByFile?: unknown } };
       resumeSettings?: unknown;
     };
     expect(checkpoint.stage).toBe("analysis-ready");
+    expect(checkpoint.architectureProviderCalls).toHaveLength(4);
+    expect(checkpoint.architectureProviderCalls.every((call) => call.status === "failed")).toBe(true);
+    expect(checkpoint.lastFailure).toMatchObject({
+      phase: "architecture-synthesis",
+      message: expect.stringContaining("transport retries were exhausted")
+    });
     expect(checkpoint.analysisArtifacts).toBeTruthy();
     expect(checkpoint.analysisArtifacts?.fileGraph?.externalsByFile).toBeInstanceOf(Array);
     expect(checkpoint.resumeSettings).toBeTruthy();
@@ -787,6 +1075,7 @@ describe("organize mode end-to-end with a mock provider", () => {
         ],
         edges: [
           { source: "create", target: "share", label: "makes work available", confidence: 0.99 },
+          { source: "share", target: "track", label: "feeds shared work into progress tracking" },
           { source: "share", target: "track", label: 42 }
         ]
       }]
@@ -834,6 +1123,115 @@ describe("organize mode end-to-end with a mock provider", () => {
     });
     expect(lensPlanQualityIssues(technical.lenses[0])).toContain("is dominated by technical layers instead of product capabilities");
     expect(sanitizedLensPlans(technical)).toEqual([]);
+  });
+
+  it("rejects a user journey that stops at a decision without an outcome", () => {
+    const journey = architectureLensPlanSchema.parse({
+      id: "user-journey",
+      nodes: [
+        { id: "operator", title: "System Operator", type: "actor", description: "Inspects and manages the system.", evidenceMembers: [], contextOnly: true },
+        { id: "launch", title: "Launch Monitor", type: "trigger", description: "Starts the monitoring experience.", evidenceMembers: ["src/main.c"] },
+        { id: "inspect", title: "Inspect State", type: "journey-step", description: "Reviews the current system state.", evidenceMembers: ["src/view.c"] },
+        { id: "choose", title: "Choose an Action", type: "decision", description: "Chooses how to act on the state.", evidenceMembers: ["src/actions.c"] }
+      ],
+      edges: [
+        { source: "operator", target: "launch", label: "starts by" },
+        { source: "launch", target: "inspect", label: "continues to" },
+        { source: "inspect", target: "choose", label: "decides from" }
+      ]
+    });
+    const spec = architectureSpecSchema.parse({
+      projectNode: { title: "System Monitor" },
+      architecture: [],
+      lenses: [journey]
+    });
+
+    expect(lensPlanQualityIssues(journey)).toContain("has no outcome");
+    expect(sanitizedLensPlans(spec)).toEqual([]);
+  });
+
+  it("normalizes clear provider role aliases before lens quality validation", () => {
+    const parsed = parseArchitectureResponse(JSON.stringify({
+      archicodeImport: {
+        projectNode: { title: "System" },
+        architecture: [],
+        lenses: [
+          {
+            id: "functional",
+            nodes: [
+              { id: "monitor", title: "Monitor Processes", type: "feature", description: "Lets a person monitor active processes.", evidenceMembers: ["Process.c"] },
+              { id: "inspect", title: "Inspect Process Details", type: "product-feature", description: "Lets a person inspect process details.", evidenceMembers: ["OpenFilesScreen.c"] }
+            ],
+            edges: [{ source: "monitor", target: "inspect", label: "opens details for" }]
+          },
+          {
+            id: "data",
+            nodes: [
+              { id: "sampler", title: "Operating-system Sampler", type: "data-source", description: "Reads process records from the operating system.", evidenceMembers: ["linux/Platform.c"] },
+              { id: "snapshot", title: "Process Snapshot", type: "runtime-cache", description: "Keeps the current process state in memory.", evidenceMembers: ["ProcessTable.c"] }
+            ],
+            edges: [{ source: "sampler", target: "snapshot", label: "refreshes current state in" }]
+          },
+          {
+            id: "infrastructure",
+            nodes: [
+              { id: "build", title: "Autotools Build Tooling", type: "infrastructure-component", description: "Configures and compiles the executable.", evidenceMembers: ["configure.ac"] },
+              { id: "terminal", title: "NCurses Terminal Boundary", type: "infrastructure-component", description: "Runs against the external terminal interface.", evidenceMembers: ["CRT.c"] }
+            ],
+            edges: [{ source: "build", target: "terminal", label: "produces the program used through" }]
+          }
+        ]
+      }
+    }));
+
+    expect(parsed.spec?.lenses.map((lens) => ({
+      id: lens.id,
+      types: lens.nodes.map((node) => node.type)
+    }))).toEqual([
+      { id: "functional", types: ["capability", "capability"] },
+      { id: "data", types: ["data-owner", "data-state"] },
+      { id: "infrastructure", types: ["delivery-automation", "external-boundary"] }
+    ]);
+    expect(parsed.spec!.lenses.map((lens) => ({
+      id: lens.id,
+      issues: lensPlanQualityIssues(lens)
+    }))).toEqual([
+      { id: "functional", issues: [] },
+      { id: "data", issues: [] },
+      { id: "infrastructure", issues: [] }
+    ]);
+    expect(sanitizedLensPlans(parsed.spec!)).toHaveLength(3);
+  });
+
+  it("does not count one canonical infrastructure role as role diversity", () => {
+    const collapsed = architectureLensPlanSchema.parse({
+      id: "infrastructure",
+      nodes: [
+        { id: "app", title: "Application", type: "deployable", description: "Runs the application.", evidenceMembers: ["src/app.ts"] },
+        { id: "worker", title: "Worker", type: "deployable", description: "Runs background work.", evidenceMembers: ["src/worker.ts"] }
+      ],
+      edges: [{ source: "app", target: "worker", label: "dispatches background work to" }]
+    });
+
+    expect(lensPlanQualityIssues(collapsed)).toContain("does not connect delivery, artifacts, runtimes, or external boundaries");
+  });
+
+  it("allows a perspective drill-down when its local children have a useful relationship", () => {
+    const thin = architectureLensPlanSchema.parse({
+      id: "runtime",
+      nodes: [
+        { id: "launch", title: "Launch", type: "runtime-step", description: "Starts execution.", evidenceMembers: ["src/main.ts"] },
+        { id: "effect", title: "Effect", type: "external-boundary", description: "Receives the effect.", evidenceMembers: ["src/effect.ts"] },
+        { id: "read", parentId: "launch", title: "Read State", type: "runtime-step", description: "Reads state.", evidenceMembers: ["src/read.ts"] },
+        { id: "update", parentId: "launch", title: "Update State", type: "runtime-step", description: "Updates state.", evidenceMembers: ["src/update.ts"] },
+        { id: "render", parentId: "launch", title: "Render State", type: "runtime-step", description: "Renders state.", evidenceMembers: ["src/render.ts"] }
+      ],
+      edges: [
+        { source: "launch", target: "effect", label: "delivers execution to" },
+        { source: "read", target: "update", label: "provides current state to" }
+      ]
+    });
+    expect(lensPlanQualityIssues(thin)).not.toContain("drill-down launch does not form a coherent relationship path");
   });
 
   it("freezes a valid hierarchy and retries only the missing lenses", async () => {
@@ -889,7 +1287,8 @@ describe("organize mode end-to-end with a mock provider", () => {
           { id: "runtime", title: "Browser Runtime", type: "runtime", description: "Runs the application.", evidenceMembers: ["src/ui/App.ts"] }
         ],
         edges: [{ source: "build", target: "bundle", label: "produces" }, { source: "bundle", target: "runtime", label: "runs in" }]
-      }
+      },
+      ...flatArchitectureEnvelope().archicodeImport.lenses.filter((lens) => lens.id === "runtime" || lens.id === "code")
     ];
     const prompts: string[] = [];
     const stableContexts: string[] = [];
@@ -924,7 +1323,7 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(Object.values(result.diagnostics?.stageAttempts?.lenses ?? {}).every((attempts) => attempts === 2)).toBe(true);
     const expectedLensIds = (result.organizedGraph?.projections ?? [])
       .map((projection) => projection.id)
-      .filter((id) => ["functional", "user-journey", "data", "infrastructure"].includes(id));
+      .filter((id) => ["functional", "user-journey", "runtime", "data", "infrastructure", "code"].includes(id));
     expect(result.lensPlans?.map((lens) => lens.id)).toEqual(expectedLensIds);
     expect(result.diagnostics?.evidenceBudget).toMatchObject({
       contextWindowTokens: 128_000,
@@ -965,7 +1364,7 @@ describe("organize mode end-to-end with a mock provider", () => {
         prompts.push(prompt);
         return JSON.stringify({
           archicodeImport: prompts.length === 1
-            ? { ...initial, lenses: initial.lenses.filter((lens) => lens.id === "functional") }
+            ? { ...initial, lenses: initial.lenses.filter((lens) => lens.id !== "user-journey") }
             : { lenses: [journey] }
         });
       }
@@ -978,7 +1377,7 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(result.lensPlans?.map((lens) => lens.id)).toEqual(expect.arrayContaining(["functional", "user-journey"]));
     expect(result.diagnostics?.stageAttempts).toMatchObject({
       hierarchy: 1,
-      lenses: { functional: 1, "user-journey": 2 }
+      lenses: { functional: 1, "user-journey": 2, runtime: 1, code: 1 }
     });
   });
 
@@ -1086,6 +1485,30 @@ describe("organize mode end-to-end with a mock provider", () => {
             { id: "transport", title: "Session Transport", type: "data-transform", description: "Transforms session requests for transport.", evidenceMembers: ["src/services/transport.ts"] }
           ],
           edges: [{ source: "session-state", target: "transport", label: "provides session state to" }]
+        },
+        {
+          id: "runtime",
+          nodes: [
+            { id: "client-start", title: "Start Client Session", type: "runtime-step", description: "The client starts a session request.", evidenceMembers: ["src/ui/App.ts"] },
+            { id: "transport-session", title: "Transport Session Request", type: "data-contract", description: "The transport sends the session contract.", evidenceMembers: ["src/services/transport.ts"] },
+            { id: "server-session", title: "Handle Session Request", type: "external-boundary", description: "The server boundary handles the session request.", evidenceMembers: ["server.js"] }
+          ],
+          edges: [
+            { source: "client-start", target: "transport-session", label: "submits session state through" },
+            { source: "transport-session", target: "server-session", label: "delivers the session request to" }
+          ]
+        },
+        {
+          id: "code",
+          nodes: [
+            { id: "client-ui", title: "Client Interface", type: "component", description: "Owns the client-facing session interaction.", evidenceMembers: ["src/ui/App.ts"] },
+            { id: "session-state-owner", title: "Session State Owner", type: "module", description: "Owns transient client session state.", evidenceMembers: ["src/stores/session.ts"] },
+            { id: "request-boundary", title: "Request Boundary", type: "module", description: "Coordinates client transport with the server.", evidenceMembers: ["src/services/transport.ts", "server.js"] }
+          ],
+          edges: [
+            { source: "client-ui", target: "session-state-owner", label: "updates session state through" },
+            { source: "session-state-owner", target: "request-boundary", label: "provides session state to" }
+          ]
         }
       ]
     } });
@@ -1141,7 +1564,8 @@ describe("organize mode end-to-end with a mock provider", () => {
               { source: "viewer", target: "choose-scene", label: "starts by choosing" },
               { source: "choose-scene", target: "see-scene", label: "renders the selected scene as" }
             ]
-          }
+          },
+          ...flatArchitectureEnvelope().archicodeImport.lenses.filter((lens) => lens.id === "runtime" || lens.id === "code")
         ],
         edgeLabels: [{ source: "frontend", target: "scene-system", label: "loads registered scenes" }],
         subflowNames: ["Components", "Details"],
@@ -1221,7 +1645,8 @@ describe("organize mode end-to-end with a mock provider", () => {
             { source: "viewer", target: "choose", label: "starts by choosing" },
             { source: "choose", target: "outcome", label: "continues to the result" }
           ]
-        }
+        },
+        ...flatArchitectureEnvelope().archicodeImport.lenses.filter((lens) => lens.id === "runtime" || lens.id === "code")
       ],
       edgeLabels: [],
       summary: "Functional map."

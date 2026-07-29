@@ -90,7 +90,21 @@ describe("normalized architecture evidence", () => {
     const atlas = emitArchitectureAtlasOperations({
       baseFlowId: "flow-main",
       moduleGraph: enriched,
-      annotations: null,
+      annotations: {
+        projectNode: { title: "Orders", description: "Orders fixture.", techStack: [], acceptanceCriteria: [] },
+        clusters: enriched.clusters.map((item) => ({
+          id: item.id,
+          title: item.id === "cluster-orders" ? "Purchase Coordination" : item.title,
+          type: item.unit,
+          description: `${item.title} fixture.`,
+          techStack: [],
+          acceptanceCriteria: []
+        })),
+        groups: [],
+        edgeLabels: [],
+        subflowNames: [],
+        summary: ""
+      },
       projectName: "orders",
       codebaseHints: ["TypeScript"],
       checkedAt: "2026-07-27T00:00:00.000Z"
@@ -150,7 +164,21 @@ describe("normalized architecture evidence", () => {
     const atlas = emitArchitectureAtlasOperations({
       baseFlowId: "flow-main",
       moduleGraph: enriched,
-      annotations: null,
+      annotations: {
+        projectNode: { title: "Orders", description: "Orders fixture.", techStack: [], acceptanceCriteria: [] },
+        clusters: enriched.clusters.map((item) => ({
+          id: item.id,
+          title: item.id === "cluster-orders" ? "Purchase Coordination" : item.title,
+          type: item.unit,
+          description: `${item.title} fixture.`,
+          techStack: [],
+          acceptanceCriteria: []
+        })),
+        groups: [],
+        edgeLabels: [],
+        subflowNames: [],
+        summary: ""
+      },
       projectName: "orders",
       codebaseHints: ["TypeScript"],
       checkedAt: "2026-07-27T00:00:00.000Z"
@@ -158,6 +186,9 @@ describe("normalized architecture evidence", () => {
     const healthFlow = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "dependency-health");
     const traceFlow = atlas.operations.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "execution-traces");
     expect(healthFlow?.kind === "create-flow" ? healthFlow.flow.nodes.some((node) => node.type === "architecture-finding" && /Dependency cycle/.test(node.title)) : false).toBe(true);
-    expect(traceFlow?.kind === "create-flow" ? traceFlow.flow.edges.some((edge) => edge.label === "calls into Order Service (2)") : false).toBe(true);
+    expect(healthFlow?.kind === "create-flow"
+      ? healthFlow.flow.nodes.some((node) => node.type === "architecture-finding" && node.title.includes("Purchase Coordination"))
+      : false).toBe(true);
+    expect(traceFlow?.kind === "create-flow" ? traceFlow.flow.edges.some((edge) => edge.label === "calls into Purchase Coordination (2)") : false).toBe(true);
   });
 });

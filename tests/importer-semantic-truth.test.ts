@@ -105,8 +105,9 @@ describe("importer semantic truth contracts", () => {
       anchorClusters: [mixed]
     });
     expect(claim.status).toBe("evidence-bounded");
-    expect(claim.title).not.toMatch(/submitted/i);
-    expect(claim.corrections).toHaveLength(1);
+    expect(claim.title).toBe("Order Submitted");
+    expect(claim.description).toBe("The order is submitted by the application.");
+    expect(claim.corrections).toEqual([]);
   });
 
   it("preserves source-backed runtime registration instead of treating it as an external outcome", () => {
@@ -152,7 +153,40 @@ describe("importer semantic truth contracts", () => {
       sourcePaths: ["src/state.ts"],
       anchorClusters: [state]
     });
-    expect(first.corrections).toHaveLength(1);
+    expect(first.corrections).toEqual([]);
+    expect(second.title).toBe(first.title);
+    expect(second.description).toBe(first.description);
+    expect(second.corrections).toEqual([]);
+  });
+
+  it("preserves dispatch wording idempotently across repeated enforcement", () => {
+    const runtime = cluster({
+      id: "cluster-runtime",
+      path: "src/runtime.c",
+      files: ["src/runtime.c"],
+      symbols: ["handleAction"]
+    });
+    const runtimeProjection = projection({ id: "runtime", clusterIds: [runtime.id] });
+    const first = normalizeSemanticLensClaim({
+      lensId: "runtime",
+      projection: runtimeProjection,
+      title: "Dispatch Action Reaction",
+      description: "The runtime dispatches an action reaction.",
+      type: "event",
+      sourcePaths: ["src/runtime.c"],
+      anchorClusters: [runtime]
+    });
+    const second = normalizeSemanticLensClaim({
+      lensId: "runtime",
+      projection: runtimeProjection,
+      title: first.title,
+      description: first.description,
+      type: "event",
+      sourcePaths: ["src/runtime.c"],
+      anchorClusters: [runtime]
+    });
+
+    expect(first.title).toBe("Dispatch Action Reaction");
     expect(second.title).toBe(first.title);
     expect(second.description).toBe(first.description);
     expect(second.corrections).toEqual([]);
@@ -198,13 +232,13 @@ describe("importer semantic truth contracts", () => {
       anchorClusters: [service]
     });
     expect(payment.status).toBe("prompt-defined");
-    expect(payment.corrections).toHaveLength(1);
-    expect(payment.title).not.toMatch(/completed/i);
-    expect(payment.description).toContain("does not prove durable persistence or completion");
+    expect(payment.corrections).toEqual([]);
+    expect(payment.title).toBe("Payment Completed");
+    expect(payment.description).toBe("The guest's payment is completed.");
     expect(welcome.status).toBe("evidence-bounded");
   });
 
-  it("reframes prompt-only menu, order, and rating claims without losing the useful flows", () => {
+  it("classifies prompt-only menu, order, and rating claims without rewriting their prose", () => {
     const server = cluster({ id: "cluster-server", path: "server.ts", files: ["server.ts"], symbols: ["createSession"] });
     const state = cluster({ id: "cluster-state", path: "src/stores/session.ts", files: ["src/stores/session.ts"], externalDeps: ["pinia"], symbols: ["useSessionStore"] });
     const contracts: NonNullable<GraphProjection["behavioralContracts"]> = [
@@ -272,19 +306,19 @@ describe("importer semantic truth contracts", () => {
     const journeyFlow = hardened.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "user-journeys");
     expect(dataFlow?.kind === "create-flow" ? dataFlow.flow.name : "").toBe("Data Ownership & Runtime State");
     const dataNodes = dataFlow?.kind === "create-flow" ? dataFlow.flow.nodes : [];
-    expect(dataNodes.find((node) => node.title === "Restaurant Menu")?.description).toContain("create a fictional seafood menu");
+    expect(dataNodes.find((node) => node.title === "Restaurant Menu")?.description).toBe("The complete list of dishes and prices embedded in the system prompt.");
     expect(dataNodes.find((node) => node.title === "Conversation Transcript")?.type).toBe("data-state");
     expect(dataNodes.find((node) => node.title === "Conversation Transcript")?.visual.shape).toBe("rounded");
     expect(dataNodes.find((node) => node.title === "Conversation Transcript")?.description).toBe("Stores the active transcript for the current session.");
     const dataEdges = dataFlow?.kind === "create-flow" ? dataFlow.flow.edges : [];
-    expect(dataEdges.find((edge) => edge.target.includes("mic"))?.label).toBe("updates transient in-memory state");
+    expect(dataEdges.find((edge) => edge.target.includes("mic"))?.label).toBe("persists");
     const outcome = journeyFlow?.kind === "create-flow" ? journeyFlow.flow.nodes.find((node) => node.id.includes("outcome")) : undefined;
-    expect(outcome?.title).not.toMatch(/finalized|registered/i);
-    expect(outcome?.description).toContain("does not prove durable persistence or completion");
+    expect(outcome?.title).toBe("Order Finalized and Rating Registered");
+    expect(outcome?.description).toBe("The order is complete and the rating has been logged.");
+    expect(outcome?.customProperties["Claim basis"]).toBe("prompt-defined");
 
-    // Simulate a provider review patch reintroducing both false persistence and
-    // completed-effect wording; post-review enforcement must remove both and be
-    // stable when applied again.
+    // Simulate a provider review patch using stronger prose. Post-review
+    // enforcement must preserve prose while keeping structured truth labels stable.
     const providerReviewed = structuredClone(hardened);
     const reviewedData = providerReviewed.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "data-persistence");
     if (reviewedData?.kind === "create-flow") {
@@ -302,8 +336,9 @@ describe("importer semantic truth contracts", () => {
     const rehardened = enforceSemanticTruthOnAtlasOperations(providerReviewed, graph);
     const rehardenedData = rehardened.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "data-persistence");
     const rehardenedJourney = rehardened.find((operation) => operation.kind === "create-flow" && operation.flow.perspective?.kind === "user-journeys");
-    expect(rehardenedData?.kind === "create-flow" ? rehardenedData.flow.edges.find((edge) => edge.target.includes("mic"))?.label : "").toBe("updates transient in-memory state");
-    expect(rehardenedJourney?.kind === "create-flow" ? rehardenedJourney.flow.nodes.find((node) => node.id.includes("outcome"))?.title : "").not.toMatch(/finalized|registered/i);
+    expect(rehardenedData?.kind === "create-flow" ? rehardenedData.flow.edges.find((edge) => edge.target.includes("mic"))?.label : "").toBe("persists");
+    expect(rehardenedJourney?.kind === "create-flow" ? rehardenedJourney.flow.nodes.find((node) => node.id.includes("outcome"))?.title : "").toBe("Order Finalized and Rating Registered");
+    expect(rehardenedJourney?.kind === "create-flow" ? rehardenedJourney.flow.nodes.find((node) => node.id.includes("outcome"))?.customProperties["Claim basis"] : "").toBe("prompt-defined");
     expect(enforceSemanticTruthOnAtlasOperations(rehardened, graph)).toEqual(rehardened);
   });
 

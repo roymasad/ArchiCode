@@ -40,6 +40,7 @@ export const architectureNodeSchema = z.object({
 
 export const architectureLensNodeSchema = z.object({
   id: z.string().trim().min(1),
+  parentId: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1),
   type: z.string().trim().min(1),
   description: z.string().trim().min(1),
@@ -55,7 +56,7 @@ export const architectureLensEdgeSchema = z.object({
 });
 
 export const architectureLensPlanSchema = z.object({
-  id: z.enum(["functional", "user-journey", "data", "infrastructure"]),
+  id: z.enum(["functional", "user-journey", "runtime", "data", "infrastructure", "code"]),
   nodes: z.array(architectureLensNodeSchema).max(16).default([]),
   // Confidence is deliberately not provider-authored. Every relationship in this
   // envelope is an architectural interpretation; emission assigns evidence
@@ -73,7 +74,7 @@ export const architectureSpecSchema = z.object({
     visual: z.object({ backgroundColor: z.string().optional(), shape: z.string().optional() }).optional()
   }),
   architecture: z.array(architectureNodeSchema).default([]),
-  lenses: z.array(architectureLensPlanSchema).max(4).default([]),
+  lenses: z.array(architectureLensPlanSchema).max(6).default([]),
   edgeLabels: z.array(z.object({ source: z.string(), target: z.string(), label: z.string() })).default([]),
   subflowNames: z.array(z.string()).default([]),
   summary: z.string().default("")
@@ -81,8 +82,8 @@ export const architectureSpecSchema = z.object({
 
 export type ArchitectureSpec = z.infer<typeof architectureSpecSchema>;
 
-function connectedNodeIds(plan: ArchitectureLensPlan): Set<string> {
-  return new Set(plan.edges.flatMap((edge) => [edge.source, edge.target]));
+function lensScope(node: ArchitectureLensPlan["nodes"][number]): string {
+  return node.parentId ?? "root";
 }
 
 /**
@@ -94,12 +95,27 @@ function connectedNodeIds(plan: ArchitectureLensPlan): Set<string> {
 export function lensPlanQualityIssues(plan: ArchitectureLensPlan): string[] {
   const issues: string[] = [];
   const types = plan.nodes.map((node) => node.type.toLowerCase());
-  const connected = connectedNodeIds(plan);
   const grounded = plan.nodes.filter((node) => node.contextOnly || node.evidenceMembers.length > 0);
   if (plan.nodes.length < 2) issues.push("fewer than two useful nodes");
   if (grounded.length !== plan.nodes.length) issues.push("contains nodes without repository evidence");
-  if (plan.edges.length < Math.max(1, plan.nodes.length - 2)) issues.push("does not form a coherent relationship path");
-  if (plan.nodes.filter((node) => connected.has(node.id)).length < Math.max(2, plan.nodes.length - 1)) issues.push("leaves too many lens nodes disconnected");
+  const nodeById = new Map(plan.nodes.map((node) => [node.id, node]));
+  for (const node of plan.nodes) {
+    if (!node.parentId) continue;
+    if (node.parentId === node.id || !nodeById.has(node.parentId)) {
+      issues.push(`node ${node.id} references an invalid drill-down parent`);
+      continue;
+    }
+    const parent = nodeById.get(node.parentId);
+    if (parent?.parentId) issues.push("drill-down hierarchy exceeds one nested level");
+  }
+  for (const edge of plan.edges) {
+    const source = nodeById.get(edge.source);
+    const target = nodeById.get(edge.target);
+    if (source && target && lensScope(source) !== lensScope(target)) {
+      issues.push(`relationship ${edge.source} → ${edge.target} crosses perspective canvases`);
+    }
+  }
+  if (!plan.edges.length) issues.push("contains no useful directional relationships");
 
   if (plan.id === "functional") {
     const capabilityCount = types.filter((type) => /capability|outcome|product/.test(type)).length;
@@ -108,8 +124,10 @@ export function lensPlanQualityIssues(plan: ArchitectureLensPlan): string[] {
   if (plan.id === "user-journey") {
     const actorCount = plan.nodes.filter((node) => node.contextOnly || /actor|persona|user/.test(node.type.toLowerCase())).length;
     const orderedStepCount = types.filter((type) => /trigger|step|decision|outcome|action|journey/.test(type)).length;
+    const outcomeCount = types.filter((type) => type === "outcome").length;
     if (!actorCount) issues.push("has no actor or initiating context");
     if (orderedStepCount < 2) issues.push("does not contain ordered journey steps or outcomes");
+    if (!outcomeCount) issues.push("has no outcome");
   }
   if (plan.id === "data") {
     const roles = new Set<string>();
@@ -124,12 +142,29 @@ export function lensPlanQualityIssues(plan: ArchitectureLensPlan): string[] {
   if (plan.id === "infrastructure") {
     const roles = new Set<string>();
     for (const type of types) {
-      if (/pipeline|workflow|build|deploy/.test(type)) roles.add("delivery");
-      if (/artifact|package|image|bundle/.test(type)) roles.add("artifact");
-      if (/runtime|host|service|target|resource/.test(type)) roles.add("runtime");
-      if (/external|boundary|managed|provider/.test(type)) roles.add("boundary");
+      if (type === "delivery-automation") {
+        roles.add("delivery");
+      } else if (type === "build-artifact") {
+        roles.add("artifact");
+      } else if (type === "deployable" || type === "hosting" || type === "managed-resource") {
+        roles.add("runtime");
+      } else if (type === "external-boundary") {
+        roles.add("boundary");
+      } else {
+        if (/pipeline|workflow|build-job|deploy-job|automation/.test(type)) roles.add("delivery");
+        if (/artifact|package|image|bundle/.test(type)) roles.add("artifact");
+        if (/runtime|host|service|target|resource/.test(type)) roles.add("runtime");
+        if (/external|boundary|managed|provider/.test(type)) roles.add("boundary");
+      }
     }
     if (roles.size < 2) issues.push("does not connect delivery, artifacts, runtimes, or external boundaries");
+  }
+  if (plan.id === "runtime") {
+    const runtimeRoles = types.filter((type) => /runtime|entry|process|event|contract|boundary|effect/.test(type)).length;
+    if (runtimeRoles < Math.max(2, Math.ceil(plan.nodes.length / 2))) issues.push("is dominated by static implementation inventory instead of execution and integration roles");
+  }
+  if (plan.id === "code") {
+    if (plan.edges.length < Math.max(2, Math.floor(plan.nodes.length / 2))) issues.push("does not explain enough collaboration between implementation responsibilities");
   }
   return issues;
 }
@@ -179,9 +214,14 @@ export function transformArchitecture(input: {
   detail: CodebaseImportDetail;
   granularity: ModuleGraph["granularity"];
   semanticLinks?: ModuleGraph["semanticLinks"];
-  /** Hierarchy-independent repository structure used only to detect and normalize collapse. */
+  /** Hierarchy-independent repository structure used as deterministic ownership evidence. */
   baselineGraph?: ModuleGraph;
-}): { moduleGraph: ModuleGraph; annotations: ImportAnnotations; notes: string[]; autoAssignedFiles: string[] } | null {
+}): {
+  moduleGraph: ModuleGraph;
+  annotations: ImportAnnotations;
+  notes: string[];
+  placementBasis: Record<string, "anchor" | "dependency" | "semantic" | "structure" | "proximity">;
+} | null {
   const { spec, scan, parsed, fileGraph, inventory, levels, detail } = input;
   const levelCount = Number(levels);
   const notes: string[] = [];
@@ -201,7 +241,6 @@ export function transformArchitecture(input: {
   // 1. Sanitize node ids and build the node table.
   const nodes = new Map<string, WorkNode>();
   const normalizedIdByRawId = new Map<string, string>();
-  const deterministicallyPromotedNodeIds = new Set<string>();
   for (const nodeSpec of spec.architecture) {
     const rawId = nodeSpec.id.trim();
     const baseId = slugForClusterPath(rawId).replace(/^cluster-/, "");
@@ -285,6 +324,7 @@ export function transformArchitecture(input: {
     notes.push(`Ignored ${ignoredMemberClaims} architecture member claim${ignoredMemberClaims === 1 ? "" : "s"} that did not match the scanned repository.`);
   }
   const ownerByFile = new Map<string, string>();
+  const placementBasis = new Map<string, "anchor" | "dependency" | "semantic" | "structure" | "proximity">();
   for (const file of allFiles) {
     let best: Claim | null = null;
     for (const claim of claims) {
@@ -294,45 +334,99 @@ export function transformArchitecture(input: {
         best = claim;
       }
     }
-    if (best) ownerByFile.set(file, best.nodeId);
+    if (best) {
+      ownerByFile.set(file, best.nodeId);
+      placementBasis.set(file, "anchor");
+    }
   }
 
-  // Unclaimed files: attach to the node whose claimed files share the longest directory prefix.
-  const unclaimed = allFiles.filter((file) => !ownerByFile.has(file));
-  if (unclaimed.length) {
-    const dirOwners = new Map<string, string>();
-    for (const [file, owner] of ownerByFile) dirOwners.set(path.posix.dirname(file), owner);
-    let fallbackNode: WorkNode | null = null;
-    for (const file of unclaimed) {
-      let dir = path.posix.dirname(file);
-      let assigned = false;
-      while (true) {
-        const owner = dirOwners.get(dir);
-        if (owner) {
-          ownerByFile.set(file, owner);
-          assigned = true;
-          break;
-        }
-        if (dir === "." || dir === "") break;
-        dir = path.posix.dirname(dir);
-      }
-      if (!assigned) {
-        if (!fallbackNode) {
-          fallbackNode = {
-            id: "unassigned-files",
-            parentId: null,
-            spec: architectureNodeSchema.parse({ id: "unassigned-files", title: "Other Files", type: "tooling", description: "" }),
-            ownedFiles: [],
-            catalogClaims: [],
-            children: [],
-            tier: 1
-          };
-          nodes.set(fallbackNode.id, fallbackNode);
-        }
-        ownerByFile.set(file, fallbackNode.id);
+  // Provider paths are representative anchors, not an exhaustive ownership
+  // manifest. Compile every remaining file into those authored responsibilities
+  // using repository-derived affinity. This is the normal ownership algorithm,
+  // not a fallback or a reason to regenerate otherwise useful architecture.
+  const unanchored = allFiles.filter((file) => !ownerByFile.has(file));
+  if (unanchored.length) {
+    const anchorsByNode = new Map<string, string[]>();
+    for (const [file, owner] of ownerByFile) {
+      anchorsByNode.set(owner, [...(anchorsByNode.get(owner) ?? []), file]);
+    }
+    if (!anchorsByNode.size) return null;
+
+    const dependencyByFile = new Map<string, Map<string, number>>();
+    const addDependency = (source: string, target: string, weight: number): void => {
+      const links = dependencyByFile.get(source) ?? new Map<string, number>();
+      links.set(target, (links.get(target) ?? 0) + weight);
+      dependencyByFile.set(source, links);
+    };
+    for (const edge of fileGraph.edges) {
+      const weight = edge.occurrences ?? 1;
+      addDependency(edge.from, edge.to, weight);
+      addDependency(edge.to, edge.from, weight);
+    }
+    const semanticByFile = new Map<string, Map<string, number>>();
+    const addSemantic = (source: string, target: string, score: number): void => {
+      const links = semanticByFile.get(source) ?? new Map<string, number>();
+      links.set(target, Math.max(links.get(target) ?? 0, score));
+      semanticByFile.set(source, links);
+    };
+    for (const link of input.semanticLinks ?? []) {
+      addSemantic(link.source, link.target, link.score);
+      addSemantic(link.target, link.source, link.score);
+    }
+    const narrowBaselineOwner = new Map<string, string>();
+    const baselineClusters = [...(input.baselineGraph?.clusters ?? [])]
+      .sort((left, right) => left.files.length - right.files.length || right.tier - left.tier);
+    for (const cluster of baselineClusters) {
+      for (const file of cluster.files) {
+        if (!narrowBaselineOwner.has(file)) narrowBaselineOwner.set(file, cluster.id);
       }
     }
-    notes.push(`${unclaimed.length} file${unclaimed.length === 1 ? "" : "s"} were not claimed by the architecture and were auto-assigned.`);
+    const sharedDirectoryDepth = (left: string, right: string): number => {
+      const leftParts = path.posix.dirname(left).split("/").filter((part) => part && part !== ".");
+      const rightParts = path.posix.dirname(right).split("/").filter((part) => part && part !== ".");
+      let depth = 0;
+      while (depth < leftParts.length && leftParts[depth] === rightParts[depth]) depth += 1;
+      return depth;
+    };
+    for (const file of unanchored) {
+      const dependencyLinks = dependencyByFile.get(file) ?? new Map<string, number>();
+      const semanticLinks = semanticByFile.get(file) ?? new Map<string, number>();
+      const baselineOwner = narrowBaselineOwner.get(file);
+      const ranked = [...anchorsByNode].map(([nodeId, anchors]) => {
+        const dependency = anchors.reduce((sum, anchor) => sum + (dependencyLinks.get(anchor) ?? 0), 0);
+        const semantic = anchors.reduce((sum, anchor) => sum + (semanticLinks.get(anchor) ?? 0), 0);
+        const structure = baselineOwner
+          ? anchors.filter((anchor) => narrowBaselineOwner.get(anchor) === baselineOwner).length
+          : 0;
+        const proximity = Math.max(0, ...anchors.map((anchor) => sharedDirectoryDepth(file, anchor)));
+        const basis = dependency > 0
+          ? "dependency" as const
+          : semantic > 0
+            ? "semantic" as const
+            : structure > 0
+              ? "structure" as const
+              : "proximity" as const;
+        return { nodeId, dependency, semantic, structure, proximity, basis };
+      }).sort((left, right) =>
+        right.dependency - left.dependency
+        || right.semantic - left.semantic
+        || right.structure - left.structure
+        || right.proximity - left.proximity
+        || left.nodeId.localeCompare(right.nodeId));
+      const selected = ranked[0];
+      if (!selected) return null;
+      ownerByFile.set(file, selected.nodeId);
+      placementBasis.set(file, selected.basis);
+    }
+    const counts = new Map<string, number>();
+    for (const file of unanchored) {
+      const basis = placementBasis.get(file) ?? "proximity";
+      counts.set(basis, (counts.get(basis) ?? 0) + 1);
+    }
+    notes.push(
+      `Compiled ${unanchored.length} non-anchor file${unanchored.length === 1 ? "" : "s"} into provider-authored responsibilities `
+      + `using repository affinity (${[...counts].map(([basis, count]) => `${basis}: ${count}`).join(", ")}).`
+    );
   }
   for (const [file, owner] of ownerByFile) nodes.get(owner)?.ownedFiles.push(file);
 
@@ -416,94 +510,6 @@ export function transformArchitecture(input: {
     }
     return collected;
   };
-
-  // A provider can legally claim the entire repository with one broad root. If the
-  // hierarchy-independent baseline proves that this merged several peer areas, restore
-  // those peers inside the user's requested depth instead of accepting an opaque root
-  // or inventing an extra level. This is deterministic structural normalization, and is
-  // reported in notes so it is never mistaken for provider-authored organization.
-  if (levelCount > 1 && input.baselineGraph) {
-    const roots = [...nodes.values()].filter((node) => !node.parentId);
-    const baselineRoots = input.baselineGraph.clusters.filter((cluster) => cluster.tier === 1 && cluster.files.length);
-    const dominant = [...roots].sort((left, right) => subtreeFiles(right).length - subtreeFiles(left).length)[0];
-    const baselineLargest = Math.max(0, ...baselineRoots.map((cluster) => cluster.files.length));
-    const dominantFiles = dominant ? subtreeFiles(dominant) : [];
-    const dominantChildren = dominant
-      ? [...nodes.values()].filter((node) => node.parentId === dominant.id)
-      : [];
-    if (
-      dominant
-      && !dominantChildren.length
-      && baselineRoots.length >= 3
-      && dominantFiles.length > baselineLargest * 1.5
-    ) {
-      const dominantFileSet = new Set(dominant.ownedFiles);
-      const assigned = new Set<string>();
-      const partitions = baselineRoots.flatMap((baselineRoot) => {
-        const files = baselineRoot.files.filter((file) => dominantFileSet.has(file) && !assigned.has(file));
-        for (const file of files) assigned.add(file);
-        return files.length ? [{ key: baselineRoot.id, title: baselineRoot.title, files }] : [];
-      });
-      const residual = dominant.ownedFiles.filter((file) => !assigned.has(file));
-      if (residual.length) {
-        partitions.push({
-          key: `${dominant.id}-direct`,
-          title: `${dominant.spec.title} · Direct Responsibilities`,
-          files: residual
-        });
-      }
-      const availableRootSlots = Math.max(2, SCOPE_BUDGET[detail] - roots.length + 1);
-      let boundedPartitions = partitions;
-      if (partitions.length > availableRootSlots) {
-        const ranked = [...partitions].sort((left, right) => right.files.length - left.files.length);
-        const retained = ranked.slice(0, availableRootSlots - 1);
-        const overflow = ranked.slice(availableRootSlots - 1);
-        boundedPartitions = [
-          ...retained,
-          {
-            key: `${dominant.id}-supporting`,
-            title: `${dominant.spec.title} · Supporting Areas`,
-            files: overflow.flatMap((partition) => partition.files)
-          }
-        ];
-      }
-      if (boundedPartitions.length >= 3) {
-        nodes.delete(dominant.id);
-        for (const partition of boundedPartitions) {
-          const rawBaseId = slugForClusterPath(`normalized-${partition.key}`).replace(/^cluster-/, "");
-          let id = rawBaseId;
-          for (let suffix = 2; nodes.has(id); suffix += 1) id = `${rawBaseId}-${suffix}`;
-          const catalogClaims = dominant.catalogClaims.filter((claimId) => {
-            const item = itemsById.get(claimId);
-            return item ? partition.files.includes(item.catalog.file) : false;
-          });
-          nodes.set(id, {
-            id,
-            parentId: null,
-            spec: architectureNodeSchema.parse({
-              ...dominant.spec,
-              id,
-              parentId: null,
-              title: partition.title,
-              description: "",
-              members: [],
-              catalogItems: []
-            }),
-            ownedFiles: partition.files,
-            catalogClaims,
-            children: [],
-            tier: 1
-          });
-          deterministicallyPromotedNodeIds.add(id);
-        }
-        notes.push(
-          `Rebalanced collapsed provider hierarchy: "${dominant.spec.title}" placed ${dominantFiles.length} repository files under one root, `
-          + `while the hierarchy-independent baseline showed ${partitions.length} distinct peer areas. `
-          + `Promoted ${boundedPartitions.length} evidence-backed areas to tier 1 without increasing the requested ${levelCount}-level depth.`
-        );
-      }
-    }
-  }
 
   const languageByFile = new Map(scan.files.map((file) => [file.relPath, file.language]));
   const parsedByFile = new Map(parsed.map((file) => [file.relPath, file]));
@@ -615,7 +621,7 @@ export function transformArchitecture(input: {
       acceptanceCriteria: spec.projectNode.acceptanceCriteria,
       visual: spec.projectNode.visual
     },
-    clusters: [...nodes.values()].filter((node) => !deterministicallyPromotedNodeIds.has(node.id)).map((node) => ({
+    clusters: [...nodes.values()].map((node) => ({
       id: clusterIdFor(node.id),
       title: node.spec.title,
       type: node.spec.type,
@@ -662,7 +668,7 @@ export function transformArchitecture(input: {
     moduleGraph: enrichModuleGraph(moduleGraph, scan),
     annotations,
     notes,
-    autoAssignedFiles: unclaimed
+    placementBasis: Object.fromEntries(placementBasis)
   };
 }
 
@@ -670,31 +676,8 @@ const CHILDREN_PER_PARENT: Record<CodebaseImportDetail, number> = { light: 4, ba
 const GENERATED_CHILDREN_PER_ROOT: Record<CodebaseImportDetail, number> = { light: 16, balanced: 36, deep: 60 };
 const MIN_FILES_TO_DEEPEN = 5;
 
-/** Group files by the next directory segment under their common prefix; fall back to per-file. */
+/** Group files only when the repository exposes a real directory partition. */
 function partitionFilesByPath(files: string[]): Array<{ key: string; files: string[] }> {
-  const partitionFlatFiles = (flatFiles: string[]): Array<{ key: string; files: string[] }> => {
-    // Flat source roots commonly pair an implementation with a declaration,
-    // test, generated companion, or platform variant. Keep those families
-    // together so a drill-down explains a responsibility rather than exposing
-    // separate Foo.c/Foo.h inventory nodes.
-    const families = new Map<string, string[]>();
-    for (const file of flatFiles) {
-      const dir = path.posix.dirname(file);
-      const basename = path.posix.basename(file);
-      const stem = basename
-        .replace(/\.(?:test|tests|spec|generated|gen)$/i, "")
-        .replace(/\.[^.]+$/, "");
-      const key = dir === "." ? stem : `${dir}/${stem}`;
-      const family = families.get(key) ?? [];
-      family.push(file);
-      families.set(key, family);
-    }
-    return [...families.entries()].map(([key, familyFiles]) => ({
-      key: familyFiles.length > 1 ? key : familyFiles[0],
-      files: familyFiles
-    }));
-  };
-
   const dirs = files.map((file) => path.posix.dirname(file));
   let prefix = dirs[0] ?? "";
   for (const dir of dirs) {
@@ -716,12 +699,14 @@ function partitionFilesByPath(files: string[]): Array<{ key: string; files: stri
     list.push(file);
     groups.set(key, list);
   }
-  const directoryPartitions = [...groups.entries()].map(([key, groupFiles]) => ({ key, files: groupFiles }));
-  const directPartitions = partitionFlatFiles(directFiles);
-  if (directoryPartitions.length + directPartitions.length >= 2) {
-    return [...directoryPartitions, ...directPartitions];
-  }
-  return partitionFlatFiles(files);
+  const directoryPartitions = [...groups.entries()]
+    .filter(([, groupFiles]) => groupFiles.length >= 2)
+    .map(([key, groupFiles]) => ({ key, files: groupFiles }));
+  const directPartition = directFiles.length >= 2
+    ? [{ key: prefix ? `${prefix}/direct` : "direct", files: directFiles }]
+    : [];
+  const partitions = [...directoryPartitions, ...directPartition];
+  return partitions.length >= 2 ? partitions : [];
 }
 
 /** Production structure gets the detail budget before mirrored tests, assets, and config. */
@@ -809,10 +794,9 @@ function deepenLeafClusters(
       partitions.sort((a, b) => architecturalPriority(b) - architecturalPriority(a) || a.key.localeCompare(b.key));
       const effectiveBudget = Math.max(Math.min(budget, remainingRootBudget), guaranteedMinimalSplit ? 3 : 0);
       if (partitions.length > effectiveBudget) {
-        const kept = partitions.slice(0, effectiveBudget - 1);
-        const merged = partitions.slice(effectiveBudget - 1);
-        kept.push({ key: `${cluster.path}/(other)`, files: merged.flatMap((partition) => partition.files) });
-        partitions = kept;
+        // Keep overflow owned by the honest parent instead of manufacturing an
+        // opaque "Other" drill-down merely to satisfy the visual budget.
+        partitions = partitions.slice(0, effectiveBudget);
       }
       for (const partition of partitions) {
         const isSingleFile = partition.files.length === 1 && partition.key === partition.files[0];
@@ -820,9 +804,7 @@ function deepenLeafClusters(
         const child: ModuleCluster = {
           id: uniqueClusterId(clusters, slugForClusterPath(partition.key)),
           path: partition.key,
-          title: partition.key.endsWith("/(other)")
-            ? `${cluster.title} · Other`
-            : humanizeSegment(partition.key.split("/").pop() ?? partition.key),
+          title: humanizeSegment(partition.key.split("/").pop() ?? partition.key),
           unit: isSingleFile ? "file" : "component",
           tier: cluster.tier + 1,
           parentClusterId: cluster.id,

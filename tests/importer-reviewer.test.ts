@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -139,8 +139,8 @@ function response(edits: unknown[], findings: string[] = []): string {
 }
 
 describe("agentic importer architecture review", () => {
-  it("keeps the user-facing review budgets at light 5, balanced 10, deep 15, and ultra 30", () => {
-    expect(codebaseReviewPartitionBudget).toEqual({ light: 5, balanced: 10, deep: 15, ultra: 30 });
+  it("keeps the user-facing review budgets bounded at light 3, balanced 6, deep 15, and ultra 30", () => {
+    expect(codebaseReviewPartitionBudget).toEqual({ light: 3, balanced: 6, deep: 15, ultra: 30 });
   });
 
   it("spends a constrained repair budget on the objectively failed perspective", async () => {
@@ -250,7 +250,7 @@ describe("agentic importer architecture review", () => {
 
     expect(first.ledger.status).toBe("partial");
     expect(first.ledger.reviewedUnits).toBe(1);
-    expect(firstRunCalls).toBe(5);
+    expect(firstRunCalls).toBe(3);
 
     let resumedCalls = 0;
     const progress: string[] = [];
@@ -277,6 +277,41 @@ describe("agentic importer architecture review", () => {
       expect.objectContaining({ kind: "initial", status: "partial", completedUnits: 1 }),
       expect.objectContaining({ kind: "resume", status: "complete", startingCompletedUnits: 1, completedUnits: 1 })
     ]);
+  });
+
+  it("reuses a completed review checkpoint without another provider call", async () => {
+    const input = await fixture();
+    const first = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      callProvider: async () => response([])
+    });
+    expect(first.ledger.status).toBe("complete");
+    expect(first.ledger.reviewedUnits).toBe(1);
+
+    let resumedCalls = 0;
+    const progress: string[] = [];
+    const resumed = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      onProgress: (item) => progress.push(item.label),
+      callProvider: async () => {
+        resumedCalls += 1;
+        throw new Error("A completed review partition was repeated.");
+      }
+    });
+
+    expect(resumedCalls).toBe(0);
+    expect(resumed.ledger.status).toBe("complete");
+    expect(resumed.ledger.reviewedUnits).toBe(1);
+    expect(resumed.ledger.resumeCount).toBe(1);
+    expect(progress).toContain("Resuming generated architecture review (1/1)");
   });
 
   it("lists exact runtime concept roles and completes that partition after checkpoint resume", async () => {
@@ -306,6 +341,7 @@ describe("agentic importer architecture review", () => {
       effort: "light",
       maxUnits: 1,
       persistLedger: true,
+      requiredFlowIssues: [{ flowId: runtime.flow.id, issues: ["runtime perspective needs a grounded settings step"] }],
       callProvider: async (prompt) => {
         firstPrompts.push(prompt);
         return response([invalidConcept]);
@@ -314,10 +350,11 @@ describe("agentic importer architecture review", () => {
 
     expect(first.ledger.status).toBe("partial");
     expect(first.ledger.reviewedUnits).toBe(0);
-    expect(firstPrompts).toHaveLength(4);
+    expect(firstPrompts).toHaveLength(2);
     expect(firstPrompts[0]).toContain('"runtime-integrations": [');
     expect(firstPrompts[0]).toContain('"runtime-step"');
     expect(firstPrompts[0]).toContain('"external-boundary"');
+    expect(firstPrompts[0]).toContain("never merge separate entrypoints into one shared step");
     expect(firstPrompts[0]).not.toContain('"type": "capability"');
     expect(firstPrompts[1]).toContain("Allowed types: runtime-step, external-boundary, data-contract, event");
 
@@ -328,6 +365,7 @@ describe("agentic importer architecture review", () => {
       effort: "light",
       maxUnits: 1,
       persistLedger: true,
+      requiredFlowIssues: [{ flowId: runtime.flow.id, issues: ["runtime perspective needs a grounded settings step"] }],
       callProvider: async (prompt) => {
         resumedCalls += 1;
         expect(prompt).toContain('"type": "runtime-step"');
@@ -399,8 +437,8 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(result.ledger.appliedEdits).toBe(0);
-    expect(result.ledger.rejectedBatches).toBe(4);
-    expect(result.ledger.rejectedBatchReasons).toHaveLength(4);
+    expect(result.ledger.rejectedBatches).toBe(2);
+    expect(result.ledger.rejectedBatchReasons).toHaveLength(2);
     expect(result.ledger.unitResults[0].rejectedBatches[0].reasons.join(" ")).toContain("does not exist");
     expect(result.ledger.unresolved[0]).toContain("could not produce a valid safe patch");
     const reviewedCore = result.operations.find((operation) => operation.kind === "create-node" && operation.flowId === "flow-base" && operation.node.id === "node-core");
@@ -448,6 +486,121 @@ describe("agentic importer architecture review", () => {
     expect(core?.kind === "create-node" ? core.node.title : undefined).toBe("Core");
   });
 
+  it("preserves the safe graph when deterministic post-processing changes protected evidence", async () => {
+    const input = await fixture();
+    const perspective = input.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    if (perspective?.kind !== "create-flow") throw new Error("Expected product-capabilities perspective.");
+    const baselineCore = perspective.flow.nodes.find((item) => item.id === "node-core");
+    if (!baselineCore) throw new Error("Expected canonical core subject in perspective.");
+    baselineCore.customProperties["Claim basis"] = "evidence-bounded";
+    let calls = 0;
+
+    const result = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      callProvider: async () => {
+        calls += 1;
+        return response([{
+          kind: "update-node",
+          flowId: "flow-base",
+          nodeId: "node-core",
+          patch: {
+            description: "A valid provider description that triggers deterministic semantic normalization."
+          },
+          reason: "Exercise the post-processing safety boundary.",
+          citations: [{ path: "src/core.ts", line: 1, fact: "exports loadAccount" }]
+        }]);
+      },
+      validateCandidateOperations: (candidate) => {
+        const normalized = structuredClone(candidate);
+        const normalizedPerspective = normalized.find((operation) =>
+          operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+        if (normalizedPerspective?.kind === "create-flow") {
+          const normalizedCore = normalizedPerspective.flow.nodes.find((item) => item.id === "node-core");
+          if (normalizedCore) normalizedCore.customProperties["Claim basis"] = "implemented-durable";
+        }
+        return { operations: normalized };
+      }
+    });
+
+    expect(calls).toBe(1);
+    expect(result.ledger.status).toBe("complete");
+    expect(result.ledger.reviewedUnits).toBe(1);
+    expect(result.ledger.appliedEdits).toBe(0);
+    expect(result.ledger.rejectedBatches).toBe(1);
+    expect(result.ledger.rejectedBatchReasons[0].reasons.join(" ")).toContain(
+      "changed protected evidence property Claim basis"
+    );
+    const reviewedPerspective = result.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    const reviewedCore = reviewedPerspective?.kind === "create-flow"
+      ? reviewedPerspective.flow.nodes.find((item) => item.id === "node-core")
+      : undefined;
+    expect(reviewedCore?.customProperties["Claim basis"]).toBe("evidence-bounded");
+  });
+
+  it("discards an unsafe saved review checkpoint and restarts from the valid baseline", async () => {
+    const input = await fixture();
+    const perspective = input.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    if (perspective?.kind !== "create-flow") throw new Error("Expected product-capabilities perspective.");
+    const baselineCore = perspective.flow.nodes.find((item) => item.id === "node-core");
+    if (!baselineCore) throw new Error("Expected canonical core subject in perspective.");
+    baselineCore.customProperties["Claim basis"] = "evidence-bounded";
+
+    const first = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      callProvider: async () => response([])
+    });
+    expect(first.ledger.status).toBe("complete");
+
+    const checkpointPath = path.join(input.projectRoot, ".archicode", "runtime", "import-review-checkpoint.json");
+    const checkpoint = JSON.parse(await readFile(checkpointPath, "utf8"));
+    const savedPerspective = checkpoint.operations.find((operation: ResearchGraphOperation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    if (savedPerspective?.kind !== "create-flow") throw new Error("Expected saved product-capabilities perspective.");
+    const savedCore = savedPerspective.flow.nodes.find((item: ArchicodeNode) => item.id === "node-core");
+    if (!savedCore) throw new Error("Expected saved canonical core subject.");
+    savedCore.customProperties["Claim basis"] = "implemented-durable";
+    await writeFile(checkpointPath, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
+
+    const progress: string[] = [];
+    let calls = 0;
+    const restarted = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "light",
+      maxUnits: 1,
+      persistLedger: true,
+      onProgress: (item) => progress.push(item.label),
+      callProvider: async () => {
+        calls += 1;
+        return response([]);
+      }
+    });
+
+    expect(calls).toBe(1);
+    expect(restarted.ledger.status).toBe("complete");
+    expect(restarted.ledger.resumeCount).toBe(0);
+    expect(progress).toContain("Restarting generated architecture review from its safe baseline");
+    expect(restarted.ledger.limitations.join(" ")).toContain(
+      "discarded because it violated protected graph evidence"
+    );
+    const restartedPerspective = restarted.operations.find((operation) =>
+      operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    const restartedCore = restartedPerspective?.kind === "create-flow"
+      ? restartedPerspective.flow.nodes.find((item) => item.id === "node-core")
+      : undefined;
+    expect(restartedCore?.customProperties["Claim basis"]).toBe("evidence-bounded");
+  });
+
   it("rejects citations to real repository files whose raw source was not supplied to that partition", async () => {
     const input = await fixture();
     for (let index = 0; index < 15; index += 1) {
@@ -475,7 +628,7 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(result.ledger.appliedEdits).toBe(0);
-    expect(result.ledger.rejectedBatches).toBe(4);
+    expect(result.ledger.rejectedBatches).toBe(2);
     expect(result.ledger.unresolved.join(" ")).toContain("was not included in raw source supplied to this review partition");
     expect(result.ledger.citedSourceFiles).not.toContain("src/extra-14.ts");
   });
@@ -554,12 +707,17 @@ describe("agentic importer architecture review", () => {
         expect(prompt).toContain("availableReusableSubjects");
         expect(prompt).toContain('"subjectRefId":"code:ui"');
         expect(prompt).toContain("Structural perspective repair IS supported");
+        expect(prompt).toContain("connects it directly to a subject already present in completeFlowOverview");
         return response([
           {
             kind: "include-subject",
             flowId: "flow-base--product-capabilities",
             subjectRefId: "code:ui",
-            patch: { title: "View Account Details", type: "capability" },
+            patch: {
+              title: "View Account Details",
+              description: "Lets a person request and inspect the account information loaded by the screen.",
+              type: "capability"
+            },
             reason: "The UI is a canonical implementation subject needed to show the capability consumer.",
             citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
           },
@@ -583,6 +741,66 @@ describe("agentic importer architecture review", () => {
       expect(reviewed.flow.nodes.some((item) => item.subjectRef?.id === "code:ui" && item.title === "View Account Details" && item.type === "capability")).toBe(true);
       expect(reviewed.flow.edges.some((edge) => edge.label === "loads account details from" && edge.evidence?.origin === "inferred")).toBe(true);
       expect(reviewed.flow.perspective?.coverage).toEqual({ subjects: 2, relations: 1, observedRelations: 0, inferredRelations: 1 });
+    }
+  });
+
+  it("rejects an included subject that only connects to another newly added lens node", async () => {
+    const input = await fixture();
+    const perspective = input.operations.find((operation) => operation.kind === "create-flow");
+    if (!perspective || perspective.kind !== "create-flow") throw new Error("Expected perspective fixture.");
+    perspective.flow.nodes = perspective.flow.nodes.filter((item) => item.subjectRef?.id !== "code:ui");
+    let attempts = 0;
+    const result = await reviewArchitectureAtlasOperations({
+      ...input,
+      baseFlowId: "flow-base",
+      effort: "balanced",
+      maxUnits: 20,
+      callProvider: async (prompt) => {
+        if (!prompt.includes("flow-base--product-capabilities-part-1")) return response([]);
+        attempts += 1;
+        if (attempts > 1) {
+          expect(prompt).toContain("must connect directly to a subject that already exists");
+          return response([]);
+        }
+        return response([
+          {
+            kind: "include-subject",
+            flowId: "flow-base--product-capabilities",
+            subjectRefId: "code:ui",
+            patch: {
+              title: "View Account Details",
+              description: "Lets a person request account information through the screen.",
+              type: "capability"
+            },
+            reason: "The canonical UI subject represents the implemented capability.",
+            citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
+          },
+          {
+            kind: "create-lens-concept",
+            flowId: "flow-base--product-capabilities",
+            nodeKey: "account-result",
+            title: "Receive Account Result",
+            type: "outcome",
+            description: "The person receives the requested account information.",
+            relationships: [{
+              direction: "to-concept",
+              subjectRefId: "code:ui",
+              label: "is presented by"
+            }],
+            reason: "The result explains the user-visible outcome.",
+            citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
+          }
+        ]);
+      }
+    });
+
+    expect(attempts).toBe(2);
+    expect(result.ledger.rejectedBatches).toBe(1);
+    expect(result.ledger.appliedEdits).toBe(0);
+    const reviewed = result.operations.find((operation) => operation.kind === "create-flow" && operation.flow.id === "flow-base--product-capabilities");
+    if (reviewed?.kind === "create-flow") {
+      expect(reviewed.flow.nodes.some((item) => item.subjectRef?.id === "code:ui")).toBe(false);
+      expect(reviewed.flow.nodes.some((item) => item.title === "Receive Account Result")).toBe(false);
     }
   });
 
@@ -614,7 +832,7 @@ describe("agentic importer architecture review", () => {
     )).toThrow("does not fit the product-capabilities perspective");
   });
 
-  it("deterministically removes legacy Modules hierarchy before reviewing a resumed checkpoint", async () => {
+  it("preserves provider-authored Modules drill-down presentation during review", async () => {
     const input = await fixture();
     const modules = input.operations.find((operation) => operation.kind === "create-flow");
     if (!modules || modules.kind !== "create-flow" || !modules.flow.perspective) throw new Error("Expected perspective fixture.");
@@ -624,26 +842,19 @@ describe("agentic importer architecture review", () => {
     modules.flow.nodes = modules.flow.nodes.map((item) =>
       item.id === "node-project" ? item : { ...item, groupId: "group-core" }
     );
-    const progressLabels: string[] = [];
     const result = await reviewArchitectureAtlasOperations({
       ...input,
       baseFlowId: "flow-base",
       effort: "light",
       maxUnits: 1,
-      requiredFlowIssues: [{
-        flowId: modules.flow.id,
-        issues: ["the module view recreates an ownership hierarchy instead of showing peer implementation collaborators"]
-      }],
-      onProgress: (progress) => progressLabels.push(progress.label),
       callProvider: async () => response([])
     });
 
     const reviewed = result.operations.find((operation) => operation.kind === "create-flow" && operation.flow.id === modules.flow.id);
     if (!reviewed || reviewed.kind !== "create-flow") throw new Error("Expected reviewed Modules flow.");
-    expect(reviewed.flow.groups).toEqual([]);
+    expect(reviewed.flow.groups).toEqual([{ id: "group-core", name: "Core hierarchy" }]);
     expect(reviewed.flow.subflows).toEqual([]);
-    expect(reviewed.flow.nodes.every((item) => !item.groupId && !item.subflowId)).toBe(true);
-    expect(progressLabels).toContain("Updating resumed module collaboration view");
+    expect(reviewed.flow.nodes.filter((item) => item.id !== "node-project").every((item) => item.groupId === "group-core")).toBe(true);
     expect(result.ledger.status).toBe("complete");
   });
 
@@ -740,7 +951,11 @@ describe("agentic importer architecture review", () => {
             kind: "include-subject",
             flowId: "flow-base--product-capabilities",
             subjectRefId: "code:ui",
-            patch: { type: "capability" },
+            patch: {
+              title: "View Account Details",
+              description: "Lets a person request and inspect account information through the screen.",
+              type: "capability"
+            },
             reason: "The canonical UI subject is required by the capability flow.",
             citations: [{ path: "src/ui.ts", line: 2, fact: "Screen consumes loadAccount" }]
           },
@@ -791,6 +1006,7 @@ describe("agentic importer architecture review", () => {
   it("aborts an inactive provider attempt and succeeds on the single automatic retry", async () => {
     const input = await fixture();
     let calls = 0;
+    const structuredSchemas: Array<Record<string, unknown> | undefined> = [];
     const result = await reviewArchitectureAtlasOperations({
       ...input,
       baseFlowId: "flow-base",
@@ -801,6 +1017,7 @@ describe("agentic importer architecture review", () => {
       activeGraceMs: 0,
       callProvider: async (_prompt, options) => {
         calls += 1;
+        structuredSchemas.push(options?.structuredOutputSchema);
         if (calls > 1) return response([]);
         return await new Promise<string>((_resolve, reject) => {
           options?.signal?.addEventListener("abort", () => reject(new Error("aborted stalled attempt")), { once: true });
@@ -809,6 +1026,10 @@ describe("agentic importer architecture review", () => {
     });
 
     expect(calls).toBe(2);
+    expect(structuredSchemas).toEqual([
+      expect.objectContaining({ required: ["archicodeImportReview"] }),
+      expect.objectContaining({ required: ["archicodeImportReview"] })
+    ]);
     expect(result.ledger.reviewedUnits).toBe(1);
     expect(result.ledger.failedProviderAttempts).toBe(1);
     expect(result.ledger.unitResults[0].failedProviderAttempts).toBe(1);
@@ -819,6 +1040,7 @@ describe("agentic importer architecture review", () => {
   it("continues to later partitions when earlier partitions exhaust their retries", async () => {
     const input = await fixture();
     let calls = 0;
+    const progress: string[] = [];
     const result = await reviewArchitectureAtlasOperations({
       ...input,
       baseFlowId: "flow-base",
@@ -827,6 +1049,7 @@ describe("agentic importer architecture review", () => {
       inactivityTimeoutMs: 25,
       partitionTimeoutMs: 200,
       activeGraceMs: 0,
+      onProgress: (item) => progress.push(item.label),
       callProvider: async (_prompt, options) => {
         calls += 1;
         return await new Promise<string>((_resolve, reject) => {
@@ -843,6 +1066,11 @@ describe("agentic importer architecture review", () => {
     expect(result.ledger.unresolved.filter((item) => item.includes("provider review could not produce a valid safe patch"))).toHaveLength(result.ledger.totalUnits);
     expect(result.ledger.limitations.some((item) => /review questions remain unresolved and were not converted into graph truth/.test(item))).toBe(false);
     expect(result.ledger.limitations.some((item) => item.includes("consecutive units"))).toBe(false);
+    const displayedPartitions = progress.flatMap((label) => {
+      const match = label.match(/generated architecture(?: review)? \((\d+)\//);
+      return match ? [Number(match[1])] : [];
+    });
+    expect(displayedPartitions).toEqual(expect.arrayContaining([1, 2]));
   });
 
   it("detects changes to stable subject identity and extracted evidence", async () => {

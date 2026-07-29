@@ -702,8 +702,8 @@ export type CodebaseMappingGranularity = z.infer<typeof codebaseMappingGranulari
 
 /** Maximum post-import LLM review partitions for each user-facing review-effort choice. */
 export const codebaseReviewPartitionBudget = {
-  light: 5,
-  balanced: 10,
+  light: 3,
+  balanced: 6,
   deep: 15,
   ultra: 30
 } as const;

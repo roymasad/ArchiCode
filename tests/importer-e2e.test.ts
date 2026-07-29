@@ -76,21 +76,25 @@ describe("importer end-to-end (dogfood on this repository)", () => {
         contextWindowTokens: 131_072,
         contextWindowSource: "detected-model"
       },
-      settings: { levels: "1", detail: "light", granularity: "system", reviewEffort: "light", reviewMaxUnits: 5, semanticEnabled: false }
+      settings: { levels: "1", detail: "light", granularity: "system", reviewEffort: "light", reviewMaxUnits: 3, semanticEnabled: false }
     });
     expect(latest.durationMs).toBeGreaterThanOrEqual(0);
     expect(history).toContain(`${latest.runId}.json`);
     expect(latestText).not.toMatch(/apiKey|authorization|secret/i);
   });
 
-  it("blocks publication when any source file requires lower-fidelity structural parsing", async () => {
+  it("reports lower-fidelity structural parsing instead of silently hiding it", async () => {
+    const progress: string[] = [];
     await expect(runCodebaseImport({
       projectRoot: path.resolve(process.cwd()),
       flowId: "flow-dogfood",
       levels: "3",
       detail: "balanced",
       granularity: "component",
-      codebaseHints: ["TypeScript", "Electron", "React"]
-    })).rejects.toThrow("No structural-parser fallback graph was generated");
+      codebaseHints: ["TypeScript", "Electron", "React"],
+      onProgress: (item) => progress.push(`${item.label}: ${item.detail ?? ""}`)
+    })).rejects.toThrow("Human architecture quality gate failed");
+    expect(progress.join("\n")).toContain("Using structural evidence for unsupported parser languages");
+    expect(progress.join("\n")).toContain("symbol and call fidelity is lower");
   }, 60_000);
 });

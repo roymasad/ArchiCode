@@ -199,9 +199,10 @@ function unitInterval(value: number | undefined, fallback = 0): number {
 }
 
 /**
- * Produces a conservative evidence-based accuracy estimate. Provider-authored
- * confidence is intentionally excluded. Review effort places an uncertainty
- * ceiling on the result so a Light review cannot imply near-perfect certainty.
+ * Produces one user-facing map-quality score. Flow-local advisories are averaged
+ * instead of accumulated globally, while the existing global review contributes
+ * a bounded cross-flow consistency signal. Evidence and completed review work
+ * support the score without imposing arbitrary review-effort ceilings.
  */
 export function estimateImportAccuracy(input: {
   quality?: ImportQualityReport;
@@ -213,48 +214,58 @@ export function estimateImportAccuracy(input: {
     selectedUnits: number;
     possibleUnits: number;
     status: "running" | "complete" | "partial" | "failed";
+    /** Material consistency findings from the existing audit-only global review. */
+    globalConsistencyFindings?: string[];
   };
   operationsApplied: number;
   operationsFailed: number;
 }): ImportAccuracyEstimate {
   const quality = input.quality;
-  const corePerspectiveIds = new Set(["system", "functional", "code"]);
-  const populatedCorePerspectives = quality?.perspectiveCoverage
-    .filter((perspective) => corePerspectiveIds.has(perspective.id) && perspective.subjects > 0).length ?? 0;
-  const corePerspectiveCoverage = populatedCorePerspectives / corePerspectiveIds.size;
+  const flowAssessments = quality?.flowQuality ?? [];
+  const flowCoherence = unitInterval(
+    flowAssessments.length
+      ? flowAssessments.reduce((sum, flow) => sum + flow.score, 0) / (flowAssessments.length * 100)
+      : (quality?.humanUsefulnessScore ?? 50) / 100
+  );
+  const globalFindings = input.review?.globalConsistencyFindings;
+  const materialGlobalFindings = globalFindings === undefined
+    ? undefined
+    : dedupeMessages(globalFindings).length;
+  const crossFlowConsistency = materialGlobalFindings === undefined
+    ? flowCoherence
+    : Math.max(0.6, 1 - (materialGlobalFindings * 0.1));
+  const evidenceSignals = [
+    unitInterval(quality?.sourceCoverage, 0.5),
+    unitInterval(quality?.parserCoverage, 0.5),
+    unitInterval(input.resolutionRate),
+    unitInterval(quality?.typedEdgeRate, 0.5),
+    unitInterval(quality?.entrypointCoverage, 0.5),
+    unitInterval((quality?.architectureFitnessScore ?? 50) / 100)
+  ];
+  const evidenceConfidence = evidenceSignals.reduce((sum, value) => sum + value, 0) / evidenceSignals.length;
   const reviewCompletion = input.review
     ? unitInterval(input.review.reviewedUnits / Math.max(1, input.review.selectedUnits))
     : 0;
-  const reviewBreadth = input.review
-    ? unitInterval(input.review.selectedUnits / Math.max(1, input.review.possibleUnits))
-    : 0;
-  const operationSuccess = unitInterval(
-    input.operationsApplied / Math.max(1, input.operationsApplied + input.operationsFailed),
-    input.operationsFailed ? 0 : 1
-  );
+  const reviewDepth = { light: 0.85, balanced: 0.9, deep: 0.95, ultra: 1 }[input.reviewEffort];
+  const reviewSignal = reviewCompletion * reviewDepth;
   const rawScore = 100 * (
-    (0.15 * unitInterval(quality?.sourceCoverage, 0.5))
-    + (0.08 * unitInterval(quality?.parserCoverage, 0.5))
-    + (0.08 * unitInterval(input.resolutionRate))
-    + (0.08 * unitInterval(quality?.typedEdgeRate, 0.5))
-    + (0.08 * unitInterval(quality?.entrypointCoverage, 0.5))
-    + (0.15 * unitInterval((quality?.architectureFitnessScore ?? 50) / 100))
-    + (0.08 * unitInterval(corePerspectiveCoverage))
-    + (0.08 * reviewCompletion * (0.75 + (0.25 * reviewBreadth)))
-    + (0.05 * operationSuccess)
-    + (0.17 * unitInterval((quality?.humanUsefulnessScore ?? 50) / 100))
+    (0.6 * flowCoherence)
+    + (0.2 * crossFlowConsistency)
+    + (0.15 * evidenceConfidence)
+    + (0.05 * reviewSignal)
   );
-  const effortCeiling = { light: 85, balanced: 90, deep: 95, ultra: 97 }[input.reviewEffort];
   const synthesisStatus = input.architectureSynthesisStatus ?? "complete";
   const synthesisCeiling = synthesisStatus === "topology-fallback"
     ? 55
     : synthesisStatus === "recovered"
       ? 55
-      : effortCeiling;
-  const failedReviewPenalty = input.review?.status === "failed" ? 15 : 0;
-  const usefulness = quality?.humanUsefulnessScore ?? 50;
-  const usefulnessCeiling = usefulness >= 90 ? 100 : usefulness >= 75 ? 89 : usefulness >= 60 ? 74 : 59;
-  const score = Math.max(0, Math.min(effortCeiling, synthesisCeiling, usefulnessCeiling, Math.round(rawScore - failedReviewPenalty)));
+      : 100;
+  const hasBlockingQualityFailure = input.operationsFailed > 0
+    || (quality?.architectureCriticalIssues ?? 0) > 0
+    || flowAssessments.some((flow) => flow.status === "fail")
+    || input.review?.status === "failed";
+  const qualityCeiling = hasBlockingQualityFailure ? 59 : 100;
+  const score = Math.max(0, Math.min(synthesisCeiling, qualityCeiling, Math.round(rawScore)));
   const label: ImportAccuracyEstimate["label"] = score >= 90
     ? "High"
     : score >= 75
@@ -266,10 +277,10 @@ export function estimateImportAccuracy(input: {
     score,
     label,
     explanation: synthesisStatus === "topology-fallback"
-      ? "Architecture synthesis did not complete. This estimate describes deterministic repository topology coverage, not the quality of a provider-authored system design."
+      ? "Architecture synthesis did not complete. This score describes deterministic repository topology, not a completed system-design map."
       : synthesisStatus === "recovered"
-        ? "This map came from a legacy degraded recovery path that is no longer used. Its estimate is intentionally limited."
-        : "Estimated separately from repository evidence coverage and the coherence of the diagrams a human will actually explore, plus parser/import resolution and completed review checks. It is not a guarantee.",
+        ? "This map came from a legacy degraded recovery path that is no longer used. Its quality score is intentionally limited."
+        : "One map-quality score combining flow coherence, cross-flow consistency, repository evidence, and the completed review. It is not a guarantee.",
     recommendation: synthesisStatus === "topology-fallback"
       ? "Rerun architecture synthesis before relying on this map as a system-design explanation."
       : synthesisStatus === "recovered"
@@ -279,14 +290,18 @@ export function estimateImportAccuracy(input: {
       : label === "Good"
         ? "Suitable for architecture exploration; verify critical implementation details against source."
         : label === "Moderate"
-          ? "Use a deeper review or verify important flows before relying on the map for implementation decisions."
-          : "Rerun with broader review settings or a stronger provider before relying on the map.",
+          ? "Review the specifically flagged flows before relying on the map for implementation decisions."
+          : "Resolve the reported graph-quality problems before relying on this map.",
     factors: [
-      { label: "Source coverage", value: `${Math.round(unitInterval(quality?.sourceCoverage, 0.5) * 100)}%` },
-      { label: "Native parser coverage", value: `${Math.round(unitInterval(quality?.parserCoverage, 0.5) * 100)}%` },
-      { label: "Imports resolved", value: `${Math.round(unitInterval(input.resolutionRate) * 100)}%` },
-      { label: "Architecture contracts", value: `${Math.round(unitInterval((quality?.architectureFitnessScore ?? 50) / 100) * 100)}%` },
-      { label: "Human diagram usefulness", value: `${Math.round(unitInterval((quality?.humanUsefulnessScore ?? 50) / 100) * 100)}%` },
+      { label: "Flow coherence", value: `${Math.round(flowCoherence * 100)}%` },
+      {
+        label: "Cross-flow consistency",
+        value: materialGlobalFindings === undefined
+          ? `${Math.round(crossFlowConsistency * 100)}% · not separately audited`
+          : `${Math.round(crossFlowConsistency * 100)}% · ${materialGlobalFindings} material finding${materialGlobalFindings === 1 ? "" : "s"}`
+      },
+      { label: "Evidence confidence", value: `${Math.round(evidenceConfidence * 100)}%` },
+      { label: "Review completion", value: input.review ? `${input.review.reviewedUnits}/${input.review.selectedUnits} · ${input.reviewEffort}` : "Not run" },
       {
         label: "Architecture synthesis",
         value: synthesisStatus === "topology-fallback"
@@ -296,9 +311,7 @@ export function estimateImportAccuracy(input: {
             : synthesisStatus === "not-requested"
               ? "Not requested"
               : "Complete"
-      },
-      { label: "Selected review checks", value: input.review ? `${input.review.reviewedUnits}/${input.review.selectedUnits}` : "Not run" },
-      { label: "Review depth ceiling", value: `${input.reviewEffort[0].toUpperCase()}${input.reviewEffort.slice(1)} · ${effortCeiling}% max` }
+      }
     ]
   };
 }

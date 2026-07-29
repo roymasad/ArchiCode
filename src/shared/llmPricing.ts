@@ -45,7 +45,7 @@ const DEFAULT_PRICING_TABLE: PricingEntry[] = [
   },
   {
     inputPerMTok: 5, outputPerMTok: 25, cacheReadPerMTok: 0.5, cacheWritePerMTok: 6.25,
-    match: (m) => m.includes("opus-4-8") || m.includes("opus-4-7") || m.includes("opus-4-6") || m.includes("opus-4-5") || m === "claude-opus"
+    match: (m) => m.includes("opus-5") || m.includes("opus-4-8") || m.includes("opus-4-7") || m.includes("opus-4-6") || m.includes("opus-4-5") || m === "claude-opus"
   },
   {
     inputPerMTok: 15, outputPerMTok: 75, cacheReadPerMTok: 1.5, cacheWritePerMTok: 18.75,

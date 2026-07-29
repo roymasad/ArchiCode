@@ -2,8 +2,7 @@ import { nodeVisualShapeSchema, type CodebaseMappingGranularity } from "../../sh
 import pLimit from "p-limit";
 import { humanizeSegment, slugForClusterPath } from "./aggregate";
 import { architectureLensEdgeSchema, architectureLensNodeSchema, architectureLensPlanSchema, architectureNodeSchema, architectureSpecSchema, lensPlanQualityIssues, sanitizedLensPlans, transformArchitecture, type ArchitectureSpec } from "./organize";
-import { compareArchitectureCandidates } from "./quality";
-import type { LensCompilationDiagnostics } from "./lensFlows";
+import { normalizedProviderLensNodeType, type LensCompilationDiagnostics } from "./lensFlows";
 import type { ContentInventory } from "./inventory";
 import { perspectiveContractLines, perspectiveKindForLens } from "./perspectiveContracts";
 import type {
@@ -19,6 +18,12 @@ import type {
   ParsedFile,
   RepoScan
 } from "./types";
+import {
+  ARCHICODE_EDGE_LABELS_OUTPUT_SCHEMA,
+  ARCHICODE_HIERARCHY_OUTPUT_SCHEMA,
+  ARCHICODE_IMPORT_OUTPUT_SCHEMA,
+  architectureLensOutputSchema
+} from "./structuredOutput";
 
 type MapperInput = {
   projectRoot: string;
@@ -74,12 +79,60 @@ type MapperResult = {
   diagnostics?: ImportArchitectureValidationDiagnostics;
 };
 
+const ARCHITECTURE_TRANSPORT_ATTEMPTS = 4;
+const ARCHITECTURE_CONTENT_ATTEMPTS = 2;
+
+class ArchitectureProviderTransportExhaustedError extends Error {
+  constructor(
+    message: string,
+    readonly attempts: number
+  ) {
+    super(message);
+    this.name = "ArchitectureProviderTransportExhaustedError";
+  }
+}
+
+async function callArchitectureProviderWithTransportRetry(input: {
+  callProvider: MapperInput["callProvider"];
+  prompt: string;
+  stableContext: string;
+  stage: string;
+  onProgress?: MapperInput["onProgress"];
+  options?: Omit<CodebaseImportProviderCallOptions, "stableContext">;
+}): Promise<{ raw: string; attempts: number }> {
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= ARCHITECTURE_TRANSPORT_ATTEMPTS; attempt += 1) {
+    try {
+      return {
+        raw: await input.callProvider(input.prompt, {
+          ...input.options,
+          stableContext: input.stableContext
+        }),
+        attempts: attempt
+      };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (attempt < ARCHITECTURE_TRANSPORT_ATTEMPTS) {
+        input.onProgress?.(
+          `Retrying ${input.stage} connection (${attempt}/3)`,
+          `${lastError.message} Retrying the identical full-quality request.`
+        );
+      }
+    }
+  }
+  throw new ArchitectureProviderTransportExhaustedError(
+    `${input.stage} provider call failed after ${ARCHITECTURE_TRANSPORT_ATTEMPTS} transport attempts. ${lastError?.message ?? "No response was returned."}`,
+    ARCHITECTURE_TRANSPORT_ATTEMPTS
+  );
+}
+
 const MAX_ATOM_FILES = 800;
 const DEFAULT_IMPORT_CONTEXT_WINDOW_TOKENS = 128_000;
 const DEFAULT_IMPORT_MAX_OUTPUT_TOKENS = 48_000;
 const MIN_IMPORT_PROMPT_RESERVE_TOKENS = 12_000;
 const EVIDENCE_CONTEXT_SAFETY_FACTOR = 0.9;
 const CONSERVATIVE_CODE_CHARS_PER_TOKEN = 3;
+const ANTIGRAVITY_IMPORT_EVIDENCE_CHARACTER_BUDGET = 160_000;
 
 export type ImportEvidenceBudgetDiagnostics = {
   contextWindowTokens: number;
@@ -88,6 +141,7 @@ export type ImportEvidenceBudgetDiagnostics = {
   promptReserveTokens: number;
   evidenceTokenBudget: number;
   evidenceCharacterBudget: number;
+  transportEvidenceCharacterBudget?: number;
   fullEvidenceCharacters: number;
   selectedEvidenceCharacters: number;
   constrained: boolean;
@@ -113,13 +167,20 @@ export function computeImportEvidenceBudget(provider?: CodebaseImportInput["prov
   const promptReserveTokens = Math.max(MIN_IMPORT_PROMPT_RESERVE_TOKENS, Math.ceil(contextWindowTokens * 0.05));
   const rawEvidenceTokens = contextWindowTokens - maxOutputTokens - promptReserveTokens;
   const evidenceTokenBudget = Math.floor(Math.max(0, rawEvidenceTokens) * EVIDENCE_CONTEXT_SAFETY_FACTOR);
+  const contextEvidenceCharacterBudget = evidenceTokenBudget * CONSERVATIVE_CODE_CHARS_PER_TOKEN;
+  const transportEvidenceCharacterBudget = provider?.kind === "antigravity-local"
+    ? ANTIGRAVITY_IMPORT_EVIDENCE_CHARACTER_BUDGET
+    : undefined;
   return {
     contextWindowTokens,
     contextWindowSource: provider?.contextWindowSource ?? (provider?.contextWindowTokens ? "configured" : "default"),
     maxOutputTokens,
     promptReserveTokens,
     evidenceTokenBudget,
-    evidenceCharacterBudget: evidenceTokenBudget * CONSERVATIVE_CODE_CHARS_PER_TOKEN
+    evidenceCharacterBudget: transportEvidenceCharacterBudget
+      ? Math.min(contextEvidenceCharacterBudget, transportEvidenceCharacterBudget)
+      : contextEvidenceCharacterBudget,
+    ...(transportEvidenceCharacterBudget ? { transportEvidenceCharacterBudget } : {})
   };
 }
 
@@ -499,7 +560,7 @@ function organizePrompt(input: MapperInput): string {
     "",
     "Hard rules:",
     `- The hierarchy is at most ${totalLevels} level${totalLevels === 1 ? "" : "s"} deep (root nodes have parentId null).`,
-    "- Every node claims its files via \"members\": directory prefixes ending in \"/\" (preferred) and/or exact file paths. Deeper/more exact claims win. Together the architecture must cover the whole repository; unclaimed paths fail validation and receive a membership-only repair request.",
+    "- Every node provides 3–10 representative repository anchors via \"members\": directory prefixes ending in \"/\" and/or exact file paths. Anchors ground the responsibility; deterministic repository affinity assigns the remaining files. Do not enumerate the whole repository.",
     "- Do NOT invent files, directories, or dependencies. Edges between nodes are derived automatically from real import statements of the files you assign; you cannot create edges.",
     "- semanticRelationships are meaning-based discovery hints only. Use them to notice possible functional affinity, but never let them override file membership, exported symbols, real imports, routes, entrypoints, or dependency insights, and never treat them as proof of a dependency.",
     "- architectureEvidence contains normalized source-observed public interfaces, runtime entrypoints, external systems, datastores/message channels, and dependency findings. Use it to distinguish lenses by the question they answer. A manifest or SDK import proves code usage, not live deployment or ownership.",
@@ -517,16 +578,19 @@ function organizePrompt(input: MapperInput): string {
     "- Zoom coherence: a child's title must never restate its parent's (no \"Progress & Export\" parent containing \"Progress & Export Services\"); opening a node must reveal distinctly named parts. Sibling titles must be distinguishable at a glance — never two siblings whose names differ only by one abstract word.",
     "- Layering: UI dialogs, prompts, and widgets belong with the feature they serve, never inside persistence, configuration, or platform-service nodes.",
     "- Also author lens-specific mental models in lenses. These are not alternate code graphs: each interpretive node must cite real evidenceMembers (exact repository files or directory prefixes) that resolve back to canonical code subjects. contextOnly is allowed only for actors or explanatory boundary notes.",
+    "- Perspective drill-downs use node.parentId. Keep the top canvas near seven subjects for readability; when more useful detail exists, place it under a meaningful parent. A drill-down needs at least two children and a useful child-to-child relationship. Relationships may not cross canvases. Simple perspectives may remain flat.",
     "- Treat behavioralEvidenceHotspots as routed evidence: use route/UI/state snippets for journeys, human-facing rules and domain vocabulary for Product Capabilities, runtime contracts for Runtime/Infrastructure, and state/schema/read-write snippets for Data. They supplement—not override—file membership and observed relationships.",
     "- behavioralContracts with evidenceMode=declared come from prompts, policies, prose rules, or configured dialogue. They prove that the repository declares an intended behavior, but do NOT prove a database write, durable persistence, submitted order, registered rating, completed payment, deployed resource, external side effect, embedded catalog, or other implementation outcome.",
     "- Claim durable storage or completed external effects only when ground truth contains a concrete matching sink/channel such as a database/repository/schema/migration, shared write, matching HTTP/IPC/event operation, or catalog item. A generic application store/state module is transient unless stronger evidence proves otherwise.",
-    "- Return a lenses object for every supplied architectureLenses entry whose id is functional, user-journey, data, or infrastructure. The importer requested only lenses for which deterministic evidence was detected.",
+    "- Return a lenses object for every supplied architectureLenses entry whose id is functional, user-journey, runtime, data, infrastructure, or code. The importer requested only lenses for which deterministic evidence was detected.",
     "- Product Capabilities must be written as user/business value (what the product lets someone accomplish), not folders, screens, providers, widgets, or technical layers. A capability may anchor to files across several folders.",
     "- Derive Product Capabilities first from observable interfaces in architectureEvidence (routes, CLI commands, runtime entrypoints, and public API symbols), then enrich them with behavioralContracts and UI/domain evidence. Do not require prose contracts when implemented interfaces exist.",
     "- Product coverage must include each distinct user-visible/domain outcome evidenced by routes, UI actions, catalogs, long human-facing rules/prompts, or state actions. Do not reduce the product to its transport mechanism when domain behavior is present.",
     "- User Journeys must be ordered actor/trigger/step/decision/outcome flows. Arrows describe what happens next, never generic imports or dependencies.",
+    "- Runtime must show behavioral execution paths and integration effects, not filename-shaped entrypoint inventory. Name entrypoint responsibilities by what happens at launch and follow them into loops, contracts, boundaries, or effects proven by evidence.",
     "- Data must distinguish owners, transient application state, durable stores, entities, reads/writes, transformations, migrations, and synchronization. Do not include UI/localization merely because it depends on a data-bearing module. If no durable sink exists, describe runtime state honestly instead of inventing persistence.",
     "- Infrastructure must connect source/build automation to deployable artifacts, hosting/runtime targets, managed resources, and external boundaries when repository declarations prove them. Do not invent live cloud state.",
+    "- Modules & Components must explain collaboration between selective responsibilities. It may use drill-downs for coherent responsibility areas, but must not reproduce the canonical ownership hierarchy.",
     "- Omit a data or infrastructure lens when the repository evidence does not support one. Keep each emitted lens to 3-12 high-value nodes and use concrete verb-phrase edges.",
     "- Perspective-specific generation contracts:",
     ...perspectiveContractLines([
@@ -558,11 +622,17 @@ function organizePrompt(input: MapperInput): string {
           {
             id: "functional",
             nodes: [
-              { id: "create-work", title: "Create and Manage Work", type: "capability", description: "The user-facing outcome grounded in the cited implementation.", evidenceMembers: ["src/features/work/"], groupName: "Core Product" },
-              { id: "share-work", title: "Share Work", type: "capability", description: "The sharing outcome grounded in its cited implementation.", evidenceMembers: ["src/features/sharing/"] },
-              { id: "track-progress", title: "Track Progress", type: "capability", description: "The progress outcome grounded in its cited implementation.", evidenceMembers: ["src/features/progress/"] }
+              { id: "manage-work", title: "Manage Work", type: "capability", description: "A top-level capability that opens a focused workflow.", evidenceMembers: ["src/features/work/"] },
+              { id: "understand-progress", title: "Understand Progress", type: "capability", description: "A distinct top-level outcome that consumes the managed work state.", evidenceMembers: ["src/features/progress/"] },
+              { id: "create-work", parentId: "manage-work", title: "Create Work", type: "capability", description: "The creation outcome grounded in the cited implementation.", evidenceMembers: ["src/features/work/create/"] },
+              { id: "share-work", parentId: "manage-work", title: "Share Work", type: "capability", description: "The sharing outcome grounded in its cited implementation.", evidenceMembers: ["src/features/sharing/"] },
+              { id: "track-progress", parentId: "manage-work", title: "Track Progress", type: "capability", description: "The progress outcome grounded in its cited implementation.", evidenceMembers: ["src/features/progress/"] }
             ],
-            edges: [{ source: "create-work", target: "share-work", label: "makes work available to share" }]
+            edges: [
+              { source: "manage-work", target: "understand-progress", label: "provides activity for progress understanding" },
+              { source: "create-work", target: "share-work", label: "makes work available to share" },
+              { source: "share-work", target: "track-progress", label: "feeds shared activity into progress tracking" }
+            ]
           },
           {
             id: "user-journey",
@@ -763,7 +833,7 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
     const value = objectRecord(candidate);
     if (!value) return [];
     const id = value?.id;
-    if (id !== "functional" && id !== "user-journey" && id !== "data" && id !== "infrastructure") return [];
+    if (id !== "functional" && id !== "user-journey" && id !== "runtime" && id !== "data" && id !== "infrastructure" && id !== "code") return [];
     const rawNodes = Array.isArray(value.nodes) ? value.nodes : [];
     const nodes = rawNodes.slice(0, 16).flatMap((node) => {
       const nodeValue = objectRecord(node);
@@ -776,8 +846,19 @@ export function parseArchitectureResponse(raw: string, requiredLensIds: Architec
       }
       const parsed = architectureLensNodeSchema.safeParse({
         id: nodeValue.id,
+        ...(typeof nodeValue.parentId === "string" && nodeValue.parentId.trim() ? { parentId: nodeValue.parentId.trim() } : {}),
         title: nodeValue.title,
-        type: nodeValue.type,
+        type: typeof nodeValue.type === "string"
+          && typeof nodeValue.title === "string"
+          && typeof nodeValue.description === "string"
+          ? normalizedProviderLensNodeType({
+              lensId: id,
+              type: nodeValue.type,
+              title: nodeValue.title,
+              description: nodeValue.description,
+              contextOnly: nodeValue.contextOnly === true
+            })
+          : nodeValue.type,
         description: nodeValue.description,
         evidenceMembers,
         ...(typeof nodeValue.groupName === "string" && nodeValue.groupName.trim() ? { groupName: nodeValue.groupName.trim() } : {}),
@@ -908,18 +989,21 @@ export async function requestDerivedEdgeLabels(input: {
   ].join("\n");
   const allowedPairs = new Set(rankedEdges.map((edge) => `${edge.source} ${edge.target}`));
   const failures: string[] = [];
-  for (let attempt = 1; attempt <= 4; attempt += 1) {
+  for (let attempt = 1; attempt <= ARCHITECTURE_CONTENT_ATTEMPTS; attempt += 1) {
+    const attemptPrompt = failures.length
+      ? `${prompt}\n\nPrevious content attempt failed:\n${failures.join("\n")}\nReturn a complete replacement covering every finalized edge.`
+      : prompt;
     let raw: string;
     try {
-      raw = await input.callProvider(
-        failures.length
-          ? `${prompt}\n\nPrevious full-quality attempts failed:\n${failures.join("\n")}\nReturn a complete replacement covering every finalized edge.`
-          : prompt,
-        { stableContext }
-      );
+      raw = (await callArchitectureProviderWithTransportRetry({
+        callProvider: input.callProvider,
+        prompt: attemptPrompt,
+        stableContext,
+        stage: "finalized-edge labeling",
+        options: { structuredOutputSchema: ARCHICODE_EDGE_LABELS_OUTPUT_SCHEMA }
+      })).raw;
     } catch (error) {
-      failures.push(`Attempt ${attempt}: provider call failed: ${error instanceof Error ? error.message : String(error)}`);
-      continue;
+      throw new Error(`Finalized-edge labeling stopped after transport retries were exhausted. ${error instanceof Error ? error.message : String(error)}`);
     }
     let bestCount = 0;
     for (const parsed of parseJsonCandidates(raw)) {
@@ -943,7 +1027,7 @@ export async function requestDerivedEdgeLabels(input: {
     }
     failures.push(`Attempt ${attempt}: covered ${bestCount}/${rankedEdges.length} finalized relationships.`);
   }
-  throw new Error(`Finalized-edge labeling failed after four full-quality attempts. ${failures.join(" ")}`);
+  throw new Error(`Finalized-edge labeling failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. ${failures.join(" ")}`);
 }
 
 /**
@@ -951,12 +1035,67 @@ export async function requestDerivedEdgeLabels(input: {
  * response. One focused call per substantial top-level area prevents large-repo evidence
  * starvation while preserving every existing strong annotation.
  */
+export type HierarchyTitleCollision = {
+  nodeIds: string[];
+  message: string;
+};
+
+function comparableHierarchyTitle(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, "");
+}
+
+/** Language-neutral final-title check: exact parent echoes and exact sibling twins only. */
+export function hierarchyTitleCollisions(
+  moduleGraph: ModuleGraph,
+  annotations: ImportAnnotations
+): HierarchyTitleCollision[] {
+  const titleById = new Map(moduleGraph.clusters.map((cluster) => [
+    cluster.id,
+    annotations.clusters.find((annotation) => annotation.id === cluster.id)?.title?.trim() || cluster.title
+  ]));
+  const collisions: HierarchyTitleCollision[] = [];
+  for (const cluster of moduleGraph.clusters) {
+    if (!cluster.parentClusterId) continue;
+    const title = comparableHierarchyTitle(titleById.get(cluster.id) ?? "");
+    const parentTitle = comparableHierarchyTitle(titleById.get(cluster.parentClusterId) ?? "");
+    if (title && title === parentTitle) {
+      collisions.push({
+        nodeIds: [cluster.id],
+        message: `"${titleById.get(cluster.id)}" repeats its parent title`
+      });
+    }
+  }
+  const siblingsByParent = new Map<string, ModuleGraph["clusters"]>();
+  for (const cluster of moduleGraph.clusters) {
+    const parentId = cluster.parentClusterId ?? "(root)";
+    siblingsByParent.set(parentId, [...(siblingsByParent.get(parentId) ?? []), cluster]);
+  }
+  for (const siblings of siblingsByParent.values()) {
+    const byTitle = new Map<string, typeof siblings>();
+    for (const cluster of siblings) {
+      const normalized = comparableHierarchyTitle(titleById.get(cluster.id) ?? "");
+      if (!normalized) continue;
+      byTitle.set(normalized, [...(byTitle.get(normalized) ?? []), cluster]);
+    }
+    for (const duplicates of byTitle.values()) {
+      if (duplicates.length < 2) continue;
+      collisions.push({
+        nodeIds: duplicates.map((cluster) => cluster.id),
+        message: `Sibling nodes ${duplicates.map((cluster) => cluster.id).join(", ")} share the title "${titleById.get(duplicates[0].id)}"`
+      });
+    }
+  }
+  return collisions;
+}
+
 export async function requestHierarchicalAnnotations(input: {
   moduleGraph: ModuleGraph;
   annotations: ImportAnnotations;
   callProvider: (prompt: string, options?: CodebaseImportProviderCallOptions) => Promise<string>;
   beforeArea?: (title: string, index: number, total: number) => void;
   assertNotCancelled?: () => void;
+  /** Focused repair after final-title validation; existing annotations may be replaced. */
+  targetClusterIds?: ReadonlySet<string>;
 }): Promise<{ clusters: ImportAnnotationCluster[] }> {
   const byId = new Map(input.moduleGraph.clusters.map((cluster) => [cluster.id, cluster]));
   const existingById = new Map(input.annotations.clusters.map((cluster) => [cluster.id, cluster]));
@@ -967,13 +1106,13 @@ export async function requestHierarchicalAnnotations(input: {
   };
   const missingByArea = new Map<string, typeof input.moduleGraph.clusters>();
   for (const cluster of input.moduleGraph.clusters) {
-    if (existingById.has(cluster.id)) continue;
+    if (input.targetClusterIds ? !input.targetClusterIds.has(cluster.id) : existingById.has(cluster.id)) continue;
     const area = topAncestor(cluster.id);
     if (!area) continue;
     missingByArea.set(area.id, [...(missingByArea.get(area.id) ?? []), cluster]);
   }
   const areas = [...missingByArea.entries()]
-    .filter(([, clusters]) => clusters.length >= 2)
+    .filter(([, clusters]) => input.targetClusterIds ? clusters.length >= 1 : clusters.length >= 2)
     .sort((left, right) => right[1].length - left[1].length)
     .slice(0, 8);
   const stableContext = [
@@ -1033,7 +1172,7 @@ export async function requestHierarchicalAnnotations(input: {
       JSON.stringify({ archicodeHierarchy: { clusters: [{ id: "cluster-exact-id", title: "Functional responsibility", type: "component", description: "Grounded description.", techStack: ["Dart"], acceptanceCriteria: ["Concrete check"] }] } }, null, 2)
     ].join("\n");
     const failures: string[] = [];
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
+    for (let attempt = 1; attempt <= ARCHITECTURE_CONTENT_ATTEMPTS; attempt += 1) {
       let raw: string;
       const controller = new AbortController();
       const cancellationTimer = input.assertNotCancelled ? setInterval(() => {
@@ -1044,16 +1183,22 @@ export async function requestHierarchicalAnnotations(input: {
         }
       }, 250) : undefined;
       try {
-        raw = await input.callProvider(
-          failures.length
-            ? `${prompt}\n\nPrevious full-quality attempts failed:\n${failures.join("\n")}\nReturn a complete replacement covering every target.`
-            : prompt,
-          { signal: controller.signal, stableContext }
-        );
+        const attemptPrompt = failures.length
+          ? `${prompt}\n\nPrevious content attempt failed:\n${failures.join("\n")}\nReturn a complete replacement covering every target.`
+          : prompt;
+        raw = (await callArchitectureProviderWithTransportRetry({
+          callProvider: input.callProvider,
+          prompt: attemptPrompt,
+          stableContext,
+          stage: `${existingById.get(areaId)?.title || area.title} hierarchy refinement`,
+          options: {
+            signal: controller.signal,
+            structuredOutputSchema: ARCHICODE_HIERARCHY_OUTPUT_SCHEMA
+          }
+        })).raw;
       } catch (error) {
         input.assertNotCancelled?.();
-        failures.push(`Attempt ${attempt}: provider call failed: ${error instanceof Error ? error.message : String(error)}`);
-        continue;
+        throw new Error(`${existingById.get(areaId)?.title || area.title} hierarchy refinement stopped after transport retries were exhausted. ${error instanceof Error ? error.message : String(error)}`);
       } finally {
         if (cancellationTimer) clearInterval(cancellationTimer);
       }
@@ -1094,7 +1239,7 @@ export async function requestHierarchicalAnnotations(input: {
       if (validEnvelopeFound) return { clusters: bestAccepted };
       failures.push(`Attempt ${attempt}: response was not valid archicodeHierarchy JSON.`);
     }
-    throw new Error(`${existingById.get(areaId)?.title || area.title} hierarchical refinement failed after four full-quality attempts. ${failures.join(" ")}`);
+    throw new Error(`${existingById.get(areaId)?.title || area.title} hierarchical refinement failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. ${failures.join(" ")}`);
   })));
   const synthesized = areaResults.flatMap((result) => result.clusters);
   return { clusters: synthesized };
@@ -1139,11 +1284,14 @@ function architectureLensStagePrompt(input: {
     ...perspectiveContractLines(input.requestedLensIds.map(perspectiveKindForLens)).map((contract) => `- ${contract}`),
     input.acceptedLensIds.length ? `Already accepted and frozen lens ids: ${input.acceptedLensIds.join(", ")}.` : "",
     "Every non-context node must cite exact repository files or directory prefixes in evidenceMembers.",
-    "Use concrete, directional verb phrases for relationships and keep every emitted lens connected.",
+    "Use concrete, directional verb phrases for relationships and keep every emitted canvas connected.",
+    "Use node.parentId for at most one meaningful drill-down level. Keep the top canvas near seven subjects; place additional useful detail under a parent. A drill-down needs at least two children and a useful child-to-child relationship. Relationships may not cross canvases. Simple perspectives may remain flat.",
     "Product Capabilities describe user/business value, not folders or technical layers.",
     "User Journeys use ordered actor, trigger, journey-step, decision, and outcome roles.",
+    "Runtime uses runtime-step, external-boundary, data-contract, and event roles and follows launch into an observed effect, recurring loop, contract, or destination.",
     "Data distinguishes data-owner, data-entity, data-state, data-store, data-transform, data-sync, and migration. Never invent durable storage.",
     "Infrastructure connects delivery-automation, build-artifact, deployable, hosting, managed-resource, and external-boundary subjects proven by repository evidence.",
+    "Code uses module and component roles to explain selective peer collaboration without copying the canonical ownership tree.",
     "Do not create a lens merely to fill a category. If the evidence cannot support a requested lens, omit it; the import will fail clearly.",
     input.failures.length ? `Previous targeted validation failures:\n${input.failures.slice(-8).map((failure) => `- ${failure}`).join("\n")}` : "",
     "Frozen hierarchy summary for orientation only:",
@@ -1158,85 +1306,12 @@ function architectureLensStagePrompt(input: {
       archicodeImport: {
         lenses: input.requestedLensIds.map((id) => ({
           id,
-          nodes: [{ id: "local-id", title: "Concrete title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }],
+          nodes: [{ id: "local-id", parentId: "optional-drilldown-parent-id", title: "Concrete title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }],
           edges: [{ source: "local-id", target: "another-local-id", label: "specific directional relationship" }]
         }))
       }
     }, null, 2)
   ].filter(Boolean).join("\n\n");
-}
-
-function hierarchyMembershipRepairPrompt(spec: ArchitectureSpec, unclaimed: string[], failures: string[]): string {
-  return [
-    "archicodeHierarchyMembershipRepair",
-    "The architecture's systems, responsibilities, names, parent relationships, lenses, and narrative are accepted and must not be replaced.",
-    "Repair repository coverage only by assigning every listed unclaimed path to the most appropriate existing architecture node.",
-    "Do not create, delete, rename, merge, split, or reparent architecture nodes. Do not return lenses or a replacement hierarchy.",
-    "Return only exact node ids from the accepted hierarchy and exact repository paths from the unclaimed list.",
-    failures.length ? `Previous membership-repair failures:\n${failures.slice(-4).map((failure) => `- ${failure}`).join("\n")}` : "",
-    "Accepted architecture nodes:",
-    JSON.stringify(spec.architecture.map((node) => ({
-      id: node.id,
-      parentId: node.parentId,
-      title: node.title,
-      description: node.description,
-      currentMembers: node.members
-    }))),
-    "Unclaimed repository paths:",
-    JSON.stringify(unclaimed),
-    "Return ONLY this JSON shape:",
-    JSON.stringify({
-      archicodeHierarchyMembershipRepair: {
-        nodes: [{ id: "existing-node-id", addMembers: ["exact/unclaimed/path"] }]
-      }
-    }, null, 2)
-  ].filter(Boolean).join("\n\n");
-}
-
-function applyHierarchyMembershipRepair(raw: string, base: ArchitectureSpec, unclaimed: string[]): ArchitectureSpec | null {
-  const allowedPaths = new Set(unclaimed);
-  const nodesById = new Map(base.architecture.map((node) => [node.id, node]));
-  for (const candidate of parseJsonCandidates(raw)) {
-    const envelope = candidate.archicodeHierarchyMembershipRepair && typeof candidate.archicodeHierarchyMembershipRepair === "object"
-      ? candidate.archicodeHierarchyMembershipRepair as Record<string, unknown>
-      : candidate;
-    if (!Array.isArray(envelope.nodes)) continue;
-    const additions = new Map<string, string[]>();
-    const assignmentCounts = new Map<string, number>();
-    let invalid = false;
-    for (const item of envelope.nodes) {
-      if (!item || typeof item !== "object") {
-        invalid = true;
-        break;
-      }
-      const value = item as Record<string, unknown>;
-      if (typeof value.id !== "string" || !nodesById.has(value.id) || !Array.isArray(value.addMembers)) {
-        invalid = true;
-        break;
-      }
-      const paths = value.addMembers.filter((path): path is string => typeof path === "string" && allowedPaths.has(path));
-      if (paths.length !== value.addMembers.length) {
-        invalid = true;
-        break;
-      }
-      for (const path of paths) assignmentCounts.set(path, (assignmentCounts.get(path) ?? 0) + 1);
-      additions.set(value.id, [...new Set([...(additions.get(value.id) ?? []), ...paths])]);
-    }
-    if (invalid) continue;
-    const assigned = new Set([...additions.values()].flat());
-    if (
-      assigned.size !== allowedPaths.size
-      || [...allowedPaths].some((path) => !assigned.has(path) || assignmentCounts.get(path) !== 1)
-    ) continue;
-    return {
-      ...base,
-      architecture: base.architecture.map((node) => ({
-        ...node,
-        members: [...new Set([...node.members, ...(additions.get(node.id) ?? [])])]
-      }))
-    };
-  }
-  return null;
 }
 
 export async function requestImportAnnotations(input: MapperInput): Promise<MapperResult> {
@@ -1249,36 +1324,35 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   input.onProgress?.(
     "Prepared model-aware repository evidence",
     evidenceContext.diagnostics.constrained
-      ? `${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} evidence characters fit the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
+      ? `${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} evidence characters fit ${
+          evidenceContext.diagnostics.transportEvidenceCharacterBudget
+            ? `the selected provider transport's ${evidenceContext.diagnostics.transportEvidenceCharacterBudget.toLocaleString()}-character evidence allowance`
+            : `the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window`
+        }. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
       : `The complete ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()}-character evidence set fits the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window and will be reused for every retry.`
   );
-  const semanticLensIds: ArchitectureLensPlan["id"][] = ["functional", "user-journey", "data", "infrastructure"];
-  const sourceDetectedLensIds = semanticLensIds.filter((id) =>
-    input.moduleGraph.projections?.some((projection) => projection.id === id && projection.clusterIds.length)
-  );
+  const providerLensIds: ArchitectureLensPlan["id"][] = ["functional", "user-journey", "runtime", "data", "infrastructure", "code"];
   const acceptedLensPlans = new Map<ArchitectureLensPlan["id"], ArchitectureLensPlan>();
   const rejectedAttempts: NonNullable<ImportArchitectureValidationDiagnostics["rejectedAttempts"]> = [];
   const hierarchyFailures: string[] = [];
   const hierarchyCorrectionIssues: string[] = [];
   let hierarchyAttempts = 0;
+  let hierarchyProviderCalls = 0;
+  let hierarchyTransportFailure: string | null = null;
   let frozenSpec: ArchitectureSpec | null = null;
   let frozenTransform: ReturnType<typeof transformArchitecture> = null;
   let hierarchyDiagnostics: ImportArchitectureValidationDiagnostics | null = null;
   let canonicalRefinements: string[] = [];
-  let membershipRepairBase: ArchitectureSpec | null = null;
-  let membershipRepairUnclaimed: string[] = [];
 
-  for (let attempt = 1; attempt <= 4; attempt += 1) {
+  for (let attempt = 1; attempt <= ARCHITECTURE_CONTENT_ATTEMPTS; attempt += 1) {
     hierarchyAttempts = attempt;
     if (attempt > 1) {
       input.onProgress?.(
-        `Retrying canonical hierarchy (${attempt - 1}/3)`,
-        `${hierarchyFailures.at(-1) ?? "The previous hierarchy attempt failed validation."} Retrying only until the canonical hierarchy passes; accepted lenses remain frozen.`
+        `Correcting canonical hierarchy (${attempt}/2)`,
+        `${hierarchyFailures.at(-1) ?? "The previous hierarchy response failed validation."} This is the final content correction attempt; accepted lenses remain frozen.`
       );
     }
-    const attemptPrompt = membershipRepairBase
-      ? hierarchyMembershipRepairPrompt(membershipRepairBase, membershipRepairUnclaimed, hierarchyCorrectionIssues)
-      : hierarchyCorrectionIssues.length
+    const attemptPrompt = hierarchyCorrectionIssues.length
       ? [
           prompt,
           "",
@@ -1290,48 +1364,32 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       : prompt;
     let raw: string;
     try {
-      raw = await input.callProvider(attemptPrompt, { stableContext });
+      const providerResult = await callArchitectureProviderWithTransportRetry({
+        callProvider: input.callProvider,
+        prompt: attemptPrompt,
+        stableContext,
+        stage: "canonical hierarchy",
+        onProgress: input.onProgress,
+        options: { structuredOutputSchema: ARCHICODE_IMPORT_OUTPUT_SCHEMA }
+      });
+      hierarchyProviderCalls += providerResult.attempts;
+      raw = providerResult.raw;
     } catch (error) {
       const failure = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
+      hierarchyProviderCalls += error instanceof ArchitectureProviderTransportExhaustedError ? error.attempts : 1;
       hierarchyFailures.push(failure);
       rejectedAttempts.push({ stage: "hierarchy", attempt, issues: [failure] });
-      continue;
+      hierarchyTransportFailure = failure;
+      break;
     }
 
-    const requestedMembershipRepairPaths = membershipRepairBase ? [...membershipRepairUnclaimed] : [];
-    const membershipRepairedSpec = membershipRepairBase
-      ? applyHierarchyMembershipRepair(raw, membershipRepairBase, requestedMembershipRepairPaths)
-      : null;
-    const parsed: ParsedArchitectureResponse = membershipRepairedSpec
-      ? {
-          // The repair parser already validates exact node ids, exact repository
-          // paths, and one assignment per missing path. Keep that typed result
-          // directly rather than feeding it through the initial-response parser.
-          spec: membershipRepairedSpec,
-          diagnostics: {
-            attempts: 1,
-            architectureNodesRetained: membershipRepairedSpec.architecture.length,
-            architectureNodesDropped: 0,
-            lensIdsRetained: [],
-            missingLensIds: [],
-            lensNodesDropped: 0,
-            lensEdgesDropped: 0,
-            invalidOptionalFieldsIgnored: 0,
-            providerConfidenceFieldsIgnored: 0,
-            issues: []
-          }
-        }
-      : parseArchitectureResponse(raw);
-    if (!membershipRepairBase) {
-      // Preserve every healthy semantic lens the provider happened to return.
-      // The definitive required set is known only after the proposed hierarchy
-      // has been projected back onto repository evidence.
-      mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, semanticLensIds);
-    }
-    if (!parsed.spec || (membershipRepairBase && !membershipRepairedSpec)) {
-      const issues = membershipRepairBase
-        ? ["Membership repair did not assign every unclaimed path exactly once to an existing architecture node."]
-        : parsed.diagnostics.issues.length ? parsed.diagnostics.issues : ["Response was not valid architecture JSON."];
+    const parsed = parseArchitectureResponse(raw);
+    // Preserve every healthy semantic lens the provider happened to return.
+    // The definitive required set is known only after the proposed hierarchy
+    // has been projected back onto repository evidence.
+    mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, providerLensIds);
+    if (!parsed.spec) {
+      const issues = parsed.diagnostics.issues.length ? parsed.diagnostics.issues : ["Response was not valid architecture JSON."];
       hierarchyFailures.push(issues.join(" "));
       hierarchyCorrectionIssues.push(issues.join(" "));
       rejectedAttempts.push({ stage: "hierarchy", attempt, issues });
@@ -1345,9 +1403,8 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       hierarchySpec = { ...refined.spec, lenses: [] };
       attemptRefinements = refined.refinements;
     }
-    // hierarchySpec is already schema-validated provider output or a validated
-    // exact-membership repair. Re-check its schema without serializing it
-    // through the lossy initial-response parser.
+    // hierarchySpec is already schema-validated provider output. Re-check its
+    // schema without serializing it through the lossy initial-response parser.
     const validatedResult = architectureSpecSchema.safeParse(hierarchySpec);
     const validated: ParsedArchitectureResponse = {
       spec: validatedResult.success ? validatedResult.data : null,
@@ -1355,7 +1412,17 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
         ...parsed.diagnostics,
         architectureNodesRetained: validatedResult.success ? validatedResult.data.architecture.length : 0,
         architectureNodesDropped: validatedResult.success ? 0 : hierarchySpec.architecture.length,
-        issues: validatedResult.success ? parsed.diagnostics.issues : ["The hierarchy failed schema validation after normalization."]
+        // The initial response may contain both the canonical hierarchy and
+        // perspective lenses. Lens validation is deliberately handled after
+        // the hierarchy is frozen, so lens defects must not consume hierarchy
+        // retries or reject an otherwise valid canonical structure.
+        issues: validatedResult.success
+          ? [
+              ...(parsed.diagnostics.architectureNodesDropped
+                ? [`Dropped ${parsed.diagnostics.architectureNodesDropped} invalid architecture node${parsed.diagnostics.architectureNodesDropped === 1 ? "" : "s"}.`]
+                : [])
+            ]
+          : ["The hierarchy failed schema validation after normalization."]
       }
     };
     const validationIssues = [
@@ -1390,48 +1457,6 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       continue;
     }
 
-    const comparison = compareArchitectureCandidates(input.moduleGraph, transformed.moduleGraph, input.scan);
-    const transformedProjectionIds = new Set(transformed.moduleGraph.projections?.map((projection) => projection.id) ?? []);
-    const lostDetectedLensIds = sourceDetectedLensIds.filter((id) => !transformedProjectionIds.has(id));
-    // This is the authoritative post-normalization ownership result. Checking
-    // the raw provider spec separately can disagree when two raw node ids
-    // normalize to the same graph id, which previously caused full retries
-    // instead of repairing the exact missing memberships.
-    const unclaimedPaths = transformed.autoAssignedFiles;
-    if (membershipRepairedSpec) {
-      const remainingRequestedPaths = requestedMembershipRepairPaths.filter((file) => unclaimedPaths.includes(file));
-      if (remainingRequestedPaths.length) {
-        throw new Error(
-          `Internal architecture ownership invariant failed: an accepted exact-membership repair still left `
-          + `${remainingRequestedPaths.join(", ")} unclaimed. No additional provider calls were made.`
-        );
-      }
-    }
-    const hierarchyIssues = [
-      ...comparison.reasons,
-      ...(lostDetectedLensIds.length
-        ? [`Provider organization lost source-detected perspectives: ${lostDetectedLensIds.join(", ")}. The same repository evidence must retain them; no substitute or silent omission is allowed.`]
-        : []),
-      ...(unclaimedPaths.length
-        ? [`${unclaimedPaths.length} repository paths were not claimed by the provider-authored architecture: ${unclaimedPaths.join(", ")}.`]
-        : [])
-    ];
-    if (!comparison.accepted || hierarchyIssues.length) {
-      hierarchyFailures.push(hierarchyIssues.join("; "));
-      hierarchyCorrectionIssues.push(hierarchyIssues.join("; "));
-      rejectedAttempts.push({ stage: "hierarchy", attempt, issues: hierarchyIssues });
-      if (comparison.accepted && unclaimedPaths.length) {
-        // Coverage is a membership defect, not a reason to discard a useful
-        // architecture. Preserve it and ask only for exact missing ownership.
-        membershipRepairBase = hierarchySpec;
-        membershipRepairUnclaimed = unclaimedPaths;
-      } else {
-        membershipRepairBase = null;
-        membershipRepairUnclaimed = [];
-      }
-      continue;
-    }
-
     frozenSpec = hierarchySpec;
     frozenTransform = transformed;
     hierarchyDiagnostics = validated.diagnostics;
@@ -1439,7 +1464,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       ...attemptRefinements,
       ...transformed.notes.filter((note) =>
         note.startsWith("Normalized colliding architecture node id")
-        || note.startsWith("Rebalanced collapsed provider hierarchy")
+        || note.startsWith("Compiled ")
         || note.startsWith("Ignored ") && note.includes("architecture member claim")
       )
     ];
@@ -1447,29 +1472,33 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   }
 
   if (!frozenSpec || !frozenTransform || !hierarchyDiagnostics) {
-    throw new Error(`Architecture generation failed after 4 full-quality attempts. Canonical hierarchy never passed validation. ${hierarchyFailures.map((failure, index) => `Attempt ${index + 1}: ${failure}`).join(" ")}`);
+    throw new Error(
+      hierarchyTransportFailure
+        ? `Architecture generation stopped after transport retries were exhausted. ${hierarchyTransportFailure}`
+        : `Architecture generation failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. Canonical hierarchy never passed validation. ${hierarchyFailures.map((failure, index) => `Attempt ${index + 1}: ${failure}`).join(" ")}`
+    );
   }
 
   input.onProgress?.(
     "Canonical hierarchy validation complete",
     `${hierarchyDiagnostics.architectureNodesRetained} hierarchy nodes passed after ${hierarchyAttempts} attempt${hierarchyAttempts === 1 ? "" : "s"}. `
-    + `${canonicalRefinements.find((item) => item.startsWith("Rebalanced collapsed provider hierarchy")) ?? "No structural hierarchy rebalancing was required."} `
+    + `${canonicalRefinements.find((item) => item.startsWith("Compiled ")) ?? "All repository files were bound directly by provider anchors."} `
     + "The hierarchy is frozen while remaining lenses are completed."
   );
 
   const finalizedProjectionIds = new Set(frozenTransform.moduleGraph.projections?.map((projection) => projection.id) ?? []);
-  const requiredLensIds = semanticLensIds.filter((id) => finalizedProjectionIds.has(id));
+  const requiredLensIds = providerLensIds.filter((id) => finalizedProjectionIds.has(id));
   const lensAttempts: Partial<Record<ArchitectureLensPlan["id"], number>> = {};
   const lensFailures: string[] = [];
   let lensProviderCalls = 0;
   for (const id of requiredLensIds) lensAttempts[id] = 1;
-  for (let retry = 1; retry <= 3; retry += 1) {
-    const missingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
-    if (!missingLensIds.length) break;
+  const initiallyMissingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
+  if (initiallyMissingLensIds.length) {
+    const missingLensIds = initiallyMissingLensIds;
     for (const id of missingLensIds) lensAttempts[id] = (lensAttempts[id] ?? 0) + 1;
     input.onProgress?.(
-      `Completing architecture lenses (${retry}/3)`,
-      `${missingLensIds.join(", ")} did not pass targeted validation. The accepted hierarchy and healthy lenses remain unchanged.${lensFailures.length ? ` ${lensFailures.at(-1)}` : ""}`
+      "Correcting architecture lenses (2/2)",
+      `${missingLensIds.join(", ")} did not pass their initial validation. The accepted hierarchy and healthy lenses remain unchanged while these lenses receive one focused content correction.`
     );
     const lensPrompt = architectureLensStagePrompt({
       requestedLensIds: missingLensIds,
@@ -1477,28 +1506,36 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
       hierarchy: frozenSpec,
       failures: lensFailures
     });
-    let raw: string;
-    lensProviderCalls += 1;
     try {
-      raw = await input.callProvider(lensPrompt, { stableContext });
+      const providerResult = await callArchitectureProviderWithTransportRetry({
+        callProvider: input.callProvider,
+        prompt: lensPrompt,
+        stableContext,
+        stage: "architecture lens correction",
+        onProgress: input.onProgress,
+        options: { structuredOutputSchema: architectureLensOutputSchema(missingLensIds) }
+      });
+      lensProviderCalls += providerResult.attempts;
+      const parsed = parseArchitectureResponse(providerResult.raw);
+      mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, missingLensIds);
+      const stillMissing = missingLensIds.filter((id) => !acceptedLensPlans.has(id));
+      if (stillMissing.length) {
+        const issues = lensValidationIssues(parsed, stillMissing);
+        lensFailures.push(issues.join(" "));
+        for (const id of stillMissing) {
+          rejectedAttempts.push({
+            stage: id,
+            attempt: lensAttempts[id] ?? ARCHITECTURE_CONTENT_ATTEMPTS,
+            issues: issues.filter((issue) => issue.startsWith(`${id}:`))
+          });
+        }
+      }
     } catch (error) {
       const issue = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
+      lensProviderCalls += error instanceof ArchitectureProviderTransportExhaustedError ? error.attempts : 1;
       lensFailures.push(issue);
-      for (const id of missingLensIds) rejectedAttempts.push({ stage: id, attempt: lensAttempts[id] ?? retry, issues: [issue] });
-      continue;
-    }
-    const parsed = parseArchitectureResponse(raw);
-    mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, missingLensIds);
-    const stillMissing = missingLensIds.filter((id) => !acceptedLensPlans.has(id));
-    if (stillMissing.length) {
-      const issues = lensValidationIssues(parsed, stillMissing);
-      lensFailures.push(issues.join(" "));
-      for (const id of stillMissing) {
-        rejectedAttempts.push({
-          stage: id,
-          attempt: lensAttempts[id] ?? retry,
-          issues: issues.filter((issue) => issue.startsWith(`${id}:`))
-        });
+      for (const id of missingLensIds) {
+        rejectedAttempts.push({ stage: id, attempt: lensAttempts[id] ?? ARCHITECTURE_CONTENT_ATTEMPTS, issues: [issue] });
       }
     }
   }
@@ -1506,7 +1543,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   const missingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
   if (missingLensIds.length) {
     throw new Error(
-      `Targeted architecture-lens generation failed after three retries. Missing: ${missingLensIds.join(", ")}. `
+      `Targeted architecture-lens generation failed after ${ARCHITECTURE_CONTENT_ATTEMPTS} content attempts. Missing: ${missingLensIds.join(", ")}. `
       + lensFailures.join(" ")
     );
   }
@@ -1517,7 +1554,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   });
   const diagnostics: ImportArchitectureValidationDiagnostics = {
     ...hierarchyDiagnostics,
-    attempts: hierarchyAttempts + lensProviderCalls,
+    attempts: hierarchyProviderCalls + lensProviderCalls,
     stageAttempts: { hierarchy: hierarchyAttempts, lenses: lensAttempts },
     rejectedAttempts,
     lensIdsRetained: lensPlans.map((lens) => lens.id),
@@ -1554,8 +1591,8 @@ export type CompiledLensRepairResult = {
 
 /**
  * Request a complete replacement for lens plans that failed after evidence
- * resolution. The caller retries this request three times and aborts the import
- * if every requested lens does not compile cleanly.
+ * resolution. The original plan was content attempt one; this focused replacement
+ * is the second and final content attempt. Transport retries remain independent.
  */
 export async function requestCompiledLensRepairs(input: MapperInput & {
   lensPlans: ArchitectureLensPlan[];
@@ -1581,9 +1618,12 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
     "Use these canonical semantic roles (synonyms will be normalized):",
     "- functional: capability",
     "- user-journey: actor, trigger, journey-step, decision, outcome",
+    "- runtime: runtime-step, external-boundary, data-contract, event",
     "- data: data-owner, data-entity, data-state, data-store, data-transform, data-sync, migration (data-state is transient/in-memory; data-store requires a concrete durable sink)",
     "- infrastructure: delivery-automation, build-artifact, deployable, hosting, managed-resource, external-boundary",
-    "Relationships must have specific directional verb phrases. Keep the flow connected; do not submit isolated inventory items.",
+    "- code: module, component",
+    "Relationships must have specific directional verb phrases. Keep every canvas connected; do not submit isolated inventory items.",
+    "Use node.parentId for at most one meaningful drill-down level. Keep the top canvas near seven subjects; place additional useful detail under a parent. A drill-down needs at least two children and a useful child-to-child relationship. Relationships may not cross canvases. Simple perspectives may remain flat.",
     "Exact post-compilation failures:",
     JSON.stringify(input.failures.map((failure) => ({
       lensId: failure.lensId,
@@ -1602,13 +1642,24 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
     "Do not return projectNode, architecture, edgeLabels, analysis, summary, relationship confidence, or healthy lenses.",
     "If repository evidence cannot support a requested lens, omit it instead of fabricating one.",
     "Required envelope shape:",
-    JSON.stringify({ archicodeImport: { lenses: [{ id: requestedLensIds[0] ?? "functional", nodes: [{ id: "stable-local-id", title: "Human title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }], edges: [{ source: "stable-local-id", target: "another-local-id", label: "specific directional relationship" }] }] } }, null, 2)
+    JSON.stringify({ archicodeImport: { lenses: [{ id: requestedLensIds[0] ?? "functional", nodes: [{ id: "stable-local-id", parentId: "optional-drilldown-parent-id", title: "Human title", type: "canonical-role", description: "Grounded responsibility", evidenceMembers: ["exact/repository/path"] }], edges: [{ source: "stable-local-id", target: "another-local-id", label: "specific directional relationship" }] }] } }, null, 2)
   ].join("\n\n");
   input.onProgress?.(
     "Repairing compiled architecture lenses",
     `${requestedLensIds.join(", ")} failed after evidence resolution. The hierarchy and healthy lenses remain unchanged.`
+    + (evidenceContext.diagnostics.constrained
+      ? ` The selected provider transport limited this correction to ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} repository-evidence characters; the same deterministic evidence set is used for every transport retry.`
+      : "")
   );
-  const parsed = parseArchitectureResponse(await input.callProvider(prompt, { stableContext }), requestedLensIds);
+  const providerResult = await callArchitectureProviderWithTransportRetry({
+    callProvider: input.callProvider,
+    prompt,
+    stableContext,
+    stage: "compiled architecture lens correction",
+    onProgress: input.onProgress,
+    options: { structuredOutputSchema: architectureLensOutputSchema(requestedLensIds) }
+  });
+  const parsed = parseArchitectureResponse(providerResult.raw, requestedLensIds);
   const replacements = parsed.spec
     ? sanitizedLensPlans(parsed.spec).filter((plan) => requestedLensIds.includes(plan.id))
     : [];
@@ -1619,8 +1670,11 @@ export async function requestCompiledLensRepairs(input: MapperInput & {
   const replacementLensIds = replacements.map((plan) => plan.id);
   if (replacementLensIds.length < requestedLensIds.length) {
     const missingReplacementIds = requestedLensIds.filter((id) => !replacementsById.has(id));
-    const rejectionReasons = parsed.diagnostics.issues.length
-      ? parsed.diagnostics.issues.join(" ")
+    const relevantIssues = parsed.diagnostics.issues.filter((issue) =>
+      requestedLensIds.some((id) => issue.startsWith(`${id} lens`))
+    );
+    const rejectionReasons = relevantIssues.length
+      ? relevantIssues.join(" ")
       : "The response contained no usable requested lens plan.";
     throw new Error(
       `Compiled-lens repair returned ${replacementLensIds.length}/${requestedLensIds.length} required replacement lens plans. `

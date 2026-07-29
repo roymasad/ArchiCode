@@ -1,6 +1,10 @@
 import type { ProjectSettings } from "./schema";
 
 type Provider = ProjectSettings["providers"][number];
+export type ContextBudgetProvider = Pick<
+  Provider,
+  "kind" | "model" | "contextWindowTokens" | "detectedContextWindowTokens"
+>;
 
 const codexLocalDefaultModel = "gpt-5.5";
 const claudeLocalDefaultModel = "claude default";
@@ -80,7 +84,7 @@ function providerModelLabel(provider?: Provider): string {
   return provider.model?.trim() || provider.kind;
 }
 
-export function inferModelContextTokens(provider?: Provider): { tokens: number; source: ContextBudgetPlan["source"] } {
+export function inferModelContextTokens(provider?: ContextBudgetProvider): { tokens: number; source: ContextBudgetPlan["source"] } {
   if (!provider) return { tokens: 32000, source: "fallback" };
   if (provider.contextWindowTokens) return { tokens: provider.contextWindowTokens, source: "provider-override" };
   const knownFloor = knownContextWindowFloorForProvider(provider);
@@ -112,7 +116,7 @@ export function inferModelContextTokens(provider?: Provider): { tokens: number; 
   return { tokens: 64000, source: "fallback" };
 }
 
-function knownContextWindowFloorForProvider(provider: Provider): number | undefined {
+function knownContextWindowFloorForProvider(provider: ContextBudgetProvider): number | undefined {
   const model = provider.kind === "codex-local"
     ? provider.model?.trim() || codexLocalDefaultModel
     : provider.model?.trim();
@@ -140,8 +144,8 @@ export function knownContextWindowTokensForModel(modelId?: string): number | und
   if (model.includes("deepseek-v4")) return 1000000;
   if (model.includes("deepseek")) return 64000;
   if (model.includes("gpt-5.5") || model.includes("gpt-5.4")) return model.includes("mini") || model.includes("nano") ? 400000 : 1000000;
-  if (model.includes("claude-fable-5") || model.includes("claude-opus-4-8") || model.includes("claude-sonnet-4-6")) return 1000000;
-  if (model.includes("claude-haiku-4-5")) return 200000;
+  const knownClaudeTokens = knownClaudeContextWindow(model);
+  if (knownClaudeTokens) return knownClaudeTokens;
   if (model.includes("claude")) return 200000;
   if (model.includes("gpt-5")) return 400000;
   if (model.includes("gpt-4.1") || model.includes("gpt-4o") || model.includes("o3") || model.includes("o4")) return 128000;
@@ -162,6 +166,23 @@ export function knownContextWindowFloorTokensForModel(modelId?: string): number 
   if (model.includes("qwen-long")) return 10000000;
   if (model.includes("qwen3.8") || model.includes("qwen3.7") || model.includes("qwen3.6")) return 1000000;
   if (model.includes("deepseek-v4")) return 1000000;
+  const knownClaudeTokens = knownClaudeContextWindow(model);
+  if (knownClaudeTokens) return knownClaudeTokens;
+  return undefined;
+}
+
+function knownClaudeContextWindow(model: string): number | undefined {
+  if (
+    model.includes("claude-fable-5") ||
+    model.includes("claude-mythos-5") ||
+    model.includes("claude-opus-5") ||
+    model.includes("claude-opus-4-8") ||
+    model.includes("claude-opus-4-7") ||
+    model.includes("claude-opus-4-6") ||
+    model.includes("claude-sonnet-5") ||
+    model.includes("claude-sonnet-4-6")
+  ) return 1000000;
+  if (model.includes("claude-haiku-4-5")) return 200000;
   return undefined;
 }
 

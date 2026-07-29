@@ -4,9 +4,9 @@ import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, codebaseArchitectureTaskPrompt, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
+import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, codebaseArchitectureTaskPrompt, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, extractionTaskPrompt, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
 import { buildAnthropicCompatibleBody, buildAnthropicResearchBody } from "../src/main/providers/anthropic";
-import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
+import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, antigravityStructuredResult, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
 import { buildOpenAICompatibleBody, buildOpenAIResearchChatCompletionsBody, buildOpenAIResponsesBody, buildOpenAIResearchResponsesBody } from "../src/main/providers/openai";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, defaultSubagentModelPolicies } from "../src/shared/schema";
@@ -36,6 +36,13 @@ describe("provider health checks", () => {
   it("advertises Mermaid rendering to the research agent", () => {
     const options = {} as Parameters<typeof researchSystemInstructions>[0];
     expect(researchSystemInstructions(options)).toContain("fenced ```mermaid block");
+  });
+
+  it("can place a focused extraction task before transport-bounded context", () => {
+    const prompt = extractionTaskPrompt("IMMUTABLE EVIDENCE", "REPAIR ONLY THE REQUESTED LENSES", true);
+    expect(prompt.indexOf("Task:")).toBeLessThan(prompt.indexOf("Supplied context:"));
+    expect(prompt).toContain("REPAIR ONLY THE REQUESTED LENSES");
+    expect(prompt).toContain("IMMUTABLE EVIDENCE");
   });
 
   it("advertises clickable image previews to the research agent", () => {
@@ -381,7 +388,41 @@ describe("provider health checks", () => {
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "workspace-write" }, "coding", "Build it")).toEqual([
       "--print", "Build it", "--print-timeout", "10m", "--mode", "accept-edits", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
     ]);
+    const structuredSchema = { type: "object", required: ["archicodeImport"] };
+    expect(buildAntigravityLocalArgs(provider, "importing", "Map it", structuredSchema)).toEqual(
+      expect.arrayContaining(["--output-format", "json", "--json-schema", JSON.stringify(structuredSchema)])
+    );
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "danger-full-access" }, "coding", "Build it")).not.toContain("--sandbox");
+  });
+
+  it("selects Antigravity structured output without mistaking its echoed schema for output", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        archicodeImport: { type: "object" }
+      },
+      required: ["archicodeImport"]
+    };
+    const corrected = {
+      archicodeImport: {
+        lenses: [{
+          id: "user-journey",
+          nodes: [
+            { id: "operator", type: "actor" },
+            { id: "inspect", type: "journey-step" },
+            { id: "result", type: "outcome" }
+          ]
+        }]
+      }
+    };
+    const stdout = JSON.stringify({
+      status: "SUCCESS",
+      json_schema: schema,
+      response: JSON.stringify({ archicodeImport: { lenses: [] } }),
+      structured_output: corrected
+    });
+
+    expect(JSON.parse(antigravityStructuredResult(stdout, schema))).toEqual(corrected);
   });
 
   it("parses Grok Build models and streaming events and maps phase access", () => {
@@ -565,7 +606,8 @@ else if (args.includes("--print")) {
   const prompt = args[args.indexOf("--print") + 1] || "";
   if (prompt.includes("Focused import review")) {
     if (prompt.includes("ArchiCode Research chat") || prompt.includes("archicode_update_memory") || !prompt.includes("Do not use tools")) process.exitCode = 3;
-    else process.stdout.write('{"archicodeImportReview":{"summary":"checked","findings":[],"edits":[],"unresolved":[]}}\\n');
+    else if (!args.includes("--json-schema") || args[args.indexOf("--output-format") + 1] !== "json") process.exitCode = 4;
+    else process.stdout.write('{"type":"result","result":{"archicodeImportReview":{"summary":"checked","findings":[],"edits":[],"unresolved":[]}}}\\n');
   } else if (!prompt.includes("Antigravity test")) process.exitCode = 2;
   else process.stdout.write("Antigravity answer\\n");
 } else process.exitCode = 1;
@@ -594,7 +636,11 @@ else if (args.includes("--print")) {
       await expect(callProvider(provider, "Immutable repository evidence", "Focused import review", {
         projectRoot: root,
         phase: "importing",
-        bareExtraction: true
+        bareExtraction: true,
+        structuredOutputSchema: {
+          type: "object",
+          required: ["archicodeImportReview"]
+        }
       })).resolves.toContain('"archicodeImportReview"');
     } finally {
       process.env.PATH = previousPath;
@@ -1069,13 +1115,65 @@ process.exit(2);
     expect(resolveProviderModelContextWindow(detected)).toEqual({ tokens: 250_000, source: "detected-model" });
     expect(resolveProviderModelContextWindow({ ...detected, contextWindowTokens: 300_000 })).toEqual({ tokens: 300_000, source: "configured" });
     expect(resolveProviderModelContextWindow({ ...detected, detectedModelCapabilities: {} })).toEqual({ tokens: 96_000, source: "detected-provider" });
-    expect(resolveProviderModelContextWindow({ ...detected, detectedModelCapabilities: {}, detectedContextWindowTokens: undefined })).toEqual({ tokens: 128_000, source: "default" });
+    expect(resolveProviderModelContextWindow({ ...detected, detectedModelCapabilities: {}, detectedContextWindowTokens: undefined })).toEqual({ tokens: 64_000, source: "default" });
     expect(resolveProviderModelContextWindow({
       ...detected,
       model: "gemini-3.6-flash-medium",
       detectedModelCapabilities: {},
       detectedContextWindowTokens: undefined
     })).toEqual({ tokens: 1_000_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      model: "claude-opus-4-8",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 1_000_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      model: "claude-opus-4-8",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: 128_000
+    })).toEqual({ tokens: 1_000_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      model: "claude-sonnet-5",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 1_000_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      model: "gpt-5.5",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 1_000_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      kind: "codex-local",
+      model: "gpt-5.5",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 272_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      kind: "codex-local",
+      model: "",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 272_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      kind: "claude-local",
+      model: "",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 200_000, source: "known-model" });
+    expect(resolveProviderModelContextWindow({
+      ...detected,
+      kind: "anthropic-compatible",
+      model: "",
+      detectedModelCapabilities: {},
+      detectedContextWindowTokens: undefined
+    })).toEqual({ tokens: 200_000, source: "known-model" });
   });
 
   it("lets detected model capabilities override the fallback image heuristic", () => {
@@ -1448,6 +1546,15 @@ process.exit(2);
     expect(body.thinking).toEqual({ type: "adaptive", display: "omitted" });
     expect(body.output_config).toEqual({ effort: "medium" });
     expect(body.max_tokens).toBe(16000);
+  });
+
+  it("treats Claude Opus 5 as an adaptive Anthropic thinking model", () => {
+    const seed = createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "anthropic-compatible")!;
+    const provider = { ...seed, model: "claude-opus-5" };
+    const body = buildAnthropicCompatibleBody(provider, "{}", "Plan", false, "planning", resolvePhaseModelPolicy(provider, "planning"));
+
+    expect(body.thinking).toEqual({ type: "adaptive", display: "omitted" });
+    expect(body.output_config).toEqual({ effort: "medium" });
   });
 
   it("uses configured Anthropic temperature when thinking is disabled", () => {

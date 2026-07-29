@@ -817,6 +817,7 @@ const api = {
   mapExistingCodebase: (input: {
     projectRoot: string;
     providerId?: string;
+    replaceExistingGraph?: boolean;
     levels: "1" | "2" | "3" | "4";
     detail: "light" | "balanced" | "deep";
     reviewEffort?: "light" | "balanced" | "deep" | "ultra";

@@ -288,9 +288,11 @@ export type GraphProjection = {
  * canonical ModuleCluster subjectRefs when the flow is emitted.
  */
 export type ArchitectureLensPlan = {
-  id: Extract<ArchitectureLensId, "functional" | "user-journey" | "data" | "infrastructure">;
+  id: Extract<ArchitectureLensId, "functional" | "user-journey" | "runtime" | "data" | "infrastructure" | "code">;
   nodes: Array<{
     id: string;
+    /** One perspective-specific drill-down level; children open beneath this node. */
+    parentId?: string;
     title: string;
     type: string;
     description: string;
@@ -379,6 +381,8 @@ export type CodebaseImportProviderCallOptions = {
   onActivity?: () => void;
   /** Large immutable review context placed in the provider's cacheable prefix when supported. */
   stableContext?: string;
+  /** Native structured-output contract used when the selected provider supports it. */
+  structuredOutputSchema?: Record<string, unknown>;
 };
 
 export type CodebaseImportInput = {
@@ -488,6 +492,9 @@ export type CodebaseImportOutcome = {
         durationMs: number;
         status: "succeeded" | "failed";
         responseChars?: number;
+        responsePreview?: string;
+        responsePreviewTruncated?: boolean;
+        responsePreviewRedacted?: boolean;
         promptChars?: number;
         stableContextChars?: number;
         error?: string;

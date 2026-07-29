@@ -37,6 +37,10 @@ export type ArchitectureProviderCallRecord = {
   durationMs: number;
   status: "succeeded" | "failed";
   responseChars?: number;
+  /** Bounded local diagnostic excerpt retained so malformed provider output can be inspected. */
+  responsePreview?: string;
+  responsePreviewTruncated?: boolean;
+  responsePreviewRedacted?: boolean;
   promptChars?: number;
   stableContextChars?: number;
   error?: string;
@@ -64,6 +68,12 @@ export type ImportPipelineCheckpoint = {
     validation: ImportArchitectureValidationDiagnostics;
   };
   architectureProviderCalls: ArchitectureProviderCallRecord[];
+  /** The last terminal import failure retained for post-mortem inspection and resume UI. */
+  lastFailure?: {
+    phase: "architecture-synthesis";
+    failedAt: string;
+    message: string;
+  };
   degraded: string[];
   /** Cached deterministic analysis required to continue at the saved stage. */
   analysisArtifacts?: {

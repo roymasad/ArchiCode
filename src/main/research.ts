@@ -10,7 +10,7 @@ import { reconcileRuntimeProfilesWithLlm, refreshInferredProjectCommands } from 
 import { recordGraphChange } from "./storage/ledgers";
 import { addNote, deleteNote, updateNoteResolved } from "./storage/notes";
 import { readArtifactText } from "./storage/patches";
-import { hydrateProviderForUse, loadProject, saveFlow, saveFlows, updateNode, updateProjectMetadata, updateProjectSettings } from "./storage/projectStore";
+import { hydrateProviderForUse, loadProject, resetProjectGraphForCodebaseReimport, saveFlow, saveFlows, updateNode, updateProjectMetadata, updateProjectSettings } from "./storage/projectStore";
 import { retryRun, runInternalConsoleCommand, startAgentRun, startDebuggingRun, startIncidentDebugRun, startRuntimeDebugRun } from "./storage/runEngine";
 import { listRuntimeServices } from "./storage/runtimeServices";
 import { callProvider as callFocusedProvider, callResearchProvider, codebaseArchitectureTaskPrompt, inferModelCapabilityProfile, resolvePhaseModelPolicy, type Provider, type ProviderTokenKind, type ResearchProviderContinuation } from "./providers";
@@ -4245,6 +4245,7 @@ export async function layoutResearchCreatedNodes(projectRoot: string, createdNod
 export type CodebaseMappingInput = {
   projectRoot: string;
   providerId?: string;
+  replaceExistingGraph?: boolean;
   levels: CodebaseMappingLevel;
   detail: CodebaseMappingDetail;
   reviewEffort?: "light" | "balanced" | "deep" | "ultra";
@@ -4427,6 +4428,10 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
     input.onProgress?.({ projectRoot: input.projectRoot, step, totalSteps, label, detail, ...extra });
   };
   try {
+    if (input.replaceExistingGraph) {
+      emitProgress(1, "Preparing graph re-import", "Clearing the existing graph and graph-owned history while preserving project settings and source files.");
+      await resetProjectGraphForCodebaseReimport(input.projectRoot);
+    }
     emitProgress(1, "Inspecting project files", "Scanning the repository and reading real import statements.");
     const bundle = await loadProject(input.projectRoot);
     const providerId = input.providerId ?? bundle.project.settings.providers.find((provider) => provider.enabled)?.id;
@@ -4453,7 +4458,8 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
         cacheSessionId: importCacheSessionId,
         onProgress: () => callOptions?.onActivity?.(),
         webSearchEnabled: false,
-        bareExtraction: true
+        bareExtraction: true,
+        structuredOutputSchema: callOptions?.structuredOutputSchema
       }
     );
 
@@ -4710,7 +4716,9 @@ async function mapExistingCodebaseHybrid(input: CodebaseMappingInput): Promise<C
           reviewedUnits: outcome.stats.review.reviewedUnits,
           selectedUnits: outcome.stats.review.totalUnits,
           possibleUnits: outcome.stats.review.totalPlannedUnits,
-          status: outcome.stats.review.status
+          status: outcome.stats.review.status,
+          globalConsistencyFindings: outcome.stats.review.unitResults
+            .find((unit) => unit.kind === "global")?.findings
         } : undefined,
         operationsApplied: applied,
         operationsFailed: failed

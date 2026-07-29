@@ -35,7 +35,7 @@ export const PERSPECTIVE_CONTRACTS: Record<ArchitecturePerspectiveKind, Perspect
   },
   "runtime-integrations": {
     question: "What executes, communicates, or crosses a runtime boundary?",
-    generation: "Trace observed entrypoints through runtime steps, data contracts, events, and external boundaries to an effect or destination. A local program may legitimately have a short runtime path.",
+    generation: "Trace observed entrypoints through runtime steps, data contracts, events, and external boundaries to an effect or destination. Preserve distinct entrypoint-to-destination lanes: never merge separate entrypoints into one shared step that then fans out to mutually exclusive backends; converge them only where the implementation genuinely shares runtime behavior. A local program may legitimately have a short runtime path.",
     validation: "A useful result contains a visible execution/integration path and does not invent channels or external systems absent from source.",
     conceptTypes: ["runtime-step", "external-boundary", "data-contract", "event"]
   },

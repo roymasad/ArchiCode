@@ -109,6 +109,7 @@ export const fallbackModelPresets: Partial<Record<ProjectSettings["providers"][n
     "gpt-5.3-codex-spark"
   ],
   "claude-local": [
+    "claude-opus-5",
     "claude-opus-4-8",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
@@ -128,6 +129,7 @@ export const fallbackModelPresets: Partial<Record<ProjectSettings["providers"][n
   ],
   "anthropic-compatible": [
     "claude-fable-5",
+    "claude-opus-5",
     "claude-opus-4-8",
     "claude-sonnet-5",
     "claude-sonnet-4-6",

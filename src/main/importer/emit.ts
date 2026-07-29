@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { nodeVisualShapeSchema, type GraphSubjectRef, type ImplementationScope, type ImplementationScopeClaim, type ResearchGraphOperation } from "../../shared/schema";
-import { coherentClusterTitles, lintedEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
+import { lintedEdgeLabel, meaningfulAcceptanceCriteria } from "./coherence";
+import { withArchitectureFindings } from "./architectureEvidence";
 import type { ImportAnnotations, ModuleCluster, ModuleEdge, ModuleGraph } from "./types";
 
 const AREA_PALETTE = ["#4f83cc", "#5fa88a", "#b8875f", "#9a7fc4", "#c47f96", "#6aa4b8", "#a3a05e", "#7f8fc4", "#5faa9f", "#b87f7f"];
@@ -294,10 +295,9 @@ function mergeEdgeSignals(target: ModuleEdge, source: ModuleEdge, addWeights: bo
 }
 
 /**
- * A detail flow should add navigable information. One- and two-node folder splits are
- * retained in the parent's evidence instead of creating nearly empty canvases. Two-node
- * flows survive only when they carry a runtime contract or both children are meaningful,
- * non-generic architectural units under a sufficiently substantial parent.
+ * A detail flow is useful when it reveals multiple grounded responsibilities.
+ * Siblings do not need to import one another: well-decoupled adapters and
+ * delivery areas are often the most valuable architecture boundaries.
  */
 function detailFlowParentIds(graph: ModuleGraph): Set<string> {
   const childrenByParent = new Map<string, ModuleCluster[]>();
@@ -307,21 +307,9 @@ function detailFlowParentIds(graph: ModuleGraph): Set<string> {
   }
   const result = new Set<string>();
   for (const [parentId, children] of childrenByParent) {
-    if (children.length >= 3) {
+    if (children.length >= 2 && children.every((child) => child.files.length > 0 || Boolean(child.catalogItem))) {
       result.add(parentId);
-      continue;
     }
-    if (children.length !== 2) continue;
-    const childIds = new Set(children.map((child) => child.id));
-    const runtimeContract = graph.edges.some((edge) => childIds.has(edge.source) && childIds.has(edge.target) && hasRuntimeEvidence(edge));
-    const parent = graph.clusters.find((cluster) => cluster.id === parentId);
-    const genericTitle = /^(app|assets?|config|docs?|lib|src|tests?|other|support|verification support)$/i;
-    const meaningfulPair = Boolean(parent && parent.files.length >= 5 && children.every((child) =>
-      child.files.length > 0
-      && !genericTitle.test(child.title.trim())
-      && !child.path.endsWith("/(other)")
-    ));
-    if (runtimeContract || meaningfulPair) result.add(parentId);
   }
   return result;
 }
@@ -459,13 +447,21 @@ function reduceEdgesForDisplay(
 /** Final graph projection used by both the edge-label pass and operation emission. */
 export function prepareModuleGraphForEmission(graph: ModuleGraph, annotations: ImportAnnotations | null): ModuleGraph {
   const mergedGraph = applyAnnotationMerges(graph, annotations);
-  const edgeLabelMap = new Map((annotations?.edgeLabels ?? []).map((edge) => [`${edge.source} ${edge.target}`, edge.label]));
-  const detailParents = detailFlowParentIds(mergedGraph);
-  const visibleClusters = clustersVisibleThroughDetailFlows(mergedGraph, detailParents);
-  return {
+  const annotationById = new Map((annotations?.clusters ?? []).map((cluster) => [cluster.id, cluster]));
+  const graphWithFinalTitles = withArchitectureFindings({
     ...mergedGraph,
+    clusters: mergedGraph.clusters.map((cluster) => ({
+      ...cluster,
+      title: annotationById.get(cluster.id)?.title?.trim() || cluster.title
+    }))
+  });
+  const edgeLabelMap = new Map((annotations?.edgeLabels ?? []).map((edge) => [`${edge.source} ${edge.target}`, edge.label]));
+  const detailParents = detailFlowParentIds(graphWithFinalTitles);
+  const visibleClusters = clustersVisibleThroughDetailFlows(graphWithFinalTitles, detailParents);
+  return {
+    ...graphWithFinalTitles,
     clusters: visibleClusters,
-    edges: reduceEdgesForDisplay(projectEdgesToVisibleScopes(mergedGraph, visibleClusters), visibleClusters, edgeLabelMap)
+    edges: reduceEdgesForDisplay(projectEdgesToVisibleScopes(graphWithFinalTitles, visibleClusters), visibleClusters, edgeLabelMap)
   };
 }
 
@@ -488,9 +484,10 @@ export function emitImportOperations(input: {
     mergedGraph.clusters.map((cluster) => cluster.parentClusterId).filter((id): id is string => Boolean(id))
   );
   const annotationById = new Map((annotations?.clusters ?? []).map((cluster) => [cluster.id, cluster]));
-  // Zoom coherence: no parent-echo titles, no indistinguishable twin siblings.
-  const finalTitles = coherentClusterTitles(moduleGraph.clusters, (cluster) => annotationById.get(cluster.id)?.title?.trim() || cluster.title);
-  const titleFor = (clusterId: string, fallback: string): string => finalTitles.get(clusterId) ?? fallback;
+  const titleFor = (clusterId: string, fallback: string): string =>
+    annotationById.get(clusterId)?.title?.trim()
+    || moduleGraph.clusters.find((cluster) => cluster.id === clusterId)?.title
+    || fallback;
   const roleById = new Map(moduleGraph.clusters.map((cluster) => [cluster.id, cluster.role]));
   const operations: ResearchGraphOperation[] = [];
 
@@ -640,7 +637,8 @@ export function emitImportOperations(input: {
           "Dependency community": cluster.communityId ?? "isolated",
           "Repository boundary": cluster.boundary ? `${cluster.boundary.kind}: ${cluster.boundary.path}` : "none",
           "Routes": (cluster.routes ?? []).join(", "),
-          "Runtime interactions": (cluster.interactions ?? []).map((interaction) => `${interaction.kind}:${interaction.target}`).join(", ")
+          "Runtime interactions": (cluster.interactions ?? []).map((interaction) => `${interaction.kind}:${interaction.target}`).join(", "),
+          ...(cluster.catalogItem ? { "Catalog item key": cluster.catalogItem.key, "Catalog source": cluster.catalogItem.file } : {})
         },
         attachments: [],
         todos: []

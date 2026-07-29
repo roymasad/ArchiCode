@@ -8,7 +8,8 @@ import {
   type Flow,
   type ResearchGraphOperation
 } from "../../shared/schema";
-import { applyAnnotationMerges, emitImportOperations, subjectRefForCluster } from "./emit";
+import { applyAnnotationMerges, emitImportOperations, prepareModuleGraphForEmission, subjectRefForCluster } from "./emit";
+import { withArchitectureFindings } from "./architectureEvidence";
 import { compileLensPlan, type LensCompilationDiagnostics } from "./lensFlows";
 import { normalizeProjectionSemanticScope } from "./semanticTruth";
 import type { ArchitectureLensPlan, GraphProjection, ImportAnnotations, ModuleCluster, ModuleEdge, ModuleGraph } from "./types";
@@ -53,17 +54,6 @@ function isRepositoryExternalHostname(hostname: string): boolean {
 
 function perspectiveFlowId(baseFlowId: string, projection: GraphProjection): string {
   return `${baseFlowId}--${slug(PERSPECTIVE_KIND[projection.id])}`;
-}
-
-function perspectiveDuplicatesEvidence(graph: ModuleGraph, projection: GraphProjection): boolean {
-  if (projection.id !== "code") return false;
-  const evidenceSubjects = new Set(graph.clusters.filter((cluster) => cluster.tier === 1).map((cluster) => cluster.id));
-  const perspectiveSubjects = new Set(projection.clusterIds);
-  if (evidenceSubjects.size < 4 || perspectiveSubjects.size < 4) return false;
-  const intersection = [...perspectiveSubjects].filter((id) => evidenceSubjects.has(id)).length;
-  const selectionOverlap = intersection / Math.min(evidenceSubjects.size, perspectiveSubjects.size);
-  const sizeRatio = perspectiveSubjects.size / evidenceSubjects.size;
-  return selectionOverlap >= 0.85 && sizeRatio >= 0.75 && sizeRatio <= 1.25;
 }
 
 function mergeProjectedEdge(target: ModuleEdge, source: ModuleEdge): ModuleEdge {
@@ -440,7 +430,15 @@ function augmentFlowWithArchitectureEvidence(input: {
   if (!evidence || !selectedSubjectIds.size) return input.flow;
   const flow = structuredClone(input.flow);
   const subjectNodeIds = new Map<string, string>();
-  const selectedSubjects = evidence.subjects.filter((subject) => selectedSubjectIds.has(subject.id));
+  const selectedSubjects = evidence.subjects.filter((subject) => {
+    if (!selectedSubjectIds.has(subject.id)) return false;
+    // Raw scanner entrypoints are useful evidence for trace canvases, but their
+    // filename-shaped titles are scaffolding rather than a human architecture
+    // concept. Provider-authored runtime plans already turn the same evidence
+    // into named launch/loop/boundary responsibilities.
+    if (subject.kind === "runtime-entrypoint") return input.projection.id === "execution-traces";
+    return true;
+  });
   const nodeTypeFor = (subject: (typeof selectedSubjects)[number]): string => {
     if (subject.kind === "architecture-finding") return "architecture-finding";
     if (subject.kind === "actor") return "actor";
@@ -574,7 +572,19 @@ export function emitArchitectureAtlasOperations(input: {
   lensDiagnostics: LensCompilationDiagnostics[];
   omittedPerspectives: Array<{ id: GraphProjection["id"]; title: string; reason: string }>;
 } {
-  const merged = graphAndAnnotationsAfterMerges(input.moduleGraph, input.annotations);
+  const mergedBase = graphAndAnnotationsAfterMerges(input.moduleGraph, input.annotations);
+  const titleById = new Map((mergedBase.annotations?.clusters ?? []).map((cluster) => [cluster.id, cluster.title.trim()]));
+  const merged = {
+    ...mergedBase,
+    graph: withArchitectureFindings({
+      ...mergedBase.graph,
+      clusters: mergedBase.graph.clusters.map((cluster) => ({
+        ...cluster,
+        title: titleById.get(cluster.id) || cluster.title
+      }))
+    })
+  };
+  const preparedEvidenceGraph = prepareModuleGraphForEmission(merged.graph, merged.annotations);
   const evidenceOperations = emitImportOperations({
     flowId: input.baseFlowId,
     moduleGraph: merged.graph,
@@ -582,7 +592,7 @@ export function emitArchitectureAtlasOperations(input: {
     projectName: input.projectName,
     codebaseHints: input.codebaseHints,
     checkedAt: input.checkedAt,
-    preparedModuleGraph: input.preparedModuleGraph
+    preparedModuleGraph: preparedEvidenceGraph
   });
   const operations: ResearchGraphOperation[] = [{
     kind: "update-flow",
@@ -595,7 +605,7 @@ export function emitArchitectureAtlasOperations(input: {
   const perspectiveFlowIds: string[] = [];
   const lensDiagnostics: LensCompilationDiagnostics[] = [];
   const omittedPerspectives: Array<{ id: GraphProjection["id"]; title: string; reason: string }> = [];
-  const semanticLensIds = new Set<ArchitectureLensPlan["id"]>(["functional", "user-journey", "data", "infrastructure"]);
+  const semanticLensIds = new Set<ArchitectureLensPlan["id"]>(["functional", "user-journey", "runtime", "data", "infrastructure", "code"]);
   const repairAttempted = new Set(input.repairAttemptedLensIds ?? []);
   for (const projection of merged.graph.projections ?? []) {
     if (!projection.clusterIds.length) {
@@ -616,14 +626,6 @@ export function emitArchitectureAtlasOperations(input: {
       continue;
     }
     const effectiveProjection = normalizeProjectionSemanticScope(graph.projections?.[0] ?? projection, merged.graph);
-    if (perspectiveDuplicatesEvidence(merged.graph, effectiveProjection)) {
-      omittedPerspectives.push({
-        id: effectiveProjection.id,
-        title: effectiveProjection.title,
-        reason: `${effectiveProjection.title} was omitted because its top-level selection would substantially repeat Codebase Structure instead of adding a distinct collaboration view.`
-      });
-      continue;
-    }
     const flowId = perspectiveFlowId(input.baseFlowId, effectiveProjection);
     const viewOperations = emitImportOperations({
       flowId,

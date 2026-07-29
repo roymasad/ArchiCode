@@ -126,4 +126,27 @@ describe("initial codebase onboarding restoration", () => {
     expect(projectStore).toContain("restoredProject.codebaseImportResume");
     expect(projectStore).toContain("skipCodebaseOnboardingForSession(rootPath)");
   });
+
+  it("reopens the importer for an existing graph only through the confirmed re-import path", () => {
+    const wizard = readFileSync(
+      resolve(__dirname, "../src/renderer/src/components/CodebaseOnboardingWizard.tsx"),
+      "utf8"
+    );
+    const projectStore = readFileSync(
+      resolve(__dirname, "../src/renderer/src/store/projectSlice.ts"),
+      "utf8"
+    );
+    const toolbar = readFileSync(
+      resolve(__dirname, "../src/renderer/src/components/ProjectToolbar.tsx"),
+      "utf8"
+    );
+
+    expect(toolbar).toContain("setReimportGraphConfirmOpen(true)");
+    expect(toolbar).toContain('title={t("Re-import this graph?")}');
+    expect(toolbar).toContain('variant="danger"');
+    expect(toolbar).toContain("openCodebaseReimport()");
+    expect(projectStore).toContain("replaceExistingGraph: true");
+    expect(projectStore).toContain("replaceExistingGraph: onboarding.replaceExistingGraph");
+    expect(wizard).toContain('t("Re-import graph")');
+  });
 });

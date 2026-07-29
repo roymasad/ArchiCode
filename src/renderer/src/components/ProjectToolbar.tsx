@@ -23,6 +23,7 @@ import {
   MessageSquare,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   SearchCheck,
@@ -252,6 +253,7 @@ export function ProjectToolbar({
     exportProjectBundle,
     exportProjectDocument,
     repairProject,
+    openCodebaseReimport,
     openInitialCodebaseImportReport,
     deleteProjectState,
     purgeResolvedNotes,
@@ -314,6 +316,7 @@ export function ProjectToolbar({
     exportProjectBundle: state.exportProjectBundle,
     exportProjectDocument: state.exportProjectDocument,
     repairProject: state.repairProject,
+    openCodebaseReimport: state.openCodebaseReimport,
     openInitialCodebaseImportReport: state.openInitialCodebaseImportReport,
     deleteProjectState: state.deleteProjectState,
     purgeResolvedNotes: state.purgeResolvedNotes,
@@ -354,6 +357,7 @@ export function ProjectToolbar({
   const [selectedExportFlowIds, setSelectedExportFlowIds] = useState<string[]>([]);
   const [exportDocumentBusy, setExportDocumentBusy] = useState(false);
   const [resyncCodebaseOpen, setResyncCodebaseOpen] = useState(false);
+  const [reimportGraphConfirmOpen, setReimportGraphConfirmOpen] = useState(false);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
@@ -2244,6 +2248,14 @@ export function ProjectToolbar({
                 >
                   <RefreshCw size={15} /> {" "}{t("Resync codebase")}{" "}</MenuItem>
                 <MenuItem
+                  disabled={runChangeBlocked}
+                  tooltip={runChangeBlocked
+                    ? t("Wait for the active project run to finish before re-importing the graph.")
+                    : t("Open the existing-codebase importer again and replace this project's current graph with a fresh map.")}
+                  onSelect={() => setReimportGraphConfirmOpen(true)}
+                >
+                  <RotateCcw size={15} /> {" "}{t("Re-import graph")}{" "}</MenuItem>
+                <MenuItem
                   tooltip={t("Reopen the report from this project's one-time initial codebase import.")}
                   onSelect={() => void openInitialCodebaseImportReport()}
                 >
@@ -2509,6 +2521,34 @@ export function ProjectToolbar({
               <span>{t("Clean layout")}</span>
             </Button>
             <Button type="button" onClick={() => setCleanLayoutConfirmOpen(false)}>{t("Cancel")}</Button>
+          </div>
+        </DialogContent>
+      </DialogRoot>
+
+      <DialogRoot open={reimportGraphConfirmOpen} onOpenChange={setReimportGraphConfirmOpen}>
+        <DialogContent
+          title={t("Re-import this graph?")}
+          description={t("This opens the existing-codebase importer for the current project.")}
+        >
+          <div className="confirm-summary">
+            <div className="confirm-summary-grid">
+              <span><b>{t("Effect")}</b>{t("When you start the re-import, ArchiCode clears the current flows, nodes, graph notes, graph-change history, and prior import checkpoints before generating a fresh map.")}</span>
+              <span><b>{t("Warning")}</b>{t("This graph reset cannot be undone. Your source files, project settings, and run history are not changed.")}</span>
+            </div>
+          </div>
+          <div className="dialog-actions">
+            <Button
+              type="button"
+              variant="danger"
+              onClick={() => {
+                setReimportGraphConfirmOpen(false);
+                openCodebaseReimport();
+              }}
+            >
+              <RotateCcw size={15} />
+              <span>{t("Open re-importer")}</span>
+            </Button>
+            <Button type="button" onClick={() => setReimportGraphConfirmOpen(false)}>{t("Cancel")}</Button>
           </div>
         </DialogContent>
       </DialogRoot>

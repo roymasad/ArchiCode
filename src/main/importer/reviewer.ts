@@ -28,13 +28,14 @@ import {
   PERSPECTIVE_CONTRACTS,
   perspectiveContractText
 } from "./perspectiveContracts";
+import { ARCHICODE_IMPORT_REVIEW_OUTPUT_SCHEMA } from "./structuredOutput";
 
 const REVIEW_LEDGER_FILE = "import-review-latest.json";
 const REVIEW_CHECKPOINT_FILE = "import-review-checkpoint.json";
 const MAX_SOURCE_BYTES = 2_800;
 const MAX_SOURCE_SLICES_PER_UNIT = 14;
 const MAX_NODES_PER_UNIT = 14;
-const MAX_PATCH_RETRIES = 3;
+const MAX_PATCH_RETRIES = 1;
 const REVIEW_PROVIDER_ATTEMPTS = 4;
 const REVIEW_INACTIVITY_TIMEOUT_MS = 10 * 60_000;
 const REVIEW_PARTITION_TIMEOUT_MS = REVIEW_PROVIDER_ATTEMPTS * REVIEW_INACTIVITY_TIMEOUT_MS;
@@ -67,6 +68,12 @@ const nodeContentPatchSchema = z.object({
   visual: nodeVisualSchema.optional(),
   setProperties: z.record(z.string().max(2_000)).optional(),
   removeProperties: z.array(z.string().trim().min(1)).max(12).optional()
+});
+
+const includedSubjectPatchSchema = nodeContentPatchSchema.extend({
+  title: z.string().trim().min(1).max(120),
+  description: z.string().trim().min(1).max(8_000),
+  type: z.string().trim().min(1).max(80)
 });
 
 const reviewEditSchema = z.discriminatedUnion("kind", [
@@ -122,7 +129,7 @@ const reviewEditSchema = z.discriminatedUnion("kind", [
     kind: z.literal("include-subject"),
     flowId: z.string(),
     subjectRefId: z.string(),
-    patch: nodeContentPatchSchema.optional(),
+    patch: includedSubjectPatchSchema,
     reason: z.string().trim().min(1),
     citations: z.array(reviewCitationSchema).min(1).max(12)
   }),
@@ -324,30 +331,6 @@ const PROTECTED_PROPERTIES = new Set([
 
 function cloneOperations(operations: ResearchGraphOperation[]): ResearchGraphOperation[] {
   return structuredClone(operations);
-}
-
-/**
- * Checkpoints created before Modules & Components became a peer collaboration
- * view can retain presentation-only groups/subflows that the reviewer is not
- * allowed to edit. Normalize that stale presentation deterministically so a
- * resumed review is not asked to perform an impossible structural repair.
- */
-function normalizeLegacyModulesPresentation(operations: ResearchGraphOperation[]): string[] {
-  const normalizedFlowIds: string[] = [];
-  for (const operation of operations) {
-    if (operation.kind !== "create-flow"
-      || operation.flow.perspective?.kind !== "modules-components"
-      || (!operation.flow.subflows.length && !operation.flow.groups.length)) continue;
-    operation.flow.nodes = operation.flow.nodes.map((node) => ({
-      ...node,
-      subflowId: undefined,
-      groupId: undefined
-    }));
-    operation.flow.subflows = [];
-    operation.flow.groups = [];
-    normalizedFlowIds.push(operation.flow.id);
-  }
-  return normalizedFlowIds;
 }
 
 function nodeFromCreateOperation(operation: Extract<ResearchGraphOperation, { kind: "create-node" }>, index: number): ArchicodeNode {
@@ -813,8 +796,19 @@ function selectReviewUnits(allUnits: ReviewUnit[], budget: number, requiredFlowI
     const unit = allUnits.find((candidate) => candidate.kind === "perspective" && candidate.flowId === flowId);
     return unit ? [unit] : [];
   });
-  const selected: ReviewUnit[] = [...required];
+  if (budget === 1) return required.slice(0, 1).length
+    ? required.slice(0, 1)
+    : evidence.slice(0, 1).length
+      ? evidence.slice(0, 1)
+      : global
+        ? [global]
+        : [];
   const slots = Math.max(0, budget - (global ? 1 : 0));
+  // The user's review choice is a hard ceiling even when several generated
+  // perspectives have anomalies. Any unselected blocker still fails the final
+  // publication check; it must not silently expand a six-unit review back into
+  // the long, fragile ten-plus partition behavior this budget replaced.
+  const selected: ReviewUnit[] = required.slice(0, slots);
   if (selected.length < slots && evidence.length) selected.push(evidence.shift() as ReviewUnit);
   // Spend the bounded budget on anomalous/high-value lenses first. Deterministic lens
   // contracts provide the floor; the LLM is reserved for exceptions and ambiguity.
@@ -916,8 +910,16 @@ function unitGraphContext(flows: ReviewFlow[], unit: ReviewUnit): Record<string,
         perspective: flow.perspective,
         subjectCount: flow.nodes.length,
         relationCount: flow.edges.length,
-        sampleSubjects: flow.nodes.filter((node) => node.id !== "node-project").slice(0, 24).map((node) => ({ subjectRef: node.subjectRef?.id, title: node.title, type: node.type })),
-        relationKinds: [...new Set(flow.edges.flatMap((edge) => edge.evidence?.relationKinds ?? []))]
+        subjects: flow.nodes
+          .filter((node) => node.id !== "node-project")
+          .map((node) => ({ nodeId: node.id, subjectRef: node.subjectRef?.id, title: node.title, type: node.type })),
+        relationships: flow.edges.map((edge) => ({
+          source: edge.source,
+          target: edge.target,
+          label: edge.label,
+          origin: edge.evidence?.origin,
+          relationKinds: edge.evidence?.relationKinds ?? []
+        }))
       })),
       repeatedSubjects: [...occurrences]
         .filter(([, items]) => items.length > 1)
@@ -969,7 +971,7 @@ const BASE_REVIEW_EDIT_SHAPES = [
   { kind: "update-flow", flowId: "flow-id", patch: { description: "Grounded description" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-node", flowId: "flow-id", nodeId: "node-id", patch: { title: "Grounded title", description: "Grounded responsibility" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "update-edge", flowId: "flow-id", edgeId: "edge-id", patch: { label: "specific directional verb phrase" }, reason: "Why", citations: [{ path: "src/file.ts", line: 1 }] },
-  { kind: "include-subject", flowId: "perspective-flow-id", subjectRefId: "exact id from availableReusableSubjects", patch: { type: "exact allowed role for this perspective" }, reason: "Why this canonical subject belongs in this lens role", citations: [{ path: "src/file.ts", line: 1 }] },
+  { kind: "include-subject", flowId: "perspective-flow-id", subjectRefId: "exact id from availableReusableSubjects", patch: { title: "Lens-specific human-facing title", description: "What this subject means in this perspective", type: "exact allowed role for this perspective" }, reason: "Why this canonical subject belongs in this lens role", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-node", flowId: "perspective-flow-id", nodeId: "node-id", reason: "Why this subject is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "include-relationship", flowId: "perspective-flow-id", sourceSubjectRefId: "source subjectRef id", targetSubjectRefId: "target subjectRef id", label: "specific directional verb phrase", reason: "Why this inferred lens relationship is useful", citations: [{ path: "src/file.ts", line: 1 }] },
   { kind: "exclude-perspective-edge", flowId: "perspective-flow-id", edgeId: "edge-id", reason: "Why this relationship is irrelevant or misleading in this lens", citations: [{ path: "src/file.ts", line: 1 }] }
@@ -1010,10 +1012,38 @@ function reviewPrompt(input: {
   ledger: ImportReviewLedger;
   validationErrors?: string[];
 }): string {
+  if (input.unit.kind === "global") {
+    return [
+      "You are performing the final cross-flow consistency audit of an imported architecture atlas.",
+      "The full emitted atlas is supplied below. Audit whether its flows are distinct, coherent, mutually consistent, and useful to a human exploring the project. Pay particular attention to duplicated perspectives, contradictory names, missing explanations, and subjects that change identity across flows.",
+      "Return at most 4 material findings that meaningfully damage a human's understanding of the atlas. Prioritize contradictory runtime paths, identity changes across flows, duplicated perspectives, disconnected narratives, and broken finding-to-subject links.",
+      "Omit naming polish, minor wording issues, expected differences between architectural lenses, and uncertainties that do not create a plausible user-facing contradiction.",
+      "This unit is audit-only. Do not propose edits and do not cite repository files: targeted source-backed review units already handled local factual corrections. Return findings and unresolved concerns only, with edits as an empty array.",
+      input.ledger.unitResults.some((result) => result.appliedChanges.length)
+        ? `Earlier validated changes in this review session:\n${JSON.stringify(input.ledger.unitResults.flatMap((result) => result.appliedChanges))}`
+        : "No earlier reviewer changes modified the atlas.",
+      "",
+      "Complete atlas:",
+      "```json",
+      JSON.stringify(unitGraphContext(input.flows, input.unit)),
+      "```",
+      "",
+      "Return ONLY this JSON envelope:",
+      "```json",
+      JSON.stringify({
+        archicodeImportReview: {
+          summary: "What was checked across the complete atlas",
+          findings: ["Cross-flow finding"],
+          edits: [],
+          unresolved: ["Concern that cannot be settled from the emitted atlas"]
+        }
+      }, null, 2),
+      "```"
+    ].join("\n");
+  }
   const conceptTypes = conceptTypeContract(input.flows, input.unit);
-  const contractKinds = input.unit.kind === "global"
-    ? input.flows.flatMap((flow) => flow.perspective ? [flow.perspective.kind] : [])
-    : input.flows.flatMap((flow) => flow.id === input.unit.flowId && flow.perspective ? [flow.perspective.kind] : []);
+  const contractKinds = input.flows.flatMap((flow) =>
+    flow.id === input.unit.flowId && flow.perspective ? [flow.perspective.kind] : []);
   const perspectiveContracts = [...new Set(contractKinds)].map(perspectiveContractText);
   return [
     "You are the final architecture reviewer for an imported existing codebase.",
@@ -1031,7 +1061,7 @@ function reviewPrompt(input: {
     "Never edit IDs, subjectRef, implementationScope, edge evidence, or evidence-derived protected properties. Never remove a node or edge from the evidence flow.",
     "For perspective membership, you may include an existing subjectRef, exclude a lens-irrelevant subject/edge, add a clearly inferred relationship, or create one evidence-bounded lens concept using an exact type from the contract below. Never invent a synonym for a concept type. An inferred relationship is always stored at confidence 0.6; do not provide confidence. Only deterministic analyzers may promote a specific semantic relationship to observed truth.",
     "Structural perspective repair IS supported. Never claim that the edit envelope cannot add/remove perspective subjects or relationships. Use include-subject, create-lens-concept, exclude-perspective-node, include-relationship, and exclude-perspective-edge when grounded evidence supports the change.",
-    "For a genuinely missing subject, copy its exact subjectRef.id from availableReusableSubjects. In a perspective with an allowed concept-type contract, include-subject must patch type to one exact allowed role; do not import a generic module/system type into a capability, journey, runtime, data, or infrastructure story. Every added subject must be connected by a specific relationship in the same edits array. Place include-subject before include-relationship; edits are validated and applied in order.",
+    "For a genuinely missing subject, copy its exact subjectRef.id from availableReusableSubjects. include-subject must always patch title and description to explain the subject in this perspective, plus type to one exact allowed role when the perspective has an allowed concept-type contract; do not leak a canonical implementation title or generic module/system type into a capability, journey, runtime, data, or infrastructure story. Every included subject must have a specific relationship in the same edits array that connects it directly to a subject already present in completeFlowOverview—not only to another node added by this response. Place include-subject before include-relationship; edits are validated and applied in order.",
     "A create-lens-concept is an inferred explanation anchored by supplied citations; it never claims code ownership or creates a second implementation identity. Use it only when no canonical code/external subject can express a missing mental-model role.",
     Object.keys(conceptTypes).length
       ? `Allowed create-lens-concept types by perspective kind (copy these exact strings):\n${JSON.stringify(conceptTypes, null, 2)}`
@@ -1083,7 +1113,8 @@ function extractReviewResponse(raw: string): z.infer<typeof reviewResponseSchema
   for (const candidate of candidates) {
     try {
       const parsed = JSON.parse(candidate) as Record<string, unknown>;
-      const envelope = parsed.archicodeImportReview ?? parsed;
+      if (!parsed.archicodeImportReview || typeof parsed.archicodeImportReview !== "object") continue;
+      const envelope = parsed.archicodeImportReview;
       const result = reviewResponseSchema.safeParse(envelope);
       if (result.success) return result.data;
     } catch {
@@ -1223,6 +1254,10 @@ function applyReviewEdits(input: {
   knownPaths: Set<string>;
   suppliedCitationPaths: Set<string>;
 }): ResearchGraphOperation[] {
+  const existingSubjectsByFlow = new Map(materializeFlows(input.operations, input.baseFlowId).map((flow) => [
+    flow.id,
+    new Set(flow.nodes.map((node) => node.subjectRef?.id).filter((subjectRefId): subjectRefId is string => Boolean(subjectRefId)))
+  ]));
   const next = cloneOperations(input.operations);
   for (const edit of input.edits) {
     const citations = citationErrors(edit.citations, input.knownPaths, input.suppliedCitationPaths);
@@ -1339,6 +1374,16 @@ function applyReviewEdits(input: {
     }
     if (edit.kind === "include-subject") {
       if (operation.flow.nodes.some((node) => node.subjectRef?.id === edit.subjectRefId)) throw new Error(`Subject ${edit.subjectRefId} already exists in ${edit.flowId}.`);
+      const existingSubjects = existingSubjectsByFlow.get(edit.flowId) ?? new Set<string>();
+      const connectsToExistingSubject = input.edits.some((candidate) => {
+        if (candidate.kind !== "include-relationship" || candidate.flowId !== edit.flowId) return false;
+        if (candidate.sourceSubjectRefId === edit.subjectRefId) return existingSubjects.has(candidate.targetSubjectRefId);
+        if (candidate.targetSubjectRefId === edit.subjectRefId) return existingSubjects.has(candidate.sourceSubjectRefId);
+        return false;
+      });
+      if (!connectsToExistingSubject) {
+        throw new Error(`Added subject ${edit.subjectRefId} must connect directly to a subject that already exists in ${edit.flowId}, not only to nodes added by the same review response.`);
+      }
       const source = materializeFlows(next, input.baseFlowId).flatMap((candidate) => candidate.nodes).find((node) => node.subjectRef?.id === edit.subjectRefId);
       if (!source || source.subjectRef?.kind === "concept") throw new Error(`Reusable subject ${edit.subjectRefId} was not found.`);
       const sourceIdUsedByAnotherSubject = operation.flow.nodes.some((node) => node.id === source.id && node.subjectRef?.id !== edit.subjectRefId);
@@ -1351,7 +1396,7 @@ function applyReviewEdits(input: {
         subflowId: undefined,
         groupId: undefined,
         position: { x: 120 + (operation.flow.nodes.length % 4) * 340, y: 120 + Math.floor(operation.flow.nodes.length / 4) * 230 }
-      }), edit.patch ?? {});
+      }), edit.patch);
       const allowed = operation.flow.perspective ? allowedPerspectiveConceptTypes(operation.flow.perspective.kind) : undefined;
       if (allowed?.size && !allowed.has(cloned.type)) {
         throw new Error(`Added subject ${edit.subjectRefId} must use a ${operation.flow.perspective?.kind} role. Allowed types: ${[...allowed].join(", ")}.`);
@@ -1613,7 +1658,12 @@ function callReviewProviderAttempt(input: {
     }, REVIEW_CANCELLATION_POLL_MS);
 
     Promise.resolve()
-      .then(() => input.callProvider(input.prompt, { signal: controller.signal, onActivity, stableContext: input.stableContext }))
+      .then(() => input.callProvider(input.prompt, {
+        signal: controller.signal,
+        onActivity,
+        stableContext: input.stableContext,
+        structuredOutputSchema: ARCHICODE_IMPORT_REVIEW_OUTPUT_SCHEMA
+      }))
       .then(succeed, (error) => {
         if (input.shouldCancel?.()) {
           fail(new CodebaseImportCancelledError());
@@ -1675,11 +1725,13 @@ export async function reviewArchitectureAtlasOperations(input: {
   activeGraceMs?: number;
   /** Objectively failed perspective flows that must receive a surgical repair opportunity even when otherwise outside the optional review budget. */
   requiredFlowIssues?: Array<{ flowId: string; issues: string[] }>;
-  /** Final deterministic publication contracts. A rejected candidate is retried, never silently rewritten. */
+  /** Final deterministic publication contracts and normalization for the touched flow. */
   validateCandidateOperations?: (
     operations: ResearchGraphOperation[],
     context: { unitId: string; flowId: string; kind: ReviewUnit["kind"]; attempt: number }
-  ) => void | Promise<void>;
+  ) => void
+    | { operations?: ResearchGraphOperation[]; acceptPatch?: boolean; reason?: string }
+    | Promise<void | { operations?: ResearchGraphOperation[]; acceptPatch?: boolean; reason?: string }>;
 }): Promise<ImportReviewResult> {
   const baseline = cloneOperations(input.operations);
   let operations = cloneOperations(input.operations);
@@ -1710,14 +1762,29 @@ export async function reviewArchitectureAtlasOperations(input: {
     anomalySignals: unit.anomalySignals
   })));
   const savedCheckpoint = input.persistLedger === false ? null : await readReviewCheckpoint(input.projectRoot);
-  const restoredCheckpoint = savedCheckpoint
+  let restoredCheckpoint = savedCheckpoint
     && savedCheckpoint.baselineFingerprint === baselineFingerprint
     && savedCheckpoint.unitPlanFingerprint === unitPlanFingerprint
     ? savedCheckpoint
     : null;
+  let discardedCheckpointReason: string | undefined;
+  if (restoredCheckpoint) {
+    try {
+      validateReviewedOperations(restoredCheckpoint.operations, baseline, input.baseFlowId, sourceFiles);
+    } catch (error) {
+      discardedCheckpointReason = error instanceof Error ? error.message : String(error);
+      restoredCheckpoint = null;
+      input.onProgress?.({
+        phase: "review",
+        label: "Restarting generated architecture review from its safe baseline",
+        detail: `The saved review checkpoint was incompatible with protected graph evidence and was ignored: ${discardedCheckpointReason}`,
+        itemsDone: 0,
+        itemsTotal: units.length
+      });
+    }
+  }
   const completedUnitIds = new Set(restoredCheckpoint?.completedUnitIds ?? []);
   if (restoredCheckpoint) {
-    validateReviewedOperations(restoredCheckpoint.operations, baseline, input.baseFlowId, sourceFiles);
     operations = cloneOperations(restoredCheckpoint.operations);
     input.onProgress?.({
       phase: "review",
@@ -1725,20 +1792,6 @@ export async function reviewArchitectureAtlasOperations(input: {
       detail: `${completedUnitIds.size}/${units.length} selected partitions were already completed in the prior attempt. This resume will run only the unfinished work; prior provider calls and accepted edits remain visible in the audit history.`,
       itemsDone: completedUnitIds.size,
       itemsTotal: units.length
-    });
-  }
-  const normalizedLegacyFlows = normalizeLegacyModulesPresentation(operations);
-  normalizeLegacyModulesPresentation(baseline);
-  if (normalizedLegacyFlows.length) {
-    validateReviewedOperations(operations, baseline, input.baseFlowId, sourceFiles);
-    flows = materializeFlows(operations, input.baseFlowId);
-    input.onProgress?.({
-      phase: "review",
-      label: "Updating resumed module collaboration view",
-      detail: `Removed obsolete hierarchy presentation from ${normalizedLegacyFlows.length} Modules & Components flow${normalizedLegacyFlows.length === 1 ? "" : "s"}. Completed review partitions remain preserved; this is a deterministic checkpoint migration, not a fallback or degradation.`,
-      itemsDone: completedUnitIds.size,
-      itemsTotal: units.length,
-      resumable: true
     });
   }
   const stableUnit = allUnits.find((unit) => unit.kind === "global");
@@ -1802,7 +1855,8 @@ export async function reviewArchitectureAtlasOperations(input: {
     unresolved: [],
     limitations: [
       ...(allUnits.length > units.length ? [`Anomaly-driven review selected ${units.length}/${allUnits.length} possible partitions; deterministic architecture contracts protect unselected areas.`] : []),
-      ...(requiredFlowIssues.size ? [`Publication checks required targeted full-quality repair of ${requiredFlowIssues.size} perspective flow${requiredFlowIssues.size === 1 ? "" : "s"}; accepted perspectives were preserved.`] : [])
+      ...(requiredFlowIssues.size ? [`Publication checks required targeted full-quality repair of ${requiredFlowIssues.size} perspective flow${requiredFlowIssues.size === 1 ? "" : "s"}; accepted perspectives were preserved.`] : []),
+      ...(discardedCheckpointReason ? [`A saved review checkpoint was discarded because it violated protected graph evidence: ${discardedCheckpointReason}`] : [])
     ],
     unitResults: []
   };
@@ -1864,21 +1918,22 @@ export async function reviewArchitectureAtlasOperations(input: {
   };
   const prefetched = new Map<string, PrefetchedReview>();
   const seenPerspectiveFlows = new Set<string>();
-  const independentPerspectiveUnits = units.filter((unit) => {
+  const independentReviewUnits = units.filter((unit) => {
     if (completedUnitIds.has(unit.id)) return false;
+    if (unit.kind === "evidence") return unit.id === "evidence-1";
     if (unit.kind !== "perspective" || seenPerspectiveFlows.has(unit.flowId)) return false;
     seenPerspectiveFlows.add(unit.flowId);
     return true;
   });
-  if (independentPerspectiveUnits.length > 1) {
+  if (independentReviewUnits.length > 1) {
     input.onProgress?.({
       phase: "review",
-      label: `Reviewing ${independentPerspectiveUnits.length} independent architecture lenses`,
-      detail: `Running up to ${REVIEW_PREFLIGHT_CONCURRENCY} non-overlapping lens reviews concurrently; patches will still be validated and applied in order.`,
+      label: `Reviewing ${independentReviewUnits.length} independent architecture areas`,
+      detail: `Running up to ${REVIEW_PREFLIGHT_CONCURRENCY} non-overlapping evidence and lens reviews concurrently; patches will still be validated and applied in order.`,
       itemsDone: completedUnitIds.size,
       itemsTotal: units.length
     });
-    await mapWithConcurrency(independentPerspectiveUnits, REVIEW_PREFLIGHT_CONCURRENCY, async (unit) => {
+    await mapWithConcurrency(independentReviewUnits, REVIEW_PREFLIGHT_CONCURRENCY, async (unit) => {
       if (input.shouldCancel?.()) throw new CodebaseImportCancelledError();
       const startedAtMs = Date.now();
       const result: PrefetchedReview = {
@@ -1933,9 +1988,9 @@ export async function reviewArchitectureAtlasOperations(input: {
     };
     input.onProgress?.({
       phase: "review",
-      label: `Reviewing generated architecture (${completedUnitIds.size + 1}/${units.length})`,
+      label: `Reviewing generated architecture (${unitIndex + 1}/${units.length})`,
       detail: `${restoredCheckpoint ? `${completedUnitIds.size} prior partition${completedUnitIds.size === 1 ? "" : "s"} preserved · ` : ""}${unit.flowName} · ${unit.purpose}`,
-      itemsDone: completedUnitIds.size,
+      itemsDone: unitIndex,
       itemsTotal: units.length
     });
     const source = await sourceForUnit(unit);
@@ -1948,6 +2003,7 @@ export async function reviewArchitectureAtlasOperations(input: {
     const partitionDeadlineMs = Date.now() + partitionTimeoutMs;
     let response: z.infer<typeof reviewResponseSchema> | null = null;
     let validationErrors: string[] | undefined;
+    const rejectedFingerprints = new Set<string>();
     for (let attempt = 0; attempt <= MAX_PATCH_RETRIES; attempt += 1) {
       const currentFlows = materializeFlows(operations, input.baseFlowId);
       let raw: string;
@@ -1981,9 +2037,9 @@ export async function reviewArchitectureAtlasOperations(input: {
           stableContext: sharedStableContext,
           onRetry: (retry) => input.onProgress?.({
             phase: "review",
-            label: `Retrying generated architecture review (${completedUnitIds.size + 1}/${units.length})`,
+            label: `Retrying generated architecture review (${unitIndex + 1}/${units.length})`,
             detail: `${unit.flowName} · The provider attempt failed; retrying the full-quality review (${retry}/3).`,
-            itemsDone: completedUnitIds.size,
+            itemsDone: unitIndex,
             itemsTotal: units.length
           })
           });
@@ -2000,6 +2056,13 @@ export async function reviewArchitectureAtlasOperations(input: {
         recordRejectedBatch(attempt + 1, validationErrors);
         continue;
       }
+      if (unit.kind === "global" && response.edits.length) {
+        response = {
+          ...response,
+          findings: [...response.findings, `Ignored ${response.edits.length} proposed edit${response.edits.length === 1 ? "" : "s"} because the global consistency unit is audit-only.`],
+          edits: []
+        };
+      }
       const capabilityErrors = reviewCapabilityErrors(response);
       if (capabilityErrors.length) {
         validationErrors = capabilityErrors;
@@ -2015,20 +2078,49 @@ export async function reviewArchitectureAtlasOperations(input: {
           candidateOperations = applyReviewEdits({ operations, baseFlowId: input.baseFlowId, edits: response.edits, knownPaths: sourceFiles, suppliedCitationPaths });
           candidateOperations = persistCoverage(candidateOperations, input.baseFlowId);
         }
-        await input.validateCandidateOperations?.(candidateOperations, {
+        const validation = await input.validateCandidateOperations?.(candidateOperations, {
           unitId: unit.id,
           flowId: unit.flowId,
           kind: unit.kind,
           attempt: attempt + 1
         });
-        operations = candidateOperations;
-        appliedChanges = structuredClone(response.edits);
-        ledger.appliedEdits += response.edits.length;
+        if (validation?.acceptPatch === false) {
+          const reason = validation.reason ?? "The proposed patch would regress a deterministic publication invariant.";
+          recordRejectedBatch(attempt + 1, [reason]);
+          appliedChanges = [];
+        } else {
+          const validatedOperations = validation?.operations ?? candidateOperations;
+          try {
+            // Deterministic normalization runs after the provider patch and may
+            // itself rewrite evidence-derived metadata. Validate its returned
+            // graph against the immutable pre-review baseline before accepting
+            // or checkpointing it. If normalization is unsafe, preserve the
+            // current valid graph instead of failing the whole review at the
+            // final verification boundary.
+            validateReviewedOperations(validatedOperations, baseline, input.baseFlowId, sourceFiles);
+            operations = validatedOperations;
+            appliedChanges = structuredClone(response.edits);
+            ledger.appliedEdits += response.edits.length;
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            recordRejectedBatch(attempt + 1, [
+              `Deterministic post-processing rejected the review patch: ${reason} The pre-review graph was preserved.`
+            ]);
+            appliedChanges = [];
+          }
+        }
         validationErrors = undefined;
         break;
       } catch (error) {
         validationErrors = [error instanceof Error ? error.message : String(error)];
         recordRejectedBatch(attempt + 1, validationErrors);
+        const fingerprint = createHash("sha256").update(JSON.stringify(response.edits)).digest("hex");
+        if (rejectedFingerprints.has(fingerprint)) {
+          validationErrors = [`Provider repeated an already rejected edit set. ${validationErrors[0]}`];
+          response = null;
+          break;
+        }
+        rejectedFingerprints.add(fingerprint);
         response = null;
       }
     }

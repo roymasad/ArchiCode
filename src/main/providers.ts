@@ -168,6 +168,12 @@ export type ProviderCallOptions = {
   // (which pushes the model toward plans, tools, questions, and archicodePatch
   // envelopes) and send only a minimal task contract plus the supplied context.
   bareExtraction?: boolean;
+  /**
+   * Optional native structured-output contract for providers that expose one.
+   * Providers without native schema support continue to rely on the prompt
+   * contract and the caller's deterministic validation.
+   */
+  structuredOutputSchema?: Record<string, unknown>;
   // Receives the aggregated LLM token usage + computed USD cost for this call
   // (one invocation per top-level callProvider, covering its tool loop/retries).
   onUsage?: (usage: LlmUsage) => void;
@@ -209,14 +215,12 @@ export function codebaseArchitectureTaskPrompt(task: string): string {
   ].join("\n");
 }
 
-export function extractionTaskPrompt(contextText: string, task: string): string {
-  return [
-    "Supplied context:",
-    contextText,
-    "",
-    "Task:",
-    task
-  ].join("\n");
+export function extractionTaskPrompt(contextText: string, task: string, taskFirst = false): string {
+  const context = ["Supplied context:", contextText].join("\n");
+  const request = ["Task:", task].join("\n");
+  return taskFirst
+    ? [request, "", context].join("\n")
+    : [context, "", request].join("\n");
 }
 
 export type ProviderImageAttachment = {

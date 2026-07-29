@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildImportSummarySections, countActionableReviewConcerns, estimateImportAccuracy, importSummaryStatus, summarizeImportProviderCalls } from "../src/main/importer/importSummary";
+import type { ImportQualityReport } from "../src/main/importer/quality";
 
 describe("import completion summary", () => {
   it("deduplicates and separates safeguards, genuine limitations, rejected suggestions, and notes", () => {
@@ -80,51 +81,125 @@ describe("import completion summary", () => {
     });
   });
 
-  it("estimates accuracy from deterministic evidence and applies review-effort ceilings", () => {
-    const quality = {
-      sourceCoverage: 1,
+  it("scores map quality from flow coherence, cross-flow consistency, evidence, and completed review", () => {
+    const flowScores = [90, 100, 90, 90, 90, 100, 90, 90, 100];
+    const quality: ImportQualityReport = {
+      sourceCoverage: 0.91,
       uniqueClusterIds: true,
-      typedEdgeRate: 1,
+      typedEdgeRate: 0.95,
       entrypointCoverage: 1,
-      parserCoverage: 0.9,
+      parserCoverage: 1,
       structuralFallbackFiles: 3,
-      projectionCount: 7,
+      projectionCount: 9,
       perspectiveCoverage: [
         { id: "system", subjects: 3, relations: 2, confidence: "high" as const },
         { id: "functional", subjects: 5, relations: 4, confidence: "medium" as const },
         { id: "code", subjects: 6, relations: 5, confidence: "high" as const }
       ],
       cycleCount: 0,
-      architectureFitnessScore: 100,
+      architectureFitnessScore: 91,
       architectureCriticalIssues: 0,
-      humanUsefulnessScore: 100,
-      humanUsefulnessIssues: [],
+      // This legacy aggregate used to turn six harmless canvas-size advisories into
+      // a misleading 59% ceiling. Per-flow coherence now supplies that signal.
+      humanUsefulnessScore: 52,
+      humanUsefulnessIssues: ["Several individually coherent flows are larger than seven nodes."],
+      flowQuality: flowScores.map((score, index) => ({
+        flowId: `flow-${index}`,
+        flowName: `Flow ${index}`,
+        perspective: "codebase-structure",
+        question: "Does this flow form a coherent explanation?",
+        status: score === 100 ? "pass" : "warning",
+        score,
+        issues: score === 100 ? [] : ["Canvas is larger than the compact presentation guideline."]
+      })),
       warnings: []
     };
     const common = {
       quality,
-      resolutionRate: 1,
-      review: { reviewedUnits: 5, selectedUnits: 5, possibleUnits: 21, status: "partial" as const },
+      resolutionRate: 0.9,
+      review: {
+        reviewedUnits: 6,
+        selectedUnits: 6,
+        possibleUnits: 18,
+        status: "complete" as const,
+        globalConsistencyFindings: [
+          "A runtime subject changes identity across two flows.",
+          "Two perspectives duplicate the same explanation.",
+          "One finding points at an unrelated subject.",
+          "A cross-flow narrative ends without its runtime target."
+        ]
+      },
       operationsApplied: 120,
       operationsFailed: 0
     };
-    const light = estimateImportAccuracy({ ...common, reviewEffort: "light" });
-    const deep = estimateImportAccuracy({ ...common, reviewEffort: "deep" });
+    const balanced = estimateImportAccuracy({ ...common, reviewEffort: "balanced" });
+    const cleanAudit = estimateImportAccuracy({
+      ...common,
+      reviewEffort: "balanced",
+      review: { ...common.review, globalConsistencyFindings: [] }
+    });
     const recovered = estimateImportAccuracy({ ...common, reviewEffort: "deep", architectureSynthesisStatus: "recovered" });
     const topologyFallback = estimateImportAccuracy({ ...common, reviewEffort: "deep", architectureSynthesisStatus: "topology-fallback" });
 
-    expect(light).toMatchObject({ score: 85, label: "Good" });
-    expect(deep.score).toBeGreaterThan(light.score);
+    expect(balanced).toMatchObject({ score: 87, label: "Good" });
+    expect(cleanAudit).toMatchObject({ score: 95, label: "High" });
+    expect(balanced.score).toBeGreaterThan(59);
     expect(recovered).toMatchObject({ score: 55, label: "Limited" });
     expect(recovered.explanation).toContain("legacy degraded recovery");
     expect(topologyFallback).toMatchObject({ score: 55, label: "Limited" });
-    expect(topologyFallback.explanation).toContain("not the quality of a provider-authored system design");
+    expect(topologyFallback.explanation).toContain("not a completed system-design map");
     expect(topologyFallback.recommendation).toContain("Rerun architecture synthesis");
     expect(topologyFallback.factors).toContainEqual({ label: "Architecture synthesis", value: "Code-topology fallback" });
-    expect(deep.explanation).toContain("not a guarantee");
-    expect(light.recommendation).toContain("verify critical implementation details");
-    expect(light.factors).toContainEqual({ label: "Review depth ceiling", value: "Light · 85% max" });
-    expect(light.factors).toContainEqual({ label: "Human diagram usefulness", value: "100%" });
+    expect(balanced.explanation).toContain("One map-quality score");
+    expect(balanced.recommendation).toContain("verify critical implementation details");
+    expect(balanced.factors).toContainEqual({ label: "Flow coherence", value: "93%" });
+    expect(balanced.factors).toContainEqual({ label: "Cross-flow consistency", value: "60% · 4 material findings" });
+    expect(balanced.factors).not.toContainEqual(expect.objectContaining({ label: "Review depth ceiling" }));
+  });
+
+  it("hard-caps a map only when a genuine blocking quality failure remains", () => {
+    const quality: ImportQualityReport = {
+      sourceCoverage: 1,
+      uniqueClusterIds: true,
+      typedEdgeRate: 1,
+      entrypointCoverage: 1,
+      parserCoverage: 1,
+      structuralFallbackFiles: 0,
+      projectionCount: 1,
+      perspectiveCoverage: [],
+      cycleCount: 0,
+      architectureFitnessScore: 100,
+      architectureCriticalIssues: 0,
+      humanUsefulnessScore: 100,
+      humanUsefulnessIssues: [],
+      flowQuality: [{
+        flowId: "runtime",
+        flowName: "Runtime",
+        perspective: "runtime-integrations",
+        question: "Does runtime form a coherent execution path?",
+        status: "fail",
+        score: 70,
+        issues: ["The execution path is disconnected."]
+      }],
+      warnings: []
+    };
+
+    const estimate = estimateImportAccuracy({
+      quality,
+      resolutionRate: 1,
+      reviewEffort: "balanced",
+      review: {
+        reviewedUnits: 1,
+        selectedUnits: 1,
+        possibleUnits: 1,
+        status: "complete",
+        globalConsistencyFindings: []
+      },
+      operationsApplied: 20,
+      operationsFailed: 0
+    });
+
+    expect(estimate).toMatchObject({ score: 59, label: "Limited" });
   });
 
   it("reserves the attention state for unrecovered failures", () => {

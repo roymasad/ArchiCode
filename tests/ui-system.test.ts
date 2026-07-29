@@ -225,8 +225,8 @@ describe("renderer UI system", () => {
     expect(wizard).toContain("Repository coverage");
     expect(wizard).toContain("Generated map");
     expect(wizard).toContain("Architecture review");
-    expect(wizard).toContain("Estimated accuracy");
-    expect(wizard).toContain("Accuracy estimate factors");
+    expect(wizard).toContain("Map quality");
+    expect(wizard).toContain("Map quality factors");
     expect(wizard).toContain("source files deeply reviewed");
     expect(wizard).toContain("Provider or graph errors");
     expect(wizard).toContain("Technical import report");

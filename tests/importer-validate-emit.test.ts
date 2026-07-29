@@ -167,6 +167,11 @@ describe("import operation emission", () => {
           docTitles: [],
           symbols: []
         }))
+      ],
+      edges: [
+        ...GRAPH.edges,
+        { source: "cluster-src-ui-widgets", target: "cluster-src-ui-screens", importCount: 1, sampleImports: ["widgets → screens"], relationKinds: ["calls"] },
+        { source: "cluster-src-ui-screens", target: "cluster-src-ui-services", importCount: 1, sampleImports: ["screens → services"], relationKinds: ["calls"] }
       ]
     };
     const operations = emitImportOperations({ flowId: "flow-1", moduleGraph: graph, annotations: null, projectName: "demo", codebaseHints: [], checkedAt });
@@ -175,7 +180,7 @@ describe("import operation emission", () => {
     expect(operations.filter((operation) => operation.kind === "create-node" && operation.node.subflowId === "subflow-src-ui")).toHaveLength(3);
   });
 
-  it("retains a substantial two-node flow when both children are meaningful architectural units", () => {
+  it("retains a two-node detail flow only when an observed runtime contract connects it", () => {
     const graph: ModuleGraph = {
       ...GRAPH,
       clusters: [
@@ -183,6 +188,17 @@ describe("import operation emission", () => {
         GRAPH.clusters[1],
         { id: "cluster-native-hosts", path: "android", title: "Native App Hosts", unit: "module", tier: 2, parentClusterId: "cluster-src-ui", files: ["android/Main.kt", "ios/App.swift"], loc: 2, languages: ["kotlin", "swift"], topFiles: ["android/Main.kt"], externalDeps: [], docTitles: [], symbols: ["MainActivity", "AppDelegate"] },
         { id: "cluster-home-widgets", path: "widgets", title: "Home-Screen Widgets", unit: "module", tier: 2, parentClusterId: "cluster-src-ui", files: ["android/Widget.kt", "ios/Widget.swift"], loc: 2, languages: ["kotlin", "swift"], topFiles: ["android/Widget.kt"], externalDeps: [], docTitles: [], symbols: ["WidgetProvider"] }
+      ],
+      edges: [
+        ...GRAPH.edges,
+        {
+          source: "cluster-native-hosts",
+          target: "cluster-home-widgets",
+          importCount: 1,
+          sampleImports: ["native hosts → widgets"],
+          relationKinds: ["ipc"],
+          evidence: [{ from: "android/Main.kt", to: "android/Widget.kt", line: 8, specifier: "ipc:widget-update" }]
+        }
       ]
     };
     const operations = emitImportOperations({ flowId: "flow-1", moduleGraph: graph, annotations: null, projectName: "demo", codebaseHints: [], checkedAt });

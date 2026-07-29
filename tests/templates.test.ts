@@ -3,12 +3,32 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { inferCommandSettings } from "../src/main/storage/commandInference";
-import { createProject, ensureEmptyCodebaseProject, ensureFixtureProject, loadProject, migrateDefaultPhaseModelPolicies, migrateInitialArchitectureImportDefault, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateProjectSettings } from "../src/main/storage/projectStore";
+import { createProject, ensureEmptyCodebaseProject, ensureFixtureProject, loadProject, migrateDefaultPhaseModelPolicies, migrateInitialArchitectureImportDefault, resetProjectGraphForCodebaseReimport, setGlobalMcpSettingsStore, setGlobalProviderSettingsStore, updateProjectSettings } from "../src/main/storage/projectStore";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, type ProjectSettings } from "../src/shared/schema";
 import { createProjectFromTemplate, projectTemplates } from "../src/shared/templates";
 
 describe("project templates", () => {
+  it("resets only graph-owned state before a codebase re-import", async () => {
+    const projectRoot = await mkdtemp(path.join(tmpdir(), "archicode-reimport-"));
+    const before = await ensureFixtureProject(projectRoot);
+    const reset = await resetProjectGraphForCodebaseReimport(projectRoot);
+
+    expect(before.flows[0]?.nodes.length).toBeGreaterThan(0);
+    expect(reset.project.settings).toEqual(before.project.settings);
+    expect(reset.project.activeFlowId).toBe("flow-main");
+    expect(reset.flows).toHaveLength(1);
+    expect(reset.flows[0]).toMatchObject({
+      id: "flow-main",
+      name: "Codebase Map",
+      nodes: [],
+      edges: [],
+      subflows: [],
+      groups: []
+    });
+    expect(reset.notes).toEqual([]);
+  });
+
   it("declares first-run templates", () => {
     expect(projectTemplates.map((template) => template.id)).toEqual(["blank", "website", "flutter-calculator", "c4-todo-app"]);
     expect(projectTemplates.map((template) => template.name)).toEqual(["Blank", "Website", "Flutter Calculator App", "C4 Todo App"]);

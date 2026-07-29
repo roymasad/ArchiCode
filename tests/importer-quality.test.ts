@@ -631,6 +631,77 @@ describe("importer architecture quality", () => {
     }
   });
 
+  it("compiles a provider-authored perspective drill-down without flattening its child story", () => {
+    const files = ["src/start.ts", "src/summary.ts", "src/choose.ts", "src/render.ts", "src/present.ts"];
+    const clusters: ModuleGraph["clusters"] = files.map((file, index) => ({
+      id: `cluster-${index + 1}`,
+      path: file,
+      title: path.basename(file),
+      unit: "component",
+      tier: 1,
+      files: [file],
+      ownedFiles: [file],
+      loc: 10,
+      languages: ["typescript"],
+      topFiles: [file],
+      externalDeps: [],
+      docTitles: [],
+      symbols: []
+    }));
+    const graph: ModuleGraph = {
+      levels: "1",
+      granularity: "component",
+      entrypoints: ["src/start.ts"],
+      clusters,
+      edges: [],
+      projections: [{
+        id: "functional",
+        title: "Product Capabilities",
+        question: "What can someone accomplish?",
+        description: "Capabilities.",
+        evidenceBasis: ["source"],
+        confidence: "medium",
+        clusterIds: clusters.map((cluster) => cluster.id),
+        edgePairs: []
+      }]
+    };
+    const atlas = emitArchitectureAtlasOperations({
+      baseFlowId: "flow-main",
+      moduleGraph: graph,
+      annotations: null,
+      projectName: "demo",
+      codebaseHints: [],
+      checkedAt: "2026-07-28T00:00:00.000Z",
+      expectLensPlans: true,
+      lensPlans: [{
+        id: "functional",
+        nodes: [
+          { id: "create-view", title: "Create a View", type: "capability", description: "Creates a focused view.", evidenceMembers: ["src/start.ts"] },
+          { id: "understand-result", title: "Understand the Result", type: "capability", description: "Summarizes the visible result.", evidenceMembers: ["src/summary.ts"] },
+          { id: "choose", parentId: "create-view", title: "Choose Content", type: "capability", description: "Chooses content to render.", evidenceMembers: ["src/choose.ts"] },
+          { id: "render", parentId: "create-view", title: "Render Content", type: "capability", description: "Renders the chosen content.", evidenceMembers: ["src/render.ts"] },
+          { id: "present", parentId: "create-view", title: "Present Output", type: "capability", description: "Presents the rendered output.", evidenceMembers: ["src/present.ts"] }
+        ],
+        edges: [
+          { source: "create-view", target: "understand-result", label: "produces a result for" },
+          { source: "choose", target: "render", label: "supplies selected content to" },
+          { source: "render", target: "present", label: "produces visible output for" }
+        ]
+      }]
+    });
+
+    expect(atlas.lensDiagnostics).toEqual([expect.objectContaining({ lensId: "functional", status: "compiled", publicationBlocked: false })]);
+    const operation = atlas.operations.find((candidate) => candidate.kind === "create-flow");
+    if (!operation || operation.kind !== "create-flow") throw new Error("Expected a perspective flow.");
+    expect(operation.flow.subflows).toEqual([
+      expect.objectContaining({ name: "Create a View", parentNodeId: "node-lens-create-view" })
+    ]);
+    const drilldownId = operation.flow.subflows[0].id;
+    expect(operation.flow.nodes.filter((node) => node.subflowId === drilldownId).map((node) => node.title))
+      .toEqual(["Choose Content", "Render Content", "Present Output"]);
+    expect(operation.flow.edges.filter((edge) => edge.source === "node-lens-choose" || edge.source === "node-lens-render")).toHaveLength(2);
+  });
+
   it("blocks Product and Journey publication when provider-authored lenses are missing", () => {
     const cluster: ModuleGraph["clusters"][number] = {
       id: "cluster-server", path: "server.js", title: "Server", unit: "area", tier: 1,

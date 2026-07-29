@@ -208,6 +208,12 @@ describe("resolveModelPricing", () => {
     expect(pricing.outputPerMTok).toBe(25);
   });
 
+  it("matches Claude Opus 5 at its official price", () => {
+    const { pricing } = resolveModelPricing("claude-opus-5", "anthropic-compatible");
+    expect(pricing.inputPerMTok).toBe(5);
+    expect(pricing.outputPerMTok).toBe(25);
+  });
+
   it("matches Claude Opus 4.1 at the deprecated higher price", () => {
     const { pricing } = resolveModelPricing("claude-opus-4-1", "anthropic-compatible");
     expect(pricing.inputPerMTok).toBe(15);

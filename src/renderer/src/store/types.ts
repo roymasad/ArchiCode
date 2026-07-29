@@ -209,6 +209,8 @@ export type GraphNavigationTarget =
 export type CodebaseOnboarding = {
   rootPath: string;
   codebaseHints: string[];
+  /** A user-confirmed fresh import that replaces the current graph on start. */
+  replaceExistingGraph?: boolean;
   mapping: {
     status: string;
     /** Renderer timestamp used for the live elapsed-time indicator. */
@@ -427,6 +429,7 @@ export type ArchicodeState = {
   handleExternalProjectUpdated: (payload: ExternalProjectUpdatePayload) => void;
   setShellPrompt: (prompt: ShellPrompt) => void;
   dismissCodebaseOnboarding: () => void;
+  openCodebaseReimport: () => void;
   openInitialCodebaseImportReport: () => Promise<void>;
   startCodebaseOnboardingRun: (input: { levels: CodebaseOnboardingLevel; detail: CodebaseOnboardingDetail; reviewEffort: CodebaseOnboardingReviewEffort; granularity: CodebaseOnboardingGranularity }) => Promise<void>;
   cancelCodebaseOnboardingRun: () => Promise<void>;

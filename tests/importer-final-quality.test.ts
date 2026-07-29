@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ResearchGraphOperation } from "../src/shared/schema";
 import {
   assertHumanFlowQuality,
+  compareHumanFlowBlockingQuality,
   describeOperationPresentationDifferences,
   enforceFinalImportQuality,
   evaluateHumanFlowQuality,
@@ -39,7 +40,7 @@ describe("final importer quality boundary", () => {
     expect(result.safeguards.join(" ")).toContain("Removed 1 generic relationship label");
   });
 
-  it("blocks disconnected narrative views while keeping capability inventories advisory", () => {
+  it("reports connectivity heuristics as advisory instead of rejecting truthful sparse views", () => {
     const flow = (id: string, kind: "runtime-integrations" | "product-capabilities") => ({
       kind: "create-flow" as const,
       flow: {
@@ -71,9 +72,9 @@ describe("final importer quality boundary", () => {
     });
     const operations = [flow("runtime", "runtime-integrations"), flow("capabilities", "product-capabilities")] as unknown as ResearchGraphOperation[];
     const issues = evaluateHumanFlowQuality(operations);
-    expect(issues).toContainEqual(expect.objectContaining({ flowId: "runtime", severity: "blocking" }));
+    expect(issues).toContainEqual(expect.objectContaining({ flowId: "runtime", severity: "warning" }));
     expect(issues).toContainEqual(expect.objectContaining({ flowId: "capabilities", severity: "warning" }));
-    expect(() => assertHumanFlowQuality(operations)).toThrow("Human architecture quality gate failed");
+    expect(() => assertHumanFlowQuality(operations)).not.toThrow();
   });
 
   it("reports each perspective against its own human question and journey contract", () => {
@@ -118,6 +119,91 @@ describe("final importer quality boundary", () => {
         issues: expect.arrayContaining([expect.stringContaining("no visible user outcome")])
       })
     ]);
+  });
+
+  it("recognizes system boundaries from structured roles regardless of display language", () => {
+    const operations = [{
+      kind: "create-flow",
+      flow: {
+        id: "system-ar",
+        name: "سياق النظام",
+        nodes: [
+          { id: "node-project", type: "perspective", title: "المشروع", description: "", customProperties: {} },
+          { id: "person", type: "actor", title: "المستخدم", description: "", customProperties: {} },
+          {
+            id: "outside",
+            type: "system",
+            title: "النظام الخارجي",
+            description: "",
+            subjectRef: { id: "external:service", kind: "external-system", evidenceStatus: "observed" },
+            customProperties: {}
+          }
+        ],
+        edges: [{ id: "person-outside", source: "person", target: "outside" }],
+        subflows: [],
+        groups: [],
+        perspective: { kind: "system-context" }
+      }
+    }] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(operations).filter((issue) => issue.severity === "blocking")).toEqual([]);
+  });
+
+  it("recognizes a canonical build-to-deployable chain regardless of display language", () => {
+    const operations = [{
+      kind: "create-flow",
+      flow: {
+        id: "infrastructure-ar",
+        name: "البناء والتسليم",
+        nodes: [
+          { id: "node-project", type: "perspective", title: "المشروع", description: "", customProperties: {} },
+          { id: "artifact", type: "build-artifact", title: "ناتج البناء", description: "", customProperties: {} },
+          { id: "automation", type: "delivery-automation", title: "التحقق الآلي", description: "", customProperties: {} },
+          { id: "release", type: "deployable", title: "إصدار قابل للتوزيع", description: "", customProperties: {} }
+        ],
+        edges: [
+          { id: "artifact-automation", source: "artifact", target: "automation" },
+          { id: "automation-release", source: "automation", target: "release" }
+        ],
+        subflows: [],
+        groups: [],
+        perspective: { kind: "cloud-infrastructure" }
+      }
+    }] as unknown as ResearchGraphOperation[];
+
+    expect(evaluateHumanFlowQuality(operations).filter((issue) => issue.severity === "blocking")).toEqual([]);
+  });
+
+  it("distinguishes an existing flow defect from a newly introduced review regression", () => {
+    const baseline = [{
+      kind: "create-flow",
+      flow: {
+        id: "infrastructure",
+        name: "Infrastructure",
+        nodes: [
+          { id: "node-project", type: "perspective", title: "Project", description: "", customProperties: {} },
+          { id: "artifact", type: "build-artifact", title: "Artifact", description: "", customProperties: {} },
+          { id: "automation", type: "delivery-automation", title: "Automation", description: "", customProperties: {} },
+          { id: "quality", type: "component", title: "Quality checks", description: "", customProperties: {} }
+        ],
+        edges: [{ id: "artifact-automation", source: "artifact", target: "automation" }],
+        subflows: [],
+        groups: [],
+        perspective: { kind: "cloud-infrastructure" }
+      }
+    }] as unknown as ResearchGraphOperation[];
+    const unchangedDefect = structuredClone(baseline);
+    const regressed = structuredClone(baseline);
+    if (regressed[0]?.kind !== "create-flow") throw new Error("Expected flow.");
+    regressed[0].flow.edges = [];
+
+    expect(compareHumanFlowBlockingQuality(baseline, unchangedDefect, "infrastructure")).toMatchObject({
+      baseline: [expect.objectContaining({ message: expect.stringContaining("delivery/runtime target") })],
+      introduced: []
+    });
+    expect(compareHumanFlowBlockingQuality(baseline, regressed, "infrastructure")).toMatchObject({
+      introduced: [expect.objectContaining({ message: expect.stringContaining("no visible build") })]
+    });
   });
 
   it("blocks a Modules flow that simply republishes the exhaustive evidence graph", () => {

@@ -68,7 +68,7 @@ import { uid, uniqueNodeIds, selectedNodeIdsFor, appendEdgeLabelHistory, directU
 import { readStoredGraphLocation, resolveGraphLocation } from "./graphLocation";
 import { restoreCodebaseOnboarding, skipCodebaseOnboardingForSession } from "./codebaseOnboardingState";
 
-export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeState, "load" | "reload" | "openProjectFolder" | "cloneGitRepository" | "openRecentProject" | "revealProjectFolder" | "openProjectInCodeIde" | "createProjectFromTemplate" | "handleExternalProjectUpdated" | "setShellPrompt" | "dismissCodebaseOnboarding" | "openInitialCodebaseImportReport" | "openProjectSettings" | "clearProjectSettingsRequest" | "startCodebaseOnboardingRun" | "cancelCodebaseOnboardingRun" | "importFlow" | "importDrawioFlow" | "exportActiveFlow" | "exportActiveDrawioFlow" | "exportProjectBundle" | "exportProjectDocument" | "repairProject" | "deleteProjectState" | "updateSettings" | "updateProjectDetails"> => ({
+export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<ArchicodeState, "load" | "reload" | "openProjectFolder" | "cloneGitRepository" | "openRecentProject" | "revealProjectFolder" | "openProjectInCodeIde" | "createProjectFromTemplate" | "handleExternalProjectUpdated" | "setShellPrompt" | "dismissCodebaseOnboarding" | "openCodebaseReimport" | "openInitialCodebaseImportReport" | "openProjectSettings" | "clearProjectSettingsRequest" | "startCodebaseOnboardingRun" | "cancelCodebaseOnboardingRun" | "importFlow" | "importDrawioFlow" | "exportActiveFlow" | "exportActiveDrawioFlow" | "exportProjectBundle" | "exportProjectDocument" | "repairProject" | "deleteProjectState" | "updateSettings" | "updateProjectDetails"> => ({
   load: async () => {
     try {
       set({ loading: true, error: null });
@@ -592,6 +592,18 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     if (rootPath) skipCodebaseOnboardingForSession(rootPath);
     set({ codebaseOnboarding: null });
   },
+  openCodebaseReimport: () => {
+    const { bundle, rootPath } = get();
+    if (!bundle || !rootPath) return;
+    set({
+      codebaseOnboarding: {
+        rootPath,
+        codebaseHints: bundle.project.settings.stackAssumptions,
+        replaceExistingGraph: true,
+        mapping: null
+      }
+    });
+  },
   openInitialCodebaseImportReport: async () => {
     const rootPath = get().rootPath;
     if (!window.archicode?.getInitialCodebaseImportReport || !rootPath) return;
@@ -677,6 +689,7 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       const result = await window.archicode.mapExistingCodebase({
         projectRoot: onboarding.rootPath,
         providerId,
+        replaceExistingGraph: onboarding.replaceExistingGraph,
         levels,
         detail,
         reviewEffort,
@@ -714,10 +727,26 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes("Codebase import was cancelled")) {
+        const resetBundle = onboarding.replaceExistingGraph
+          ? await window.archicode.loadProject(onboarding.rootPath).catch(() => null)
+          : null;
         set((state) => ({
+          ...(resetBundle
+            ? {
+                bundle: resetBundle,
+                activeFlowId: resetBundle.project.activeFlowId,
+                activeSubflowId: null,
+                selectedNodeId: null,
+                selectedNodeIds: [],
+                selectedEdgeId: null,
+                canvasViewport: null,
+                canvasViewportCenter: null
+              }
+            : {}),
           codebaseOnboarding: state.codebaseOnboarding
             ? {
                 ...state.codebaseOnboarding,
+                ...(resetBundle ? { replaceExistingGraph: false } : {}),
                 mapping: state.codebaseOnboarding.mapping?.resumable
                   ? {
                       ...state.codebaseOnboarding.mapping,
@@ -736,10 +765,26 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
         return;
       }
       notifyJobFinished(bundle, "Codebase map failed", message);
+      const resetBundle = onboarding.replaceExistingGraph
+        ? await window.archicode.loadProject(onboarding.rootPath).catch(() => null)
+        : null;
       set((state) => ({
+        ...(resetBundle
+          ? {
+              bundle: resetBundle,
+              activeFlowId: resetBundle.project.activeFlowId,
+              activeSubflowId: null,
+              selectedNodeId: null,
+              selectedNodeIds: [],
+              selectedEdgeId: null,
+              canvasViewport: null,
+              canvasViewportCenter: null
+            }
+          : {}),
         codebaseOnboarding: state.codebaseOnboarding
           ? {
               ...state.codebaseOnboarding,
+              ...(resetBundle ? { replaceExistingGraph: false } : {}),
               mapping: {
                 ...(state.codebaseOnboarding.mapping ?? { startedAtMs: Date.now() }),
                 status: "Mapping failed.",

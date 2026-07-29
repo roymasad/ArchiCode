@@ -49,6 +49,9 @@ import {
   writeJson
 } from "./persistence";
 import {
+  GRAPH_CHANGES_ARCHIVE_FILE,
+  GRAPH_CHANGES_LEDGER_FILE,
+  NOTES_LEDGER_FILE,
   type GraphChangeActor,
   graphChangeSnippets,
   readGraphChanges,
@@ -578,6 +581,52 @@ export async function deleteProjectState(projectRoot: string): Promise<boolean> 
   const { deleteResearchProjectState } = await import("../research/chatStore");
   await deleteResearchProjectState(projectRoot);
   return true;
+}
+
+/**
+ * Return an existing project to the empty codebase-map state without removing
+ * project/provider settings or unrelated run history. Graph-owned state is
+ * cleared because its node and flow references would be invalid after a fresh
+ * import.
+ */
+export async function resetProjectGraphForCodebaseReimport(projectRoot: string): Promise<ProjectBundle> {
+  const projectDir = path.resolve(projectRoot);
+  const bundle = await loadProject(projectDir);
+  if (bundle.runs.some(isRunBlockingProjectChanges)) {
+    throw new Error("Cannot re-import the graph while a project run is active.");
+  }
+  const empty = createEmptyCodebaseProject(projectDir);
+  const flowsDir = projectStatePath(projectDir, "flows");
+  const stateFilesToClear = [
+    NOTES_LEDGER_FILE,
+    GRAPH_CHANGES_LEDGER_FILE,
+    GRAPH_CHANGES_ARCHIVE_FILE,
+    "architecture-policy-evaluation.json"
+  ];
+  const importerRuntimeFilesToClear = [
+    "import-checkpoint.json",
+    "import-review-checkpoint.json",
+    "import-review-latest.json",
+    "import-run-latest.json",
+    "initial-import-report.json",
+    "resync-baseline.json",
+    "resync-report-latest.json"
+  ];
+
+  await rm(flowsDir, { recursive: true, force: true });
+  await mkdir(flowsDir, { recursive: true });
+  await writeJson(projectStatePath(projectDir, "flows", `${empty.flow.id}.json`), empty.flow);
+  await Promise.all([
+    ...stateFilesToClear.map((fileName) => rm(projectStatePath(projectDir, fileName), { force: true })),
+    ...importerRuntimeFilesToClear.map((fileName) => rm(projectStatePath(projectDir, "runtime", fileName), { force: true }))
+  ]);
+  await writeProjectFiles(projectDir, projectSchema.parse({
+    ...bundle.project,
+    activeFlowId: empty.flow.id,
+    graphVersion: computeGraphVersion([empty.flow]),
+    updatedAt: iso()
+  }));
+  return loadProject(projectDir);
 }
 
 export function mergeProvidersWithGlobal(

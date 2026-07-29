@@ -677,15 +677,79 @@ export async function callOpenCodeLocalResearch(provider: Provider, userMessage:
   return result;
 }
 
-export function buildAntigravityLocalArgs(provider: Provider, phase: LlmPhase, prompt: string): string[] {
+export function buildAntigravityLocalArgs(
+  provider: Provider,
+  phase: LlmPhase,
+  prompt: string,
+  structuredOutputSchema?: Record<string, unknown>
+): string[] {
   const writeCapable = provider.localSandbox !== "read-only" && (phase === "coding" || phase === "debugging" || phase === "verifying");
   const args = ["--print", prompt, "--print-timeout", "10m", "--mode", writeCapable ? "accept-edits" : "plan"];
+  if (structuredOutputSchema) {
+    args.push("--output-format", "json", "--json-schema", JSON.stringify(structuredOutputSchema));
+  }
   const model = resolvePhaseModelPolicy(provider, phase).modelOverride?.trim() || provider.model?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--agent", provider.localProfile.trim());
   if (provider.localSandbox !== "danger-full-access") args.push("--sandbox");
   args.push("--dangerously-skip-permissions");
   return args;
+}
+
+export function antigravityStructuredResult(stdout: string, schema?: Record<string, unknown>): string {
+  const trimmed = stdout.trim();
+  if (!schema || !trimmed) return trimmed;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return trimmed;
+  }
+  const requiredRootKeys = Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === "string")
+    : [];
+  const requiredEnvelope = (value: unknown): Record<string, unknown> | null => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    return requiredRootKeys.length && requiredRootKeys.every((key) => key in record) ? record : null;
+  };
+  const structuredCandidate = (value: unknown): string | null => {
+    if (typeof value === "string") {
+      const candidate = value.trim();
+      if (!candidate) return null;
+      try {
+        const envelope = requiredEnvelope(JSON.parse(candidate));
+        return envelope ? JSON.stringify(envelope) : null;
+      } catch {
+        return null;
+      }
+    }
+    const envelope = requiredEnvelope(value);
+    return envelope ? JSON.stringify(envelope) : null;
+  };
+
+  const envelope = requiredEnvelope(parsed);
+  if (envelope) return JSON.stringify(envelope);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const record = parsed as Record<string, unknown>;
+    // `agy --output-format json --json-schema ...` returns the model payload in
+    // `structured_output`. Select that field explicitly: recursively scanning
+    // the whole CLI envelope can mistake `json_schema.properties` for output.
+    for (const key of ["structured_output", "structuredOutput"]) {
+      const candidate = structuredCandidate(record[key]);
+      if (candidate) return candidate;
+    }
+    let textFallback = "";
+    for (const key of ["result", "response", "output", "content", "message"]) {
+      const value = record[key];
+      const candidate = structuredCandidate(value);
+      if (candidate) return candidate;
+      if (!textFallback && typeof value === "string" && value.trim()) textFallback = value.trim();
+    }
+    if (textFallback) return textFallback;
+    if ("json_schema" in record) return "";
+  }
+  return trimmed;
 }
 
 function antigravityAttachmentReferences(options: Pick<ProviderCallOptions, "imageAttachments" | "textAttachments">): string {
@@ -705,7 +769,7 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
   const phase = options.phase ?? "planning";
   const profile = inferModelCapabilityProfile(provider, policy.modelOverride);
   const prompt = options.bareExtraction
-    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary)].join("\n")
+    ? [extractionSystemPrompt, "", extractionTaskPrompt(contextText, promptSummary, true)].join("\n")
     : [
         orchestratorSystemInstructions(phase, promptSummary),
         "",
@@ -725,13 +789,14 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
         "Project JSON context:",
         contextText
       ].filter(Boolean).join("\n");
-  const args = buildAntigravityLocalArgs(provider, phase, prompt);
+  const args = buildAntigravityLocalArgs(provider, phase, prompt, options.structuredOutputSchema);
   const result = await runLocalProcess(command, args, "", options.projectRoot, options.onProgress, options.signal);
   if (result.exitCode !== 0) {
     throw new Error(`Antigravity local provider failed with exit code ${result.exitCode}.\n${result.stderr || result.stdout}`);
   }
   emitUnavailableUsage(provider, policy, options.onUsage);
-  return result.stdout.trim() || "Antigravity local provider returned no content.";
+  return antigravityStructuredResult(result.stdout, options.structuredOutputSchema)
+    || "Antigravity local provider returned no content.";
 }
 
 export async function callAntigravityLocalResearch(provider: Provider, userMessage: string, options: ResearchProviderOptions, policy: PhaseModelPolicy): Promise<string> {

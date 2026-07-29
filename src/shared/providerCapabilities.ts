@@ -1,5 +1,5 @@
 import type { ProjectSettings } from "./schema";
-import { knownContextWindowFloorTokensForModel } from "./contextBudget";
+import { inferModelContextTokens, knownContextWindowFloorTokensForModel } from "./contextBudget";
 
 export type ProviderSettingsLike = ProjectSettings["providers"][number];
 
@@ -51,32 +51,33 @@ export function providerModelContextWindowTokens(
 export type ProviderContextWindowSource = "configured" | "detected-model" | "detected-provider" | "known-model" | "default";
 
 export function resolveProviderModelContextWindow(
-  provider: Pick<ProviderSettingsLike, "model" | "detectedModelCapabilities" | "contextWindowTokens" | "detectedContextWindowTokens">,
+  provider: Pick<ProviderSettingsLike, "kind" | "model" | "detectedModelCapabilities" | "contextWindowTokens" | "detectedContextWindowTokens">,
   modelOverride?: string,
-  defaultTokens = 128_000
+  defaultTokens?: number
 ): { tokens: number; source: ProviderContextWindowSource } {
   if (provider.contextWindowTokens) {
     return { tokens: provider.contextWindowTokens, source: "configured" };
   }
   const modelId = modelOverride ?? provider.model;
-  const knownModelTokens = knownContextWindowFloorTokensForModel(modelId);
+  const knownModelFloorTokens = knownContextWindowFloorTokensForModel(modelId);
   const modelTokens = detectedProviderModelCapability(provider, modelOverride)?.contextWindowTokens;
   if (modelTokens) {
-    if (knownModelTokens && modelTokens < knownModelTokens) {
-      return { tokens: knownModelTokens, source: "known-model" };
+    if (knownModelFloorTokens && modelTokens < knownModelFloorTokens) {
+      return { tokens: knownModelFloorTokens, source: "known-model" };
     }
     return { tokens: modelTokens, source: "detected-model" };
   }
   if (provider.detectedContextWindowTokens) {
-    if (knownModelTokens && provider.detectedContextWindowTokens < knownModelTokens) {
-      return { tokens: knownModelTokens, source: "known-model" };
+    if (knownModelFloorTokens && provider.detectedContextWindowTokens < knownModelFloorTokens) {
+      return { tokens: knownModelFloorTokens, source: "known-model" };
     }
     return { tokens: provider.detectedContextWindowTokens, source: "detected-provider" };
   }
-  if (knownModelTokens) {
-    return { tokens: knownModelTokens, source: "known-model" };
+  const inferred = inferModelContextTokens({ ...provider, model: modelId });
+  if (inferred.source === "known-model") {
+    return { tokens: inferred.tokens, source: "known-model" };
   }
-  return { tokens: defaultTokens, source: "default" };
+  return { tokens: defaultTokens ?? inferred.tokens, source: "default" };
 }
 
 export function heuristicImageInputSupportStatus(

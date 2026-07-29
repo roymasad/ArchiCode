@@ -130,7 +130,7 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
       <div className="onboarding-summary-grid is-outcome">
         {accuracy ? (
           <div className="onboarding-summary-accuracy">
-            <span>{t("Estimated accuracy")}</span>
+            <span>{t("Map quality")}</span>
             <strong>{t("{{score}}% · {{label}}", { score: accuracy.score, label: accuracy.label })}</strong>
             <small>{accuracy.recommendation}</small>
           </div>
@@ -199,7 +199,7 @@ function ImportCompletionSummary({ summary }: { summary: CodebaseMappingSummary 
               `${flow.flowName}: ${flow.status === "pass" ? "passed" : flow.status}. ${flow.question}${flow.issues.length ? ` ${flow.issues.join(" ")}` : ""}`
             )}
           />
-          {accuracy ? <ImportSummaryDetails title={t("Accuracy estimate factors")} messages={[accuracy.explanation, ...accuracy.factors.map((factor) => `${factor.label}: ${factor.value}`)]} /> : null}
+          {accuracy ? <ImportSummaryDetails title={t("Map quality factors")} messages={[accuracy.explanation, ...accuracy.factors.map((factor) => `${factor.label}: ${factor.value}`)]} /> : null}
           <ImportSummaryDetails title={t("Coverage and review notes")} messages={report.limitations} />
           <ImportSummaryDetails title={t("Unverified suggestions omitted")} messages={report.rejectedReviewSuggestions} />
           <ImportSummaryDetails title={t("Additional implementation details")} messages={report.informationalNotes} />
@@ -311,7 +311,9 @@ export function CodebaseOnboardingWizard() {
           title={completedSummary ? t("Codebase import summary") : t("Map Existing Codebase")}
           description={completedSummary
             ? t("The import is finished. Review the result, then open the generated map.")
-            : t("This folder did not have ArchiCode graph metadata yet. ArchiCode created an empty workspace; you can let an LLM map the current codebase into flows and nodes.")}
+            : codebaseOnboarding.replaceExistingGraph
+              ? t("Run the existing-codebase importer again. Starting this import replaces the current graph with a newly generated map.")
+              : t("This folder did not have ArchiCode graph metadata yet. ArchiCode created an empty workspace; you can let an LLM map the current codebase into flows and nodes.")}
           className="codebase-onboarding-dialog"
           hideCloseButton
           onEscapeKeyDown={(event) => event.preventDefault()}
@@ -401,7 +403,9 @@ export function CodebaseOnboardingWizard() {
 
           <div className="onboarding-warning">
             <AlertTriangle size={17} />
-            <span>{t("{{value1}} {{value2}}", { value1: t("This initial import is a one-time operation and can take time while ArchiCode analyzes and reviews the codebase. Skipping is allowed, but the graph will remain empty until you generate a map or add nodes manually."), value2: " " })}</span>
+            <span>{codebaseOnboarding.replaceExistingGraph
+              ? t("Starting the re-import clears the current flows, nodes, graph notes, graph-change history, and prior import checkpoints. Source files and project settings are not changed.")
+              : t("{{value1}} {{value2}}", { value1: t("This initial import is a one-time operation and can take time while ArchiCode analyzes and reviews the codebase. Skipping is allowed, but the graph will remain empty until you generate a map or add nodes manually."), value2: " " })}</span>
           </div>
           </>}
 
@@ -423,7 +427,9 @@ export function CodebaseOnboardingWizard() {
                   ? t("Try again")
                   : mappingInProgress
                     ? t("Mapping codebase")
-                    : t("Generate map with AI")}</span>
+                    : codebaseOnboarding.replaceExistingGraph
+                      ? t("Re-import graph")
+                      : t("Generate map with AI")}</span>
             </Button>
             </>}
           </div>

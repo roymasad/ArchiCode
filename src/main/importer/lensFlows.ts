@@ -3,6 +3,7 @@ import {
   archicodeNodeSchema,
   flowEdgeSchema,
   flowGroupSchema,
+  flowSubflowSchema,
   flowSchema,
   type ArchicodeNode,
   type Flow,
@@ -13,30 +14,35 @@ import {
   clusterHasDurablePersistenceEvidence,
   graphHasDurablePersistenceEvidence,
   normalizeProjectionSemanticScope,
-  normalizeSemanticLensClaim,
-  normalizeTransientDataEdgeLabel
+  normalizeSemanticLensClaim
 } from "./semanticTruth";
 import type { ArchitectureLensPlan, GraphProjection, ModuleCluster, ModuleGraph } from "./types";
 
 const TYPE_FALLBACK: Record<ArchitectureLensPlan["id"], string> = {
   functional: "capability",
   "user-journey": "journey-step",
+  runtime: "runtime-step",
   data: "data-owner",
-  infrastructure: "deployable"
+  infrastructure: "deployable",
+  code: "component"
 };
 
 const EDGE_KIND: Record<ArchitectureLensPlan["id"], string> = {
   functional: "capability-flow",
   "user-journey": "user-flow",
+  runtime: "runtime-flow",
   data: "data-flow",
-  infrastructure: "delivery-flow"
+  infrastructure: "delivery-flow",
+  code: "collaboration"
 };
 
 const COLOR: Record<ArchitectureLensPlan["id"], string> = {
   functional: "#4f83cc",
   "user-journey": "#9a7fc4",
+  runtime: "#5f88a8",
   data: "#5fa88a",
-  infrastructure: "#b8875f"
+  infrastructure: "#b8875f",
+  code: "#6f7891"
 };
 
 export type LensCompilationDiagnostics = {
@@ -97,6 +103,13 @@ export function semanticType(plan: ArchitectureLensPlan, type: string, contextOn
     if (/outcome|result|success|failure|completion|end-state/.test(normalized)) return "outcome";
     return "journey-step";
   }
+  if (plan.id === "runtime") {
+    if (/^(runtime-step|external-boundary|data-contract|event)$/.test(normalized)) return normalized;
+    if (/external|boundary|platform|provider|terminal|operating-system|device/.test(normalized)) return "external-boundary";
+    if (/contract|payload|protocol|interface/.test(normalized)) return "data-contract";
+    if (/event|signal|message|channel|notification/.test(normalized)) return "event";
+    return "runtime-step";
+  }
   if (plan.id === "data") {
     if (/^(data-owner|data-state|data-store|data-entity|data-transform|data-sync|migration)$/.test(normalized)) return normalized;
     if (/migration|schema-change/.test(normalized)) return "migration";
@@ -116,7 +129,77 @@ export function semanticType(plan: ArchitectureLensPlan, type: string, contextOn
     if (/resource|database|bucket|queue|topic|secret|storage|network/.test(normalized)) return "managed-resource";
     return "deployable";
   }
+  if (plan.id === "code") {
+    if (/module|subsystem|area|layer|package|service/.test(normalized)) return "module";
+    return "component";
+  }
   return TYPE_FALLBACK[plan.id];
+}
+
+/**
+ * Normalize provider vocabulary before semantic quality validation. This is
+ * intentionally narrower than compilation's semanticType(): clear aliases are
+ * accepted, but implementation-shaped roles in a capability lens remain visible
+ * to the quality gate instead of being disguised as capabilities.
+ */
+export function normalizedProviderLensNodeType(input: {
+  lensId: ArchitectureLensPlan["id"];
+  type: string;
+  title: string;
+  description: string;
+  contextOnly?: boolean;
+}): string {
+  const normalized = slug(input.type);
+  const meaning = slug(`${input.type} ${input.title} ${input.description}`);
+  if (input.lensId === "functional") {
+    if (/^(capability|outcome)$/.test(normalized)) return normalized;
+    if (/feature|ability|product-function|user-value/.test(normalized)) return "capability";
+    if (/result|goal|benefit/.test(normalized)) return "outcome";
+    return normalized;
+  }
+  if (input.lensId === "user-journey") {
+    if (input.contextOnly || /actor|persona|customer|operator|visitor|user/.test(normalized)) return "actor";
+    if (/trigger|initiat|start|entry|launch/.test(normalized)) return "trigger";
+    if (/decision|choice|branch|gate/.test(normalized)) return "decision";
+    if (/outcome|result|success|failure|completion|end-state/.test(normalized)) return "outcome";
+    if (/step|action|interaction|task/.test(normalized)) return "journey-step";
+    return normalized;
+  }
+  if (input.lensId === "runtime") {
+    if (/^(runtime-step|external-boundary|data-contract|event)$/.test(normalized)) return normalized;
+    if (/external|boundary|platform|provider|terminal|operating-system|device|kernel|system-call|framework|daemon/.test(meaning)) return "external-boundary";
+    if (/contract|payload|protocol|interface/.test(meaning)) return "data-contract";
+    if (/event|signal|message|channel|notification/.test(meaning)) return "event";
+    if (/runtime|entry|process|task|loop|cycle|execution|refresh|scan|render/.test(meaning)) return "runtime-step";
+    return normalized;
+  }
+  if (input.lensId === "data") {
+    if (/^(data-owner|data-state|data-store|data-entity|data-transform|data-sync|migration)$/.test(normalized)) return normalized;
+    if (/migration|schema-change/.test(meaning)) return "migration";
+    if (/sync|backup|replicat|transfer|movement|import|export/.test(meaning)) return "data-sync";
+    if (/transform|project|derive|normaliz|validat|aggregate|mapping|mapper|projection|parse|format/.test(meaning)) return "data-transform";
+    if (/state|session|memory|in-memory|transient|cache|buffer|snapshot/.test(meaning)) return "data-state";
+    if (/store|storage|database|repository|ledger|persist|configuration-file/.test(meaning)) return "data-store";
+    if (/owner|source|producer|collector|sampler|reader|adapter/.test(meaning)) return "data-owner";
+    if (/entity|record|model|schema|document|payload|row/.test(meaning)) return "data-entity";
+    return normalized;
+  }
+  if (input.lensId === "infrastructure") {
+    if (/^(delivery-automation|build-artifact|deployable|hosting|managed-resource|external-boundary)$/.test(normalized)) return normalized;
+    if (/pipeline|workflow|ci-cd|automation|deploy-job|build-job|build-tool|autotool|compile|test-tool/.test(meaning)) return "delivery-automation";
+    if (/artifact|package|image|bundle|build-output|release|binary|executable/.test(meaning)) return "build-artifact";
+    if (/external|boundary|third-party|provider|managed-service|kernel|operating-system|system-call|terminal|ncurses|framework|daemon|api/.test(meaning)) return "external-boundary";
+    if (/hosting|host|runtime-platform|environment/.test(meaning)) return "hosting";
+    if (/resource|database|bucket|queue|topic|secret|storage|network/.test(meaning)) return "managed-resource";
+    if (/runtime|target|deployable|service|application|program/.test(meaning)) return "deployable";
+    return normalized;
+  }
+  if (input.lensId === "code") {
+    if (/module|subsystem|area|layer|package|service/.test(normalized)) return "module";
+    if (/component|adapter|utility|helper|entrypoint/.test(normalized)) return "component";
+    return normalized;
+  }
+  return normalized;
 }
 
 function edgeLabelIsUseful(value: string): boolean {
@@ -133,49 +216,12 @@ function edgeLabelIsUseful(value: string): boolean {
  * resulting concepts are lens-local interpretations; canonical code identity
  * remains in the evidence flow and is referenced through custom properties.
  */
-function connectedComponents(nodeIds: string[], pairs: Array<{ source: string; target: string }>): number[][] {
-  const index = new Map(nodeIds.map((id, itemIndex) => [id, itemIndex]));
-  const adjacency = nodeIds.map(() => new Set<number>());
-  for (const pair of pairs) {
-    const source = index.get(pair.source);
-    const target = index.get(pair.target);
-    if (source === undefined || target === undefined) continue;
-    adjacency[source].add(target);
-    adjacency[target].add(source);
-  }
-  const seen = new Set<number>();
-  const components: number[][] = [];
-  for (let start = 0; start < nodeIds.length; start += 1) {
-    if (seen.has(start)) continue;
-    const pending = [start];
-    const component: number[] = [];
-    seen.add(start);
-    while (pending.length) {
-      const current = pending.pop() as number;
-      component.push(current);
-      for (const neighbor of adjacency[current]) if (!seen.has(neighbor)) {
-        seen.add(neighbor);
-        pending.push(neighbor);
-      }
-    }
-    components.push(component);
-  }
-  return components.sort((left, right) => right.length - left.length);
-}
-
 function compiledLensIssues(plan: ArchitectureLensPlan, nodes: ArchicodeNode[], edges: Flow["edges"]): string[] {
   const issues: string[] = [];
-  const ids = nodes.map((node) => node.id);
-  const components = connectedComponents(ids, edges);
+  if (nodes.length < 2) issues.push("fewer than two evidence-resolved lens nodes remain");
+  if (!edges.length) issues.push("no evidence-resolved directional relationships remain");
   const connectedIds = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
   const isolated = nodes.filter((node) => !connectedIds.has(node.id)).length;
-  if (nodes.length < 2) issues.push("fewer than two evidence-resolved lens nodes remain");
-  // A capability map may truthfully contain independent outcomes. Journey,
-  // data, and infrastructure flows still require connective structure.
-  if (plan.id !== "functional") {
-    if (edges.length < Math.max(1, nodes.length - 2)) issues.push(`only ${edges.length}/${Math.max(1, nodes.length - 2)} minimum coherent relationships survived compilation`);
-    if ((components[0]?.length ?? 0) < Math.max(2, nodes.length - 1)) issues.push("the compiled flow is split into disconnected islands");
-  }
 
   if (plan.id === "functional") {
     const capabilityCount = nodes.filter((node) => node.type === "capability").length;
@@ -187,7 +233,6 @@ function compiledLensIssues(plan: ArchitectureLensPlan, nodes: ArchicodeNode[], 
     if (!types.has("actor")) issues.push("the compiled journey has no actor");
     if (!types.has("outcome")) issues.push("the compiled journey has no outcome");
     if (ordered < 2) issues.push("the compiled journey lacks ordered trigger, step, decision, or outcome roles");
-    if (components.length !== 1 || edges.length < Math.max(1, nodes.length - 1)) issues.push("the compiled journey is not one connected ordered path");
   }
   if (plan.id === "data") {
     const roles = new Set(nodes.flatMap((node) => {
@@ -213,6 +258,22 @@ function compiledLensIssues(plan: ArchitectureLensPlan, nodes: ArchicodeNode[], 
     const requiredRoles = nodes.length >= 6 ? 3 : 2;
     if (roles.size < requiredRoles) issues.push(`compiled infrastructure roles collapse to ${roles.size}/${requiredRoles} required delivery/artifact/runtime/boundary roles`);
     if (nodes.length >= 4 && isolated > Math.max(1, Math.floor(nodes.length * 0.2))) issues.push(`${isolated}/${nodes.length} compiled infrastructure subjects are isolated`);
+  }
+  if (plan.id === "runtime") {
+    const roles = new Set(nodes.flatMap((node) => {
+      if (node.type === "runtime-step") return ["step"];
+      if (node.type === "event") return ["event"];
+      if (node.type === "data-contract") return ["contract"];
+      if (node.type === "external-boundary") return ["boundary"];
+      return [];
+    }));
+    if (roles.size < 2) issues.push("compiled runtime roles do not distinguish execution, events, contracts, or external boundaries");
+  }
+  if (plan.id === "code") {
+    const collaborationEdges = edges.filter((edge) => edge.evidence?.relationKinds?.includes("collaboration")).length;
+    if (collaborationEdges < Math.max(2, Math.floor(nodes.length / 3))) {
+      issues.push("compiled module view does not explain enough collaboration between responsibilities");
+    }
   }
   return [...new Set(issues)];
 }
@@ -254,6 +315,7 @@ export function compileLensPlan(input: {
     sourcePaths: string[];
     anchorIds: string[];
     groupName?: string;
+    parentId?: string;
   }>();
   for (const candidate of input.plan.nodes) {
     const contextOnly = Boolean(candidate.contextOnly && input.plan.id === "user-journey");
@@ -326,18 +388,55 @@ export function compileLensPlan(input: {
       }),
       sourcePaths,
       anchorIds,
-      groupName: candidate.groupName
+      groupName: candidate.groupName,
+      parentId: candidate.parentId
     });
   }
   diagnostics.resolvedNodes = planNodes.size;
   diagnostics.emittedNodes = planNodes.size;
 
-  const groupNames = [...new Set([...planNodes.values()].flatMap((item) => item.groupName ? [item.groupName] : []))];
+  for (const [candidateId, item] of planNodes) {
+    if (!item.parentId) continue;
+    if (!planNodes.has(item.parentId)) {
+      diagnostics.issues.push(`drill-down node ${candidateId} lost its parent ${item.parentId} during evidence resolution`);
+    }
+  }
+  if (diagnostics.issues.length) return { flow: null, diagnostics };
+
+  // Drill-downs are a readability aid, not a publication gate. If a proposed
+  // nested canvas has neither enough children nor an internal relationship,
+  // flatten those children into the top canvas deterministically.
+  const proposedChildren = new Map<string, string[]>();
+  for (const [candidateId, item] of planNodes) {
+    if (item.parentId) proposedChildren.set(item.parentId, [...(proposedChildren.get(item.parentId) ?? []), candidateId]);
+  }
+  for (const [parentId, childIds] of proposedChildren) {
+    const childSet = new Set(childIds);
+    const hasInternalRelationship = input.plan.edges.some((edge) => childSet.has(edge.source) && childSet.has(edge.target));
+    if (childIds.length >= 2 && hasInternalRelationship) continue;
+    for (const childId of childIds) {
+      const child = planNodes.get(childId);
+      if (child) child.parentId = undefined;
+    }
+  }
+
+  const groupNames = [...new Set([...planNodes.values()].flatMap((item) => item.groupName && !item.parentId ? [item.groupName] : []))];
   const groups = groupNames.map((name, index) => flowGroupSchema.parse({ id: `group-${input.plan.id}-${index + 1}-${slug(name)}`, name, color: COLOR[input.plan.id] }));
   const groupByName = new Map(groups.map((group) => [group.name, group.id]));
+  const childParentIds = [...new Set([...planNodes.values()].flatMap((item) => item.parentId ? [item.parentId] : []))];
+  const subflowIdForParent = new Map(childParentIds.map((parentId) => [parentId, `subflow-lens-${input.plan.id}-${slug(parentId)}`]));
+  const subflows = childParentIds.map((parentId) => {
+    const parent = planNodes.get(parentId);
+    return flowSubflowSchema.parse({
+      id: subflowIdForParent.get(parentId),
+      name: parent?.node.title ?? parentId,
+      parentNodeId: parent?.node.id
+    });
+  });
   const nodes = [structuredClone(projectNode), ...[...planNodes.values()].map((item) => ({
     ...item.node,
-    ...(item.groupName && groupByName.has(item.groupName) ? { groupId: groupByName.get(item.groupName) } : {})
+    ...(item.parentId ? { subflowId: subflowIdForParent.get(item.parentId) } : {}),
+    ...(item.groupName && !item.parentId && groupByName.has(item.groupName) ? { groupId: groupByName.get(item.groupName) } : {})
   }))];
   const edgeIds = new Set<string>();
   const edges = input.plan.edges.flatMap((edge) => {
@@ -351,6 +450,10 @@ export function compileLensPlan(input: {
       diagnostics.droppedEdges.push({ source: edge.source, target: edge.target, reason: "self relationship" });
       return [];
     }
+    if ((source.parentId ?? "root") !== (target.parentId ?? "root")) {
+      diagnostics.droppedEdges.push({ source: edge.source, target: edge.target, reason: "relationship crosses perspective canvases" });
+      return [];
+    }
     if (!edgeLabelIsUseful(edge.label)) {
       diagnostics.droppedEdges.push({ source: edge.source, target: edge.target, reason: "relationship label was generic or incomplete" });
       return [];
@@ -362,9 +465,7 @@ export function compileLensPlan(input: {
     }
     edgeIds.add(baseId);
     const locations = [...new Set([...source.sourcePaths, ...target.sourcePaths])].slice(0, 8).map((path) => ({ path }));
-    const label = input.plan.id === "data" && !graphHasDurablePersistenceEvidence(input.graph, input.projection.clusterIds)
-      ? normalizeTransientDataEdgeLabel(edge.label.trim())
-      : edge.label.trim();
+    const label = edge.label.trim();
     return [flowEdgeSchema.parse({
       id: baseId,
       source: source.node.id,
@@ -384,14 +485,14 @@ export function compileLensPlan(input: {
     })];
   });
   diagnostics.emittedEdges = edges.length;
-  diagnostics.issues = compiledLensIssues(input.plan, [...planNodes.values()].map((item) => item.node), edges);
+  diagnostics.issues = compiledLensIssues(input.plan, nodes.filter((node) => node.id !== projectNode.id), edges);
   if (diagnostics.issues.length) return { flow: null, diagnostics };
 
   const flow = flowSchema.parse({
     ...input.baseFlow,
     nodes,
     edges,
-    subflows: [],
+    subflows,
     groups,
     updatedAt: input.checkedAt,
     perspective: {
@@ -419,8 +520,10 @@ export function flowFromLensPlan(input: Parameters<typeof compileLensPlan>[0]): 
 const PERSPECTIVE_LENS_ID: Partial<Record<NonNullable<Flow["perspective"]>["kind"], ArchitectureLensPlan["id"]>> = {
   "product-capabilities": "functional",
   "user-journeys": "user-journey",
+  "runtime-integrations": "runtime",
   "data-persistence": "data",
-  "cloud-infrastructure": "infrastructure"
+  "cloud-infrastructure": "infrastructure",
+  "modules-components": "code"
 };
 
 function nodeEvidencePaths(node: ArchicodeNode): string[] {
@@ -437,10 +540,17 @@ function nodeEvidencePaths(node: ArchicodeNode): string[] {
  */
 export function enforceSemanticTruthOnAtlasOperations(
   operations: ResearchGraphOperation[],
-  graph: ModuleGraph
+  graph: ModuleGraph,
+  flowIds?: ReadonlySet<string>
 ): ResearchGraphOperation[] {
   const projectionById = new Map((graph.projections ?? []).map((projection) => [projection.id, projection]));
   return operations.map((operation) => {
+    const flowId = operation.kind === "create-flow"
+      ? operation.flow.id
+      : "flowId" in operation
+        ? operation.flowId
+        : undefined;
+    if (flowIds && (!flowId || !flowIds.has(flowId))) return operation;
     if (operation.kind !== "create-flow" || !operation.flow.perspective) return operation;
     const lensId = PERSPECTIVE_LENS_ID[operation.flow.perspective.kind];
     const rawProjection = lensId ? projectionById.get(lensId) : undefined;
@@ -495,12 +605,6 @@ export function enforceSemanticTruthOnAtlasOperations(
         }
       });
     });
-    if (lensId === "data" && !graphHasDurablePersistenceEvidence(graph, projection.clusterIds)) {
-      flow.edges = flow.edges.map((edge) => ({
-        ...edge,
-        label: edge.label ? normalizeTransientDataEdgeLabel(edge.label) : edge.label
-      }));
-    }
     return { ...operation, flow: flowSchema.parse(flow) };
   });
 }

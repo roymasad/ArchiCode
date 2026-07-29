@@ -426,10 +426,15 @@ export function buildObservedArchitectureEvidence(input: {
 /** Add actionable topology findings after dependency metrics are available. */
 export function withArchitectureFindings(graph: ModuleGraph): ModuleGraph {
   const existing = graph.architectureEvidence ?? { subjects: [], relationships: [] };
-  const subjects = new Map(existing.subjects.map((subject) => [subject.id, subject]));
-  const relationships = new Map(existing.relationships.map((relationship) => [relationship.id, relationship]));
+  // Findings may be recomputed after provider-authored title refinement. Remove the
+  // earlier derived copies first so their pre-refinement titles cannot win an upsert.
+  const subjects = new Map(existing.subjects
+    .filter((subject) => subject.kind !== "architecture-finding")
+    .map((subject) => [subject.id, subject]));
+  const relationships = new Map(existing.relationships
+    .filter((relationship) => !relationship.relationKinds.includes("architecture-finding"))
+    .map((relationship) => [relationship.id, relationship]));
   const byId = new Map(graph.clusters.map((cluster) => [cluster.id, cluster]));
-  const findingIds: string[] = [];
 
   for (const component of graph.insights?.stronglyConnectedComponents ?? []) {
     const members = component.flatMap((id) => byId.get(id) ? [byId.get(id) as ModuleCluster] : []);
@@ -442,7 +447,6 @@ export function withArchitectureFindings(graph: ModuleGraph): ModuleGraph {
       fact: item.specifier
     }))));
     const id = `architecture:finding:cycle-${slug(component.join("-"))}`;
-    findingIds.push(id);
     upsertSubject(subjects, {
       id,
       kind: "architecture-finding",
@@ -471,7 +475,6 @@ export function withArchitectureFindings(graph: ModuleGraph): ModuleGraph {
       .filter((edge) => edge.source === cluster.id || edge.target === cluster.id)
       .flatMap((edge) => (edge.evidence ?? []).map((item) => ({ path: item.from, ...(item.line ? { line: item.line } : {}), fact: item.specifier }))));
     const id = `architecture:finding:coupling-${slug(cluster.id)}`;
-    findingIds.push(id);
     upsertSubject(subjects, {
       id,
       kind: "architecture-finding",
