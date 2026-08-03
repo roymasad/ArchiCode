@@ -505,12 +505,21 @@ const api = {
   getCodexRealtimeContext: (input: Omit<CodexRealtimeStartInput, "voice"> & { projectRoot: string; researchSessionId: string }): Promise<string> =>
     ipcRenderer.invoke("archicode:get-codex-realtime-context", input),
   callCodexRealtimeReadTool: (input: {
+    activeFlowId?: string | null;
+    activeSubflowId?: string | null;
     argumentsJson: string;
     model?: string;
     projectRoot: string;
     providerToolName: string;
     researchSessionId: string;
+    selectedNodeIds?: string[];
   }): Promise<string> => ipcRenderer.invoke("archicode:call-codex-realtime-read-tool", input),
+  validateCodexRealtimeCanvasAction: (input: {
+    activeFlowId?: string | null;
+    activeSubflowId?: string | null;
+    argumentsJson: string;
+    projectRoot: string;
+  }): Promise<ResearchCanvasAction> => ipcRenderer.invoke("archicode:validate-codex-realtime-canvas-action", input),
   startRealtimeResearchTask: (input: StartRealtimeResearchTaskInput): Promise<RealtimeResearchTask> =>
     ipcRenderer.invoke("archicode:start-realtime-research-task", input),
   getRealtimeResearchTaskStatus: (input: { projectRoot: string; taskId: string }): Promise<RealtimeResearchTask> =>

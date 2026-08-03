@@ -18,6 +18,31 @@ export type OpenAiRealtimeCallbacks = {
 };
 
 export const OPENAI_REALTIME_SESSION_DURATION_MS = 60 * 60 * 1_000;
+export const REALTIME_INPUT_METER_INTERVAL_MS = 67;
+export const REALTIME_INPUT_LEVEL_THRESHOLDS = [0.04, 0.12, 0.24, 0.42] as const;
+
+export function realtimeInputLevelBand(level: number): number {
+  const normalized = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+  return REALTIME_INPUT_LEVEL_THRESHOLDS.reduce(
+    (count, threshold) => count + (normalized >= threshold ? 1 : 0),
+    0
+  );
+}
+
+export class RealtimeInputLevelPublisher {
+  private lastBand: number | null = null;
+
+  constructor(private readonly publishLevel: (level: number) => void) {}
+
+  publish(level: number): boolean {
+    const normalized = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+    const band = realtimeInputLevelBand(normalized);
+    if (band === this.lastBand) return false;
+    this.lastBand = band;
+    this.publishLevel(normalized);
+    return true;
+  }
+}
 
 type RealtimeServerEvent = {
   type?: string;
@@ -169,13 +194,19 @@ export class OpenAiRealtimeCall {
   private stream: MediaStream | null = null;
   private remoteAudio: HTMLAudioElement | null = null;
   private meterContext: AudioContext | null = null;
-  private meterAnimationFrame: number | null = null;
+  private meterSource: MediaStreamAudioSourceNode | null = null;
+  private meterAnalyser: AnalyserNode | null = null;
+  private meterSamples: Uint8Array<ArrayBuffer> | null = null;
+  private meterInterval: number | null = null;
+  private meterVisibilityListener: (() => void) | null = null;
+  private readonly inputLevelPublisher: RealtimeInputLevelPublisher;
   private muted = false;
   private closed = false;
   private responseBusy = false;
   private responseQueued = false;
 
   constructor(private readonly callbacks: OpenAiRealtimeCallbacks) {
+    this.inputLevelPublisher = new RealtimeInputLevelPublisher(callbacks.onInputLevel);
     this.events = new OpenAiRealtimeEventBridge({
       ...callbacks,
       onError: (message) => {
@@ -252,7 +283,7 @@ export class OpenAiRealtimeCall {
   setMuted(muted: boolean): void {
     this.muted = muted;
     for (const track of this.stream?.getAudioTracks() ?? []) track.enabled = !muted;
-    if (muted) this.callbacks.onInputLevel(0);
+    this.syncInputMeterActivity();
   }
 
   appendText(text: string): void {
@@ -298,9 +329,7 @@ export class OpenAiRealtimeCall {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.meterAnimationFrame !== null) cancelAnimationFrame(this.meterAnimationFrame);
-    this.meterAnimationFrame = null;
-    this.callbacks.onInputLevel(0);
+    this.stopInputMeter();
     this.pendingEvents.length = 0;
     this.responseBusy = false;
     this.responseQueued = false;
@@ -313,9 +342,6 @@ export class OpenAiRealtimeCall {
       this.remoteAudio.srcObject = null;
       this.remoteAudio = null;
     }
-    const context = this.meterContext;
-    this.meterContext = null;
-    if (context && context.state !== "closed") void context.close();
   }
 
   private send(event: unknown): void {
@@ -363,20 +389,55 @@ export class OpenAiRealtimeCall {
     const context = new AudioContext();
     const analyser = context.createAnalyser();
     analyser.fftSize = 256;
-    context.createMediaStreamSource(stream).connect(analyser);
-    const samples = new Uint8Array(analyser.fftSize);
-    const update = () => {
-      if (this.closed) return;
-      analyser.getByteTimeDomainData(samples);
-      let sumSquares = 0;
-      for (const sample of samples) {
-        const value = (sample - 128) / 128;
-        sumSquares += value * value;
-      }
-      this.callbacks.onInputLevel(this.muted ? 0 : Math.min(1, Math.sqrt(sumSquares / samples.length) * 8));
-      this.meterAnimationFrame = requestAnimationFrame(update);
-    };
+    const source = context.createMediaStreamSource(stream);
+    source.connect(analyser);
     this.meterContext = context;
-    this.meterAnimationFrame = requestAnimationFrame(update);
+    this.meterSource = source;
+    this.meterAnalyser = analyser;
+    this.meterSamples = new Uint8Array(analyser.fftSize);
+    this.meterVisibilityListener = () => this.syncInputMeterActivity();
+    document.addEventListener("visibilitychange", this.meterVisibilityListener);
+    this.syncInputMeterActivity();
+  }
+
+  private syncInputMeterActivity(): void {
+    const shouldSample = !this.closed && !this.muted && document.visibilityState !== "hidden";
+    if (!shouldSample) {
+      if (this.meterInterval !== null) window.clearInterval(this.meterInterval);
+      this.meterInterval = null;
+      this.inputLevelPublisher.publish(0);
+      return;
+    }
+    if (this.meterInterval !== null) return;
+    this.sampleInputLevel();
+    this.meterInterval = window.setInterval(() => this.sampleInputLevel(), REALTIME_INPUT_METER_INTERVAL_MS);
+  }
+
+  private sampleInputLevel(): void {
+    const analyser = this.meterAnalyser;
+    const samples = this.meterSamples;
+    if (this.closed || this.muted || document.visibilityState === "hidden" || !analyser || !samples) return;
+    analyser.getByteTimeDomainData(samples);
+    let sumSquares = 0;
+    for (const sample of samples) {
+      const value = (sample - 128) / 128;
+      sumSquares += value * value;
+    }
+    this.inputLevelPublisher.publish(Math.min(1, Math.sqrt(sumSquares / samples.length) * 8));
+  }
+
+  private stopInputMeter(): void {
+    if (this.meterInterval !== null) window.clearInterval(this.meterInterval);
+    this.meterInterval = null;
+    if (this.meterVisibilityListener) document.removeEventListener("visibilitychange", this.meterVisibilityListener);
+    this.meterVisibilityListener = null;
+    this.inputLevelPublisher.publish(0);
+    this.meterSource?.disconnect();
+    this.meterSource = null;
+    this.meterAnalyser = null;
+    this.meterSamples = null;
+    const context = this.meterContext;
+    this.meterContext = null;
+    if (context && context.state !== "closed") void context.close();
   }
 }

@@ -183,12 +183,12 @@ export const createHistorySlice = (set: StoreSet, get: StoreGet): Pick<Archicode
   toggleGraphHistory: () => {
     const nextOpen = !get().graphHistoryOpen;
     set({ graphHistoryOpen: nextOpen });
-    if (nextOpen && !get().graphHistory.length) void get().refreshGraphHistory();
+    if (nextOpen && !get().graphHistory.length && !get().graphHistoryLoading) void get().refreshGraphHistory();
   },
 
   refreshGraphHistory: async () => {
-    const { rootPath } = get();
-    if (!rootPath || !window.archicode?.listGraphHistory) return;
+    const { rootPath, graphHistoryLoading } = get();
+    if (!rootPath || graphHistoryLoading || !window.archicode?.listGraphHistory) return;
     set({ graphHistoryLoading: true, error: null });
     try {
       const page = await window.archicode.listGraphHistory(rootPath, { limit: 20 });

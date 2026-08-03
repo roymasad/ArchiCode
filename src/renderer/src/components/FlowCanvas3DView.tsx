@@ -799,9 +799,13 @@ function pickNodeFromPointer(canvas: HTMLCanvasElement, nodes: SceneNode[], came
   return pickedNodeId;
 }
 
-function bindGeometry(gl: WebGLRenderingContext, buffer: WebGLBuffer, vertices: Float32Array, positionLocation: number, colorLocation: number) {
+function uploadGeometry(gl: WebGLRenderingContext, buffer: WebGLBuffer, vertices: Float32Array) {
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+}
+
+function bindGeometry(gl: WebGLRenderingContext, buffer: WebGLBuffer, positionLocation: number, colorLocation: number) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
   gl.enableVertexAttribArray(positionLocation);
   gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 28, 0);
   gl.enableVertexAttribArray(colorLocation);
@@ -835,6 +839,7 @@ export function FlowCanvas3DView({
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const cameraRef = useRef<CameraState>({ x: 0, y: 190, z: 760, yaw: 0, pitch: -0.28 });
   const cameraTweenRef = useRef<CameraTween | null>(null);
+  const requestRenderRef = useRef<() => void>(() => undefined);
   const dragRef = useRef<{ pointerId: number; x: number; y: number; startX: number; startY: number } | null>(null);
   const lastFramedSubflowRef = useRef<string | null | undefined>(undefined);
   const lastFocusedNodeIdRef = useRef<string | null>(null);
@@ -897,6 +902,7 @@ export function FlowCanvas3DView({
       to: { ...position, ...angles }
     };
     lastFramedSubflowRef.current = activeSubflowId ?? null;
+    requestRenderRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusedNodeId, trackSelection, scene.nodes]);
 
@@ -914,6 +920,7 @@ export function FlowCanvas3DView({
       to
     };
     lastFramedSubflowRef.current = activeSubflowId ?? null;
+    requestRenderRef.current();
     // Intentionally not depending on scene.activeLayerCenter/boundsRadius: those
     // are rebuilt on every hover (via hoveredNodeId), which would re-trigger this
     // framing tween even when the active subflow has not changed.
@@ -933,6 +940,8 @@ export function FlowCanvas3DView({
     let animationFrame = 0;
     let lastFrame = performance.now();
     let disposed = false;
+    let visible = document.visibilityState !== "hidden";
+    let intersecting = true;
     const floorBuffer = gl.createBuffer();
     const panelBuffer = gl.createBuffer();
     const lineBuffer = gl.createBuffer();
@@ -957,6 +966,9 @@ export function FlowCanvas3DView({
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
+    uploadGeometry(gl, floorBuffer, scene.floorVertices);
+    uploadGeometry(gl, panelBuffer, scene.panelVertices);
+    uploadGeometry(gl, lineBuffer, scene.lineVertices);
 
     const resize = () => {
       const scale = Math.min(window.devicePixelRatio || 1, 2);
@@ -1026,8 +1038,18 @@ export function FlowCanvas3DView({
       }
     };
 
-    const render = (now: number) => {
-      if (disposed) return;
+    const cameraMovementActive = () => ["w", "a", "s", "d", "space", "control", "meta"]
+      .some((key) => keysRef.current.has(key));
+
+    let render: (now: number) => void = () => undefined;
+    const scheduleRender = () => {
+      if (disposed || !visible || !intersecting || animationFrame !== 0) return;
+      animationFrame = requestAnimationFrame(render);
+    };
+
+    render = (now: number) => {
+      animationFrame = 0;
+      if (disposed || !visible) return;
       const deltaSeconds = Math.min(0.05, (now - lastFrame) / 1000);
       lastFrame = now;
       resize();
@@ -1054,14 +1076,14 @@ export function FlowCanvas3DView({
       gl.uniformMatrix4fv(viewProjectionLocation, false, viewProjection);
 
       gl.depthMask(false);
-      bindGeometry(gl, floorBuffer, scene.floorVertices, positionLocation, colorLocation);
+      bindGeometry(gl, floorBuffer, positionLocation, colorLocation);
       gl.drawArrays(gl.TRIANGLES, 0, scene.floorVertices.length / 7);
 
       gl.depthMask(true);
-      bindGeometry(gl, panelBuffer, scene.panelVertices, positionLocation, colorLocation);
+      bindGeometry(gl, panelBuffer, positionLocation, colorLocation);
       gl.drawArrays(gl.TRIANGLES, 0, scene.panelVertices.length / 7);
 
-      bindGeometry(gl, lineBuffer, scene.lineVertices, positionLocation, colorLocation);
+      bindGeometry(gl, lineBuffer, positionLocation, colorLocation);
       gl.drawArrays(gl.LINES, 0, scene.lineVertices.length / 7);
 
       for (const scope of scene.scopes) {
@@ -1126,13 +1148,44 @@ export function FlowCanvas3DView({
         tooltip.style.opacity = "0";
       }
 
-      animationFrame = requestAnimationFrame(render);
+      if (cameraTweenRef.current || cameraMovementActive()) scheduleRender();
     };
 
-    animationFrame = requestAnimationFrame(render);
+    const handleVisibilityChange = () => {
+      visible = document.visibilityState !== "hidden";
+      if (!visible && animationFrame !== 0) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = 0;
+        return;
+      }
+      lastFrame = performance.now();
+      scheduleRender();
+    };
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleRender);
+    const intersectionObserver = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(([entry]) => {
+      intersecting = entry?.isIntersecting ?? true;
+      if (!intersecting && animationFrame !== 0) {
+        cancelAnimationFrame(animationFrame);
+        animationFrame = 0;
+        return;
+      }
+      lastFrame = performance.now();
+      scheduleRender();
+    });
+    resizeObserver?.observe(canvas);
+    intersectionObserver?.observe(canvas);
+    window.addEventListener("resize", scheduleRender);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    requestRenderRef.current = scheduleRender;
+    scheduleRender();
     return () => {
       disposed = true;
-      cancelAnimationFrame(animationFrame);
+      if (animationFrame !== 0) cancelAnimationFrame(animationFrame);
+      resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
+      window.removeEventListener("resize", scheduleRender);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      if (requestRenderRef.current === scheduleRender) requestRenderRef.current = () => undefined;
       gl.deleteBuffer(floorBuffer);
       gl.deleteBuffer(panelBuffer);
       gl.deleteBuffer(lineBuffer);
@@ -1147,9 +1200,11 @@ export function FlowCanvas3DView({
       event.preventDefault();
       cameraTweenRef.current = null;
       keysRef.current.add(key);
+      requestRenderRef.current();
     };
     const handleKeyUp = (event: KeyboardEvent) => {
       keysRef.current.delete(cameraControlKey(event));
+      requestRenderRef.current();
     };
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", handleKeyUp);
@@ -1165,6 +1220,7 @@ export function FlowCanvas3DView({
     const camera = cameraRef.current;
     camera.yaw += deltaX * 0.004;
     camera.pitch = Math.max(-1.25, Math.min(0.72, camera.pitch - deltaY * 0.003));
+    requestRenderRef.current();
   };
 
   const moveCameraAlongView = (delta: number) => {
@@ -1179,6 +1235,7 @@ export function FlowCanvas3DView({
     camera.x += forward[0] * delta;
     camera.y += forward[1] * delta;
     camera.z += forward[2] * delta;
+    requestRenderRef.current();
   };
 
   useEffect(() => {
@@ -1209,6 +1266,7 @@ export function FlowCanvas3DView({
     };
     lastFocusedNodeIdRef.current = null;
     lastFramedSubflowRef.current = scope.scopeId;
+    requestRenderRef.current();
   }, [onSelectScope]);
 
   const activeLayerLabel = activeSubflowId

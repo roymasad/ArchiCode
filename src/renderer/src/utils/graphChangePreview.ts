@@ -15,6 +15,26 @@ export function proposedFlowsForGraphPreview(operations: ResearchChangeSetOperat
   return operations.flatMap((operation) => operation.kind === "create-flow" ? [operation.flow] : []);
 }
 
+export function proposedFlowForGraphPreview(
+  operations: ResearchChangeSetOperation[],
+  flowId: string | null | undefined
+): Flow | null {
+  if (!flowId) return null;
+  return proposedFlowsForGraphPreview(operations).find((flow) => flow.id === flowId) ?? null;
+}
+
+export function resolveGraphPreviewNodeSelection(
+  flow: Flow | null | undefined,
+  preview: FlowGraphPreview | null | undefined,
+  selectedNodeId: string | null | undefined
+): { node: ArchicodeNode | null; isPhantom: boolean } {
+  if (!selectedNodeId) return { node: null, isPhantom: false };
+  const flowNode = flow?.nodes.find((candidate) => candidate.id === selectedNodeId) ?? null;
+  if (flowNode) return { node: flowNode, isPhantom: false };
+  const phantomNode = preview?.phantomNodes.find((candidate) => candidate.id === selectedNodeId) ?? null;
+  return { node: phantomNode, isPhantom: Boolean(phantomNode) };
+}
+
 /** Returns the flowId a research graph operation is scoped to, or null for project/global operations. */
 export function operationFlowId(operation: ResearchChangeSetOperation): string | null {
   if (operation.kind === "create-flow") return operation.flow.id;

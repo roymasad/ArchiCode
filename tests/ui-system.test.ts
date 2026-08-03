@@ -161,6 +161,14 @@ describe("renderer UI system", () => {
     expect(css).toContain("content-visibility: auto");
   });
 
+  it("keeps the empty canvas policy result referentially stable", () => {
+    const canvas = readFileSync(resolve(repoRoot, "src/renderer/src/components/FlowCanvas.tsx"), "utf8");
+
+    expect(canvas).toContain("const emptyPolicyViolations: ArchitecturePolicyViolation[] = [];");
+    expect(canvas).toContain("bundle?.policyEvaluation?.violations ?? emptyPolicyViolations");
+    expect(canvas).not.toContain("bundle?.policyEvaluation?.violations ?? []");
+  });
+
   it("keeps planning and policy violation badges distinct on nodes and in properties", () => {
     const nodeCard = readFileSync(resolve(repoRoot, "src/renderer/src/components/ArchicodeNodeCard.tsx"), "utf8");
     const inspector = readNodeInspectorSource();
@@ -1816,6 +1824,19 @@ describe("renderer UI system", () => {
     expect(css).toContain("touch-action: none;");
   });
 
+  it("keeps Realtime microphone metering bounded and out of panel React state", () => {
+    const panel = readFileSync(resolve(repoRoot, "src/renderer/src/components/ResearchPanel.tsx"), "utf8");
+    const realtime = readFileSync(resolve(repoRoot, "src/renderer/src/components/researchRealtime.ts"), "utf8");
+
+    expect(realtime).toContain("REALTIME_INPUT_METER_INTERVAL_MS = 67");
+    expect(realtime).toContain('document.visibilityState !== "hidden"');
+    expect(realtime).toContain("new RealtimeInputLevelPublisher(callbacks.onInputLevel)");
+    expect(realtime).not.toContain("meterAnimationFrame");
+    expect(panel).toContain("codexRealtimeActiveBarsRef");
+    expect(panel).toContain('data-active-bars={codexRealtimeActiveBarsRef.current}');
+    expect(panel).not.toContain("current?.sessionId === sessionId ? { ...current, inputLevel }");
+  });
+
   it("adds a read-only WebGL 3D flow mode under the minimap toggle", () => {
     const canvas = readFileSync(resolve(repoRoot, "src/renderer/src/components/FlowCanvas.tsx"), "utf8");
     const threeDView = readFileSync(resolve(repoRoot, "src/renderer/src/components/FlowCanvas3DView.tsx"), "utf8");
@@ -1849,7 +1870,13 @@ describe("renderer UI system", () => {
     expect(threeDView).toContain("const layer = maxLayer - logicalLayer");
     expect(threeDView).toContain("floorVertices: new Float32Array(floorPanels)");
     expect(threeDView).toContain("gl.depthMask(false)");
-    expect(threeDView).toContain("bindGeometry(gl, floorBuffer, scene.floorVertices");
+    expect(threeDView).toContain("uploadGeometry(gl, floorBuffer, scene.floorVertices);");
+    expect(threeDView).toContain("bindGeometry(gl, floorBuffer, positionLocation, colorLocation);");
+    expect(threeDView).not.toContain("bindGeometry(gl, floorBuffer, scene.floorVertices");
+    expect(threeDView).toContain("if (cameraTweenRef.current || cameraMovementActive()) scheduleRender();");
+    expect(threeDView).toContain('document.addEventListener("visibilitychange", handleVisibilityChange)');
+    expect(threeDView).toContain("new ResizeObserver(scheduleRender)");
+    expect(threeDView).toContain("new IntersectionObserver");
     expect(threeDView).toContain("gl.depthMask(true)");
     expect(threeDView).toContain("gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)");
     expect(threeDView).toContain("function projectScenePoint");

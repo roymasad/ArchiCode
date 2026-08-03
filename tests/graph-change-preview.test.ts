@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { flowSchema, researchGraphOperationSchema, type ResearchGraphOperation } from "../src/shared/schema";
-import { buildFlowGraphPreview, proposedFlowsForGraphPreview } from "../src/renderer/src/utils/graphChangePreview";
+import {
+  buildFlowGraphPreview,
+  proposedFlowForGraphPreview,
+  proposedFlowsForGraphPreview,
+  resolveGraphPreviewNodeSelection
+} from "../src/renderer/src/utils/graphChangePreview";
 import flowFixture from "../fixtures/sample-project/.archicode/flows/flow-main.json";
 
 function operation(input: unknown): ResearchGraphOperation {
@@ -27,6 +32,54 @@ describe("graph change preview placement", () => {
     expect(preview.phantomNodes).toEqual([]);
     expect(preview.phantomEdges).toEqual([]);
     expect(preview.stats.added).toBe(proposedFlow.nodes.length + proposedFlow.edges.length);
+  });
+
+  it("resolves selected nodes from a pending proposed flow", () => {
+    const proposedFlow = flowSchema.parse({
+      ...flowFixture,
+      id: "flow-proposed",
+      name: "Proposed flow"
+    });
+    const createFlow = operation({
+      kind: "create-flow",
+      flow: proposedFlow
+    });
+    const activePreviewFlow = proposedFlowForGraphPreview([createFlow], proposedFlow.id);
+    const preview = buildFlowGraphPreview(activePreviewFlow!, [createFlow]);
+    const selectedNode = proposedFlow.nodes[0];
+
+    expect(resolveGraphPreviewNodeSelection(activePreviewFlow, preview, selectedNode.id)).toEqual({
+      node: selectedNode,
+      isPhantom: false
+    });
+  });
+
+  it("resolves separately proposed nodes inside a pending empty flow", () => {
+    const proposedFlow = flowSchema.parse({
+      ...flowFixture,
+      id: "flow-proposed-empty",
+      name: "Proposed empty flow",
+      nodes: [],
+      edges: []
+    });
+    const createFlow = operation({ kind: "create-flow", flow: proposedFlow });
+    const createNode = operation({
+      kind: "create-node",
+      flowId: proposedFlow.id,
+      node: {
+        id: "node-proposed",
+        type: "feature",
+        title: "Proposed node",
+        description: "Not persisted yet.",
+        visual: { shape: "rounded" }
+      }
+    });
+    const activePreviewFlow = proposedFlowForGraphPreview([createFlow, createNode], proposedFlow.id);
+    const preview = buildFlowGraphPreview(activePreviewFlow!, [createFlow, createNode]);
+
+    const selection = resolveGraphPreviewNodeSelection(activePreviewFlow, preview, "node-proposed");
+    expect(selection.node?.title).toBe("Proposed node");
+    expect(selection.isPhantom).toBe(true);
   });
 
   it("recalculates a surviving node with the same topology-aware layout used by apply", () => {

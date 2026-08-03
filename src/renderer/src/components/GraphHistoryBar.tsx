@@ -66,7 +66,7 @@ export function GraphHistoryBar({ inline = false }: { inline?: boolean }) {
     }, { root, rootMargin: "120px 0px" });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [graphHistoryHasMore, graphHistoryLoading, graphHistoryOpen, loadMoreGraphHistory]);
+  }, [graphHistoryHasMore, graphHistoryOpen, loadMoreGraphHistory]);
   if (inline && entry) return null;
   const flatEntries = graphHistory.flatMap((version) => version.commits);
   const activeIndex = entry ? flatEntries.findIndex((item) => item.commit === entry.commit) : -1;

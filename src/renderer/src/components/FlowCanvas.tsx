@@ -97,6 +97,7 @@ const minimapContextScale = 4;
 const minimapSize = { width: 196, height: 147 };
 const minimapOffsetScale = ((minimapContextScale - 1) / 2) * minimapSize.width;
 const policyEdgeColor = "#ff3f5f";
+const emptyPolicyViolations: ArchitecturePolicyViolation[] = [];
 
 const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
@@ -773,7 +774,7 @@ export function FlowCanvas({ onNodeSelected }: { onNodeSelected?: () => void }) 
   const autoFocusSelectedNode = bundle?.project.settings.autoFocusSelectedNode ?? false;
   const canvasStyle = canvasBackgroundStyle(bundle?.project.settings.canvasBackground, theme);
   const edgeType = bundle?.project.settings.canvasEdgeStyle === "curved" ? "archicodeCurved" : "archicode";
-  const policyViolations = bundle?.policyEvaluation?.violations ?? [];
+  const policyViolations = bundle?.policyEvaluation?.violations ?? emptyPolicyViolations;
   const [policyIssuesOpen, setPolicyIssuesOpen] = useState(false);
   const mappedPolicyViolations = useMemo(() => policyViolations.filter((violation) =>
     violation.source.flowId === flow?.id &&

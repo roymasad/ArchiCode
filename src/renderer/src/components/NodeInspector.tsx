@@ -52,8 +52,12 @@ import type {
 import type { GraphNodeHistory } from "@shared/graphHistory";
 import { gaiaAgent } from "@shared/agentIdentities";
 import { subflowDepth } from "@shared/graph";
-import { getActiveFlow, getSelectedEdge, getSelectedNode, useArchicodeStore } from "../store/useArchicodeStore";
-import { buildFlowGraphPreview } from "../utils/graphChangePreview";
+import { getActiveFlow, getSelectedEdge, useArchicodeStore } from "../store/useArchicodeStore";
+import {
+  buildFlowGraphPreview,
+  proposedFlowForGraphPreview,
+  resolveGraphPreviewNodeSelection
+} from "../utils/graphChangePreview";
 import { builtInNodeTypes } from "../utils/nodeTypes";
 import { explainEdgePrompt } from "../utils/explainPrompts";
 import { getNodeSignalCounts, nodePolicyViolationTooltip } from "../utils/nodeSignals";
@@ -465,22 +469,27 @@ export function NodeInspector({ panelAction }: { panelAction?: ReactNode }) {
     nodeId: string;
     draft: string;
   } | null>(null);
-  const flow = getActiveFlow(bundle, activeFlowId);
-  const realNode = getSelectedNode(bundle, activeFlowId, selectedNodeId);
+  const persistedFlow = getActiveFlow(bundle, activeFlowId);
+  const proposedPreviewFlow = useMemo(
+    () => graphPreview
+      ? proposedFlowForGraphPreview(graphPreview.operations, graphPreview.activeProposedFlowId)
+      : null,
+    [graphPreview]
+  );
+  const flow = proposedPreviewFlow ?? persistedFlow;
   const edge = getSelectedEdge(bundle, activeFlowId, selectedEdgeId);
-  // Nodes proposed by a pending changeSet ("added") don't exist in the bundle yet, so the
-  // normal lookup above misses them — fall back to the same ghost data the canvas overlay
-  // renders from, and treat any selected node flagged by the active preview as read-only.
   const graphChangePreview = useMemo(
     () => graphPreview && flow ? buildFlowGraphPreview(flow, graphPreview.operations) : null,
     [graphPreview, flow]
   );
-  const previewPhantomNode = !realNode && selectedNodeId
-    ? graphChangePreview?.phantomNodes.find((candidate) => candidate.id === selectedNodeId) ?? null
-    : null;
-  const node = realNode ?? previewPhantomNode;
+  const previewSelection = useMemo(
+    () => resolveGraphPreviewNodeSelection(flow, graphChangePreview, selectedNodeId),
+    [flow, graphChangePreview, selectedNodeId]
+  );
+  const node = previewSelection.node;
+  const previewPhantomNode = previewSelection.isPhantom ? node : null;
   const previewNodeState = selectedNodeId ? graphChangePreview?.nodeStates.get(selectedNodeId) : undefined;
-  const isPreviewReadOnly = Boolean(previewPhantomNode) || Boolean(previewNodeState);
+  const isPreviewReadOnly = Boolean(previewPhantomNode) || Boolean(previewNodeState) || Boolean(proposedPreviewFlow && node);
   const nodePolicyViolationCount = node && flow
     ? getNodeSignalCounts(bundle, node.id, flow.id).policyViolations
     : 0;

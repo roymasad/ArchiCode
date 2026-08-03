@@ -10,6 +10,7 @@ import { deriveResearchChatContextPlan } from "@shared/contextBudget";
 import { sumLlmUsage, isAllUsageUnavailable, formatCostUsd, formatTokenCount, llmUsageTotalTokens } from "@shared/llmPricing";
 import { extractArchicodeResearch } from "@shared/researchExtraction";
 import { isResearchThinkingPhrase } from "@shared/researchPersonality";
+import { researchLiveCanvasDirective, resolveResearchLiveCanvasState } from "@shared/researchLiveCanvas";
 import { researchChangeSetCategory, toggleResearchGraphOperationSelection, type ResearchChangeSetCategory } from "@shared/researchChangeSetSemantics";
 import { changeSetResultReportPresentation } from "@shared/researchResultPresentation";
 import { defaultResearchScope, getActiveFlow, useArchicodeStore } from "../store/useArchicodeStore";
@@ -80,7 +81,7 @@ import {
   persistedResearchModelId,
   PROVIDER_DEFAULT_MODEL_VALUE
 } from "../utils/researchModels";
-import { OPENAI_REALTIME_SESSION_DURATION_MS, OpenAiRealtimeCall, type RealtimeFunctionCall } from "./researchRealtime";
+import { OPENAI_REALTIME_SESSION_DURATION_MS, OpenAiRealtimeCall, realtimeInputLevelBand, type RealtimeFunctionCall } from "./researchRealtime";
 import type { RealtimeResearchTaskEvent } from "../../../main/research/realtimeTasks";
 
 const RESEARCH_RULES_TOOL_NAME = "archicode_project_manage_rules";
@@ -961,6 +962,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     activeFlowId,
     activeSubflowId,
     selectedNodeId,
+    selectedNodeIds,
     researchSessions,
     selectedResearchSessionId,
     researchScope,
@@ -1003,6 +1005,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     activeFlowId: state.activeFlowId,
     activeSubflowId: state.activeSubflowId,
     selectedNodeId: state.selectedNodeId,
+    selectedNodeIds: state.selectedNodeIds,
     researchSessions: state.researchSessions,
     selectedResearchSessionId: state.selectedResearchSessionId,
     researchScope: state.researchScope,
@@ -1091,7 +1094,6 @@ export const ResearchPanel = memo(function ResearchPanel({
   const [codexRealtimeSession, setCodexRealtimeSession] = useState<{
     error?: string | null;
     expiresAtMs?: number;
-    inputLevel: number;
     muted: boolean;
     model: string;
     researchSessionId: string | null;
@@ -1116,6 +1118,8 @@ export const ResearchPanel = memo(function ResearchPanel({
   const speechChunksRef = useRef<Float32Array[]>([]);
   const speechSampleRateRef = useRef(44100);
   const codexRealtimeCallRef = useRef<OpenAiRealtimeCall | null>(null);
+  const codexRealtimeMeterRef = useRef<HTMLSpanElement | null>(null);
+  const codexRealtimeActiveBarsRef = useRef(0);
   const codexRealtimeStartGenerationRef = useRef(0);
   const codexRealtimeRolloverInFlightRef = useRef(false);
   const codexRealtimeResearchSessionIdRef = useRef<string | null>(null);
@@ -1126,6 +1130,12 @@ export const ResearchPanel = memo(function ResearchPanel({
   const codexRealtimeSeenEventIdsRef = useRef(new Set<string>());
   const codexRealtimeMessageSnapshotsRef = useRef(new Map<string, ResearchChatMessage>());
   const codexRealtimeRunStatusesRef = useRef(new Map<string, Run["status"]>());
+  const codexRealtimeCanvasStateRef = useRef<{
+    activeFlowId: string | null;
+    activeSubflowId: string | null;
+    selectedNodeIds: string[];
+  }>({ activeFlowId: null, activeSubflowId: null, selectedNodeIds: [] });
+  const codexRealtimeCanvasDirectiveRef = useRef("");
   const realtimeResearchTasksRef = useRef<Record<string, RealtimeResearchTaskEvent>>({});
   const codexRealtimeTranscriptPersistenceRef = useRef<Promise<void>>(Promise.resolve());
   const ttsAudioContextRef = useRef<AudioContext | null>(null);
@@ -1159,6 +1169,22 @@ export const ResearchPanel = memo(function ResearchPanel({
 
   const defaultScope = bundle ? defaultResearchScope(bundle, activeFlowId, activeSubflowId, selectedNodeId) : null;
   const scope = researchScope ?? defaultScope;
+  const liveSelectedNodeIds = useMemo(
+    () => selectedNodeIds.length ? selectedNodeIds : selectedNodeId ? [selectedNodeId] : [],
+    [selectedNodeId, selectedNodeIds]
+  );
+  codexRealtimeCanvasStateRef.current = {
+    activeFlowId,
+    activeSubflowId,
+    selectedNodeIds: liveSelectedNodeIds
+  };
+  const realtimeCanvasDirective = useMemo(
+    () => bundle
+      ? researchLiveCanvasDirective(resolveResearchLiveCanvasState(bundle, activeFlowId, activeSubflowId, liveSelectedNodeIds))
+      : "",
+    [activeFlowId, activeSubflowId, bundle, liveSelectedNodeIds]
+  );
+  codexRealtimeCanvasDirectiveRef.current = realtimeCanvasDirective;
   const selected = researchSessions.find((session) => session.id === selectedResearchSessionId) ?? null;
   const transcriptAnalysis = useMemo(
     () => selected
@@ -1751,6 +1777,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     codexRealtimeCallRef.current = null;
     codexRealtimeResearchSessionIdRef.current = null;
     codexRealtimePendingAnnouncementsRef.current.clear();
+    codexRealtimeSeenEventIdsRef.current.clear();
     codexRealtimeMessageSnapshotsRef.current.clear();
     codexRealtimeRunStatusesRef.current.clear();
     codexRealtimeStatusRef.current = "ended";
@@ -1758,12 +1785,23 @@ export const ResearchPanel = memo(function ResearchPanel({
     setCodexRealtimeSession(null);
   }, []);
 
+  const updateCodexRealtimeInputLevel = useCallback((inputLevel: number) => {
+    const activeBars = realtimeInputLevelBand(inputLevel);
+    codexRealtimeActiveBarsRef.current = activeBars;
+    const meter = codexRealtimeMeterRef.current;
+    if (!meter) return;
+    const nextValue = String(activeBars);
+    if (meter.dataset.activeBars === nextValue) return;
+    meter.dataset.activeBars = nextValue;
+    meter.setAttribute("aria-valuenow", nextValue);
+  }, []);
+
   const toggleCodexRealtimeMute = useCallback(() => {
     const call = codexRealtimeCallRef.current;
     if (!call) return;
     const muted = !call.isMuted();
     call.setMuted(muted);
-    setCodexRealtimeSession((current) => current ? { ...current, inputLevel: muted ? 0 : current.inputLevel, muted } : current);
+    setCodexRealtimeSession((current) => current ? { ...current, muted } : current);
   }, []);
 
   const persistCodexRealtimeTranscript = useCallback(async (
@@ -1832,6 +1870,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     const researchSessionId = codexRealtimeResearchSessionIdRef.current;
     if (!realtime || !rootPath || !researchSessionId) return;
     try {
+      const liveCanvas = codexRealtimeCanvasStateRef.current;
       let args: Record<string, unknown> = {};
       try {
         args = JSON.parse(call.argumentsJson || "{}") as Record<string, unknown>;
@@ -1840,27 +1879,53 @@ export const ResearchPanel = memo(function ResearchPanel({
       }
       if (call.name === "archicode_refresh_project_context") {
         const context = await window.archicode.getCodexRealtimeContext({
+          activeFlowId: liveCanvas.activeFlowId,
+          activeSubflowId: liveCanvas.activeSubflowId,
           model: configuredCodexRealtimeModel,
           projectRoot: rootPath,
-          researchSessionId
+          researchSessionId,
+          selectedNodeIds: liveCanvas.selectedNodeIds
         });
         realtime.sendFunctionOutput(call.callId, { context });
         return;
       }
+      if (call.name === "archicode_control_canvas") {
+        const canvasAction = await window.archicode.validateCodexRealtimeCanvasAction({
+          activeFlowId: liveCanvas.activeFlowId,
+          activeSubflowId: liveCanvas.activeSubflowId,
+          argumentsJson: call.argumentsJson || "{}",
+          projectRoot: rootPath
+        });
+        useArchicodeStore.getState().applyResearchCanvasAction(canvasAction);
+        realtime.sendFunctionOutput(call.callId, {
+          action: "canvas-control",
+          direct: true,
+          canvasAction,
+          userFacingInstruction: "The requested canvas action was validated and applied immediately. Confirm it briefly without mentioning delegation, approval, or a graph edit."
+        });
+        return;
+      }
       if ([
+        "archicode_read_research_context",
+        "archicode_read_graph_layout",
         "archicode_read_chat_history",
         "archicode_search_previous_chats",
         "archicode_project_list_files",
         "archicode_project_search_files",
-        "archicode_project_read_file"
+        "archicode_project_read_file",
+        "archicode_project_query_code_graph",
+        "archicode_project_discover_run_targets"
       ].includes(call.name)) {
         await codexRealtimeTranscriptPersistenceRef.current;
         const resultText = await window.archicode.callCodexRealtimeReadTool({
+          activeFlowId: liveCanvas.activeFlowId,
+          activeSubflowId: liveCanvas.activeSubflowId,
           argumentsJson: call.argumentsJson || "{}",
           model: configuredCodexRealtimeModel,
           projectRoot: rootPath,
           providerToolName: call.name,
-          researchSessionId
+          researchSessionId,
+          selectedNodeIds: liveCanvas.selectedNodeIds
         });
         let result: unknown = resultText;
         try {
@@ -2011,8 +2076,8 @@ export const ResearchPanel = memo(function ResearchPanel({
             ? RECENT_REALTIME_ANSWER_REUSE_MS
             : 0;
         const started = await window.archicode.startRealtimeResearchTask({
-          activeFlowId,
-          activeSubflowId,
+          activeFlowId: liveCanvas.activeFlowId,
+          activeSubflowId: liveCanvas.activeSubflowId,
           content: task,
           deliverable,
           modelId: chatModelRequest,
@@ -2021,7 +2086,7 @@ export const ResearchPanel = memo(function ResearchPanel({
           requestKey,
           researchSessionId,
           reuseCompletedWithinMs,
-          selectedNodeIds: selectedNodeId ? [selectedNodeId] : [],
+          selectedNodeIds: liveCanvas.selectedNodeIds,
           sourceUserMessageId: codexRealtimeLastUserMessageIdRef.current
         });
         realtime.sendFunctionOutput(call.callId, {
@@ -2112,7 +2177,7 @@ export const ResearchPanel = memo(function ResearchPanel({
         error: error instanceof Error ? error.message : "Realtime tool execution failed."
       });
     }
-  }, [activeFlowId, activeSubflowId, bundle?.project.settings.runTargetProfiles, chatModelRequest, chatProvider?.id, configuredCodexRealtimeModel, rootPath, selectedNodeId]);
+  }, [bundle?.project.settings.runTargetProfiles, chatModelRequest, chatProvider?.id, configuredCodexRealtimeModel, rootPath]);
 
   const startCodexRealtimeCall = useCallback(async () => {
     if (!rootPath || !codexRealtimeMode) return;
@@ -2125,7 +2190,6 @@ export const ResearchPanel = memo(function ResearchPanel({
       codexRealtimeStatusRef.current = "preparing";
       setCodexRealtimeRolloverDue(null);
       setCodexRealtimeSession({
-        inputLevel: 0,
         muted: false,
         model: configuredCodexRealtimeModel,
         researchSessionId: selected?.id ?? null,
@@ -2151,11 +2215,14 @@ export const ResearchPanel = memo(function ResearchPanel({
         ? voiceSettings.codexRealtime.voice
         : defaultCodexRealtimeV2Voice;
       const secret = await window.archicode.startCodexRealtime({
+        activeFlowId,
+        activeSubflowId,
         includeStartupContext: voiceSettings?.codexRealtime.includeStartupContext ?? true,
         model: configuredCodexRealtimeModel,
         outputModality: voiceSettings?.codexRealtime.outputModality ?? "audio",
         projectRoot: rootPath,
         researchSessionId: researchSession.id,
+        selectedNodeIds: liveSelectedNodeIds,
         voice: codexRealtimeVoice
       });
       if (!startIsCurrent()) return;
@@ -2180,7 +2247,7 @@ export const ResearchPanel = memo(function ResearchPanel({
         },
         onInputLevel: (inputLevel) => {
           if (!startIsCurrent()) return;
-          setCodexRealtimeSession((current) => current?.sessionId === sessionId ? { ...current, inputLevel } : current);
+          updateCodexRealtimeInputLevel(inputLevel);
         },
         onSessionCreated: () => {
           if (!startIsCurrent()) return;
@@ -2206,6 +2273,7 @@ export const ResearchPanel = memo(function ResearchPanel({
         },
         onUserTranscript: (text) => {
           if (!startIsCurrent()) return;
+          codexRealtimeCallRef.current?.appendDeveloperContext(codexRealtimeCanvasDirectiveRef.current, false);
           void queueCodexRealtimeTranscriptPersistence("user", text);
         }
       });
@@ -2216,7 +2284,6 @@ export const ResearchPanel = memo(function ResearchPanel({
       codexRealtimeCallRef.current = call;
       codexRealtimeStatusRef.current = "starting";
       setCodexRealtimeSession({
-        inputLevel: 0,
         muted: false,
         model: secret.model,
         researchSessionId: researchSession.id,
@@ -2238,7 +2305,6 @@ export const ResearchPanel = memo(function ResearchPanel({
       codexRealtimeStatusRef.current = "error";
       setCodexRealtimeSession((current) => ({
         error: error instanceof Error ? error.message : "Could not start OpenAI Realtime.",
-        inputLevel: 0,
         muted: false,
         model: current?.model ?? configuredCodexRealtimeModel,
         researchSessionId: current?.researchSessionId ?? codexRealtimeResearchSessionIdRef.current,
@@ -2247,6 +2313,8 @@ export const ResearchPanel = memo(function ResearchPanel({
       }));
     }
   }, [
+    activeFlowId,
+    activeSubflowId,
     chatModelRequest,
     chatProvider,
     bundle?.runs,
@@ -2254,6 +2322,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     codexRealtimeMode,
     createResearchChat,
     handleCodexRealtimeFunctionCall,
+    liveSelectedNodeIds,
     queueCodexRealtimeTranscriptPersistence,
     researchScope,
     rootPath,
@@ -2261,6 +2330,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     selected,
     stopSpeechCapture,
     stopTtsPlayback,
+    updateCodexRealtimeInputLevel,
     voiceSettings?.codexRealtime.includeStartupContext,
     voiceSettings?.codexRealtime.outputModality,
     voiceSettings?.codexRealtime.voice
@@ -2283,7 +2353,6 @@ export const ResearchPanel = memo(function ResearchPanel({
     setCodexRealtimeSession((current) => current ? {
       ...current,
       expiresAtMs: undefined,
-      inputLevel: 0,
       startedAtMs: undefined,
       status: "reconnecting"
     } : current);
@@ -3544,6 +3613,7 @@ export const ResearchPanel = memo(function ResearchPanel({
     if (codexRealtimeCallActive && codexRealtimeCallRef.current && attached.length === 0) {
       researchRevealSubmittedMessageRef.current = true;
       void queueCodexRealtimeTranscriptPersistence("user", message);
+      codexRealtimeCallRef.current.appendDeveloperContext(codexRealtimeCanvasDirectiveRef.current, false);
       codexRealtimeCallRef.current.appendText(message);
       return;
     }
@@ -5009,9 +5079,18 @@ export const ResearchPanel = memo(function ResearchPanel({
                   <ResearchLiveCountdown expiresAtMs={codexRealtimeSession.expiresAtMs} />
                 ) : null}
                 {(codexRealtimeSession.status === "hearing" || codexRealtimeSession.status === "listening") && !codexRealtimeSession.muted ? (
-                  <span className="research-live-meter" aria-label={t("Microphone input level")}>
-                    {[0.04, 0.12, 0.24, 0.42].map((threshold) => (
-                      <span key={threshold} className={codexRealtimeSession.inputLevel >= threshold ? "is-active" : ""} />
+                  <span
+                    ref={codexRealtimeMeterRef}
+                    className="research-live-meter"
+                    data-active-bars={codexRealtimeActiveBarsRef.current}
+                    role="meter"
+                    aria-label={t("Microphone input level")}
+                    aria-valuemin={0}
+                    aria-valuemax={4}
+                    aria-valuenow={codexRealtimeActiveBarsRef.current}
+                  >
+                    {[0, 1, 2, 3].map((bar) => (
+                      <span key={bar} />
                     ))}
                   </span>
                 ) : null}

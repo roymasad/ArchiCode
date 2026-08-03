@@ -31,6 +31,8 @@ export type CodexRealtimeStatus = {
 };
 
 export type CodexRealtimeStartInput = {
+  activeFlowId?: string | null;
+  activeSubflowId?: string | null;
   briefing?: {
     briefingId: string;
     history?: Array<{ answer: string; question: string }>;
@@ -42,6 +44,7 @@ export type CodexRealtimeStartInput = {
   projectRoot?: string | null;
   prompt?: string | null;
   researchSessionId?: string | null;
+  selectedNodeIds?: string[];
   surface?: "research" | "briefing-curator";
   voice: CodexRealtimeVoice;
 };
@@ -340,6 +343,72 @@ const expandedResearchContextTool = {
   }
 } as const;
 
+const graphLayoutTool = {
+  type: "function",
+  name: "archicode_read_graph_layout",
+  description: "Directly read bounded canvas geometry from the current loaded graph. Use this for exact node positions, sizes, spacing, overlap, and collision checks instead of reading persisted graph files.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      flowId: { type: "string", description: "Flow to inspect. Defaults to the currently visible flow." },
+      subflowId: { type: ["string", "null"], description: "Detail-flow layer to inspect; null selects the root layer. Defaults to the currently visible layer." },
+      allLayers: { type: "boolean", description: "Return nodes from every layer. Cannot be combined with subflowId." },
+      nodeIds: { type: "array", maxItems: 250, items: { type: "string" }, description: "Optional exact node-id filter." },
+      includeIgnored: { type: "boolean" },
+      maxResults: { type: "integer", minimum: 1, maximum: 250 }
+    }
+  }
+} as const;
+
+const canvasControlTool = {
+  type: "function",
+  name: "archicode_control_canvas",
+  description: "Immediately perform a reversible canvas-only action when the user explicitly asks to select or focus nodes/groups, switch the visible flow/detail flow, pan, center, or zoom. This is not a graph edit and needs no review card. Do not call it merely because a graph item is mentioned or inspected.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["flowId", "viewport"],
+    properties: {
+      flowId: { type: "string", description: "Existing target flow id." },
+      subflowId: { type: ["string", "null"], description: "Existing detail-flow id, null for the root layer, or omit to infer it from the targets/current canvas." },
+      nodeIds: { type: "array", items: { type: "string" }, description: "Existing nodes to select or focus together." },
+      groupIds: { type: "array", items: { type: "string" }, description: "Existing groups whose visible member nodes should be selected or focused." },
+      selection: { type: "string", enum: ["replace", "clear", "preserve"] },
+      viewport: {
+        type: "object",
+        additionalProperties: false,
+        required: ["mode"],
+        properties: {
+          mode: { type: "string", enum: ["fit", "center", "pan", "zoom-to", "zoom-by", "preserve"] },
+          padding: { type: "number", minimum: 0, maximum: 1 },
+          maxZoom: { type: "number", minimum: 0.035, maximum: 1.35 },
+          x: { type: "number" },
+          y: { type: "number" },
+          zoom: { type: "number", minimum: 0.035, maximum: 1.35 },
+          dx: { type: "number" },
+          dy: { type: "number" },
+          factor: { type: "number", minimum: 0.1, maximum: 10 }
+        }
+      }
+    }
+  }
+} as const;
+
+const discoverRunTargetsTool = {
+  type: "function",
+  name: "archicode_project_discover_run_targets",
+  description: "Directly run the configured read-only target discovery command for a Run App profile and return exact device, emulator, simulator, or runtime target ids. Use this before launch when the profile requires a target and no exact target id is already known.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["profileId"],
+    properties: {
+      profileId: { type: "string", description: "Exact configured Run App profile id." }
+    }
+  }
+} as const;
+
 const guardedCommandTool = {
   type: "function",
   name: "archicode_run_guarded_command",
@@ -423,11 +492,16 @@ function realtimeSessionConfig(input: CodexRealtimeStartInput, prompt: string) {
         cancelResearchTaskTool,
         freshProjectContextTool,
         liveActivityTool,
+        expandedResearchContextTool,
+        graphLayoutTool,
+        canvasControlTool,
         currentChatHistoryTool,
         previousChatsTool,
         projectListFilesTool,
         projectSearchFilesTool,
         projectReadFileTool,
+        projectQueryCodeGraphTool,
+        discoverRunTargetsTool,
         guardedCommandTool,
         webResearchTool
       ];

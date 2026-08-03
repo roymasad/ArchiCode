@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createCodexRealtimeClientSecret } from "../src/main/codexRealtime";
 import { buildBriefingCuratorRealtimePrompt, buildResearchRealtimePrompt } from "../src/main/research/realtimePrompt";
-import { OpenAiRealtimeCall, OpenAiRealtimeEventBridge } from "../src/renderer/src/components/researchRealtime";
+import { OpenAiRealtimeCall, OpenAiRealtimeEventBridge, RealtimeInputLevelPublisher, realtimeInputLevelBand } from "../src/renderer/src/components/researchRealtime";
 import { deriveResearchChatContextPlanForModel } from "../src/shared/contextBudget";
 import { researchChatMessageSchema } from "../src/shared/schema";
 import { projectBriefingSchema, projectBriefingVoiceCommands } from "../src/shared/projectBriefing";
@@ -63,6 +63,9 @@ describe("OpenAI Realtime Research context", () => {
     expect(prompt).toContain("archicode_search_previous_chats");
     expect(prompt).toContain("archicode_run_guarded_command");
     expect(prompt).toContain("archicode_search_web");
+    expect(prompt).toContain("archicode_read_graph_layout");
+    expect(prompt).toContain("archicode_control_canvas immediately");
+    expect(prompt).toContain("archicode_project_discover_run_targets first");
     expect(prompt).toContain("Never tell the user these capabilities are unavailable");
   });
 
@@ -173,7 +176,7 @@ describe("OpenAI Realtime session tools", () => {
           tools?: Array<{
             name?: string;
             parameters?: {
-              properties?: { deliverable?: { enum?: string[] }; profileId?: unknown; serviceId?: unknown; targetId?: unknown };
+              properties?: { deliverable?: { enum?: string[] }; flowId?: unknown; profileId?: unknown; serviceId?: unknown; targetId?: unknown; viewport?: unknown };
               required?: string[];
             };
           }>;
@@ -194,11 +197,14 @@ describe("OpenAI Realtime session tools", () => {
         "archicode_cancel_research_task",
         "archicode_refresh_project_context",
         "archicode_get_live_activity",
+        "archicode_read_graph_layout",
+        "archicode_control_canvas",
         "archicode_read_chat_history",
         "archicode_search_previous_chats",
         "archicode_project_list_files",
         "archicode_project_search_files",
         "archicode_project_read_file",
+        "archicode_project_discover_run_targets",
         "archicode_run_guarded_command",
         "archicode_search_web"
       ]));
@@ -219,6 +225,12 @@ describe("OpenAI Realtime session tools", () => {
         expect(lifecycleTool?.parameters?.required).toEqual(["serviceId"]);
         expect(lifecycleTool?.parameters?.properties).toHaveProperty("serviceId");
       }
+      const canvasTool = body.session?.tools?.find((tool) => tool.name === "archicode_control_canvas");
+      expect(canvasTool?.parameters?.required).toEqual(["flowId", "viewport"]);
+      expect(canvasTool?.parameters?.properties).toHaveProperty("flowId");
+      expect(canvasTool?.parameters?.properties).toHaveProperty("viewport");
+      const discoverTargetsTool = body.session?.tools?.find((tool) => tool.name === "archicode_project_discover_run_targets");
+      expect(discoverTargetsTool?.parameters?.required).toEqual(["profileId"]);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -343,6 +355,30 @@ describe("OpenAI Realtime event bridge", () => {
       callId: "call-1",
       name: "archicode_refresh_project_context"
     });
+  });
+});
+
+describe("OpenAI Realtime input meter", () => {
+  it("maps input levels to the four visible meter bands", () => {
+    expect(realtimeInputLevelBand(Number.NaN)).toBe(0);
+    expect(realtimeInputLevelBand(0.039)).toBe(0);
+    expect(realtimeInputLevelBand(0.04)).toBe(1);
+    expect(realtimeInputLevelBand(0.12)).toBe(2);
+    expect(realtimeInputLevelBand(0.24)).toBe(3);
+    expect(realtimeInputLevelBand(0.42)).toBe(4);
+    expect(realtimeInputLevelBand(5)).toBe(4);
+  });
+
+  it("publishes only when the visible meter band changes", () => {
+    const publish = vi.fn();
+    const publisher = new RealtimeInputLevelPublisher(publish);
+
+    expect(publisher.publish(0.01)).toBe(true);
+    expect(publisher.publish(0.03)).toBe(false);
+    expect(publisher.publish(0.13)).toBe(true);
+    expect(publisher.publish(0.2)).toBe(false);
+    expect(publisher.publish(0)).toBe(true);
+    expect(publish.mock.calls.map(([level]) => level)).toEqual([0.01, 0.13, 0]);
   });
 });
 

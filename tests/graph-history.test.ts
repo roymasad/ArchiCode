@@ -111,4 +111,25 @@ describe("Git-backed graph history", () => {
     expect(second.versions).toHaveLength(1);
     expect(second.versions[0]?.commits).toHaveLength(6);
   });
+
+  it("does not page through source history when the branch has never committed graph metadata", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-graph-history-source-only-"));
+    await git(root, "init");
+    await git(root, "config", "user.email", "history-test@example.com");
+    await git(root, "config", "user.name", "History Test");
+    for (let index = 0; index < 25; index += 1) {
+      await writeFile(path.join(root, "source.txt"), `source ${index}\n`, "utf8");
+      await git(root, "add", "source.txt");
+      await git(root, "commit", "-m", `Source change ${index}`);
+    }
+
+    const page = await listGraphHistory(root, { limit: 20 });
+
+    expect(page).toEqual({
+      versions: [],
+      nextCursor: null,
+      hasMore: false,
+      newestVersionNumber: 0
+    });
+  });
 });

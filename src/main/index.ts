@@ -76,6 +76,7 @@ import {
   type CodeIdeSettings,
   type ProjectBundle,
   type ProjectSettings,
+  type ResearchCanvasAction,
   type ResearchChatSession,
   type Run,
   type SpeechSettings,
@@ -84,7 +85,7 @@ import {
 } from "../shared/schema";
 import { createSeedProject } from "../shared/fixtures";
 import { checkForAppUpdate } from "./updater";
-import { applyResearchGraphChangeSet, type CodebaseMappingProgress, cancelResearchChatMessage, mapExistingCodebase, prepareResearchChatForContextPlan, resyncExistingCodebase, respondToSubagentRun, resumeResearchGoalsForRunUpdate, sendResearchChatMessage, summarizeResearchChat, setGlobalResearchPersonalityResolver, setGlobalResearchVerbosityResolver } from "./research";
+import { applyResearchGraphChangeSet, type CodebaseMappingProgress, cancelResearchChatMessage, mapExistingCodebase, prepareResearchChatForContextPlan, resyncExistingCodebase, respondToSubagentRun, resumeResearchGoalsForRunUpdate, sendResearchChatMessage, summarizeResearchChat, setGlobalResearchPersonalityResolver, setGlobalResearchVerbosityResolver, validateResearchCanvasAction } from "./research";
 import { appendResearchChatTranscript, archiveResearchChat, createResearchChat, forkResearchChat, listResearchChats, renameResearchChat, updateResearchChatAutoApproval, setResearchStorageRoot } from "./research/chatStore";
 import {
   getExternalMcpHostStatus,
@@ -137,8 +138,10 @@ import {
 import { parseGlobalResearchPersonality, parseGlobalResearchVerbosity, researchPersonalityPrompt, type GlobalResearchPersonality, type GlobalResearchVerbosity } from "../shared/researchPersonality";
 import { createCodexRealtimeClientSecret, getCodexRealtimeStatus, type CodexRealtimeStartInput } from "./codexRealtime";
 import { buildCompactResearchContext, buildExpandedResearchContextToolResult, buildResearchChatHistoryToolResult, buildResearchPreviousChatsToolResult } from "./research/contextAssembly";
+import { buildResearchGraphLayoutToolResult, callResearchProjectFileTool } from "./research/inspectionTools";
 import { buildBriefingCuratorRealtimePrompt, buildResearchRealtimePrompt } from "./research/realtimePrompt";
 import { deriveResearchChatContextPlanForModel } from "../shared/contextBudget";
+import { resolveResearchLiveCanvasState } from "../shared/researchLiveCanvas";
 import { cancelRealtimeResearchTask, getRealtimeResearchTask, startRealtimeResearchTask, type RealtimeResearchTaskEvent, type StartRealtimeResearchTaskInput } from "./research/realtimeTasks";
 import { shutdownLocalProviderProcesses } from "./providers/localCli";
 import { projectStatePath, readJson, resolveProjectVisiblePath, safeFileName, sha256File, writeJson } from "./storage/persistence";
@@ -765,7 +768,16 @@ async function codexRealtimeResearchPrompt(input: CodexRealtimeStartInput): Prom
     sessionId: researchSessionId,
     contextPlan
   });
-  const compactContext = await buildCompactResearchContext(projectRoot, bundle, researchSession.scope);
+  const selectedNodeIds = [...new Set((input.selectedNodeIds ?? []).filter((nodeId) => typeof nodeId === "string" && nodeId.trim()))];
+  const compactContext = await buildCompactResearchContext(
+    projectRoot,
+    bundle,
+    researchSession.scope,
+    [],
+    new Set(),
+    new Set(),
+    selectedNodeIds
+  );
   if (input.surface === "briefing-curator") {
     const briefingId = input.briefing?.briefingId?.trim();
     if (!briefingId) throw new Error("Atlas needs a saved briefing before starting Live.");
@@ -785,6 +797,12 @@ async function codexRealtimeResearchPrompt(input: CodexRealtimeStartInput): Prom
   return buildResearchRealtimePrompt({
     compactContext,
     contextPlan,
+    currentCanvas: resolveResearchLiveCanvasState(
+      bundle,
+      input.activeFlowId,
+      input.activeSubflowId,
+      selectedNodeIds
+    ),
     personalityPrompt: researchPersonalityPrompt(personality),
     researchVerbosity: verbosity,
     session: researchSession
@@ -798,12 +816,18 @@ const codexRealtimeDirectProjectTools = new Set([
   "archicode_project_query_code_graph"
 ]);
 
+const CODEX_REALTIME_GRAPH_LAYOUT_TOOL = "archicode_read_graph_layout";
+const CODEX_REALTIME_DISCOVER_RUN_TARGETS_TOOL = "archicode_project_discover_run_targets";
+
 async function callCodexRealtimeReadTool(input: {
+  activeFlowId?: string | null;
+  activeSubflowId?: string | null;
   argumentsJson: string;
   model?: string;
   projectRoot: string;
   providerToolName: string;
   researchSessionId: string;
+  selectedNodeIds?: string[];
 }): Promise<string> {
   const contextPlan = deriveResearchChatContextPlanForModel(input.model);
   if (input.providerToolName === "archicode_read_chat_history") {
@@ -838,9 +862,31 @@ async function callCodexRealtimeReadTool(input: {
       new Set(),
       new Set(),
       [],
-      [],
+      input.selectedNodeIds ?? [],
       input.argumentsJson
     );
+  }
+  if (input.providerToolName === CODEX_REALTIME_GRAPH_LAYOUT_TOOL) {
+    const [bundle, session] = await Promise.all([
+      loadProject(input.projectRoot),
+      prepareResearchChatForContextPlan({
+        projectRoot: input.projectRoot,
+        sessionId: input.researchSessionId,
+        contextPlan
+      })
+    ]);
+    return buildResearchGraphLayoutToolResult(bundle, input.argumentsJson, {
+      activeFlowId: input.activeFlowId,
+      activeSubflowId: input.activeSubflowId,
+      sessionScope: session.scope
+    });
+  }
+  if (input.providerToolName === CODEX_REALTIME_DISCOVER_RUN_TARGETS_TOOL) {
+    const result = await callResearchProjectFileTool(input.projectRoot, {
+      providerToolName: input.providerToolName,
+      argumentsJson: input.argumentsJson
+    }, { sessionId: input.researchSessionId });
+    return result.resultText;
   }
   if (!codexRealtimeDirectProjectTools.has(input.providerToolName)) {
     throw new Error(`Realtime read tool ${input.providerToolName} is not allowed.`);
@@ -856,6 +902,25 @@ async function callCodexRealtimeReadTool(input: {
     argumentsJson: input.argumentsJson
   });
   return result.resultText;
+}
+
+async function validateCodexRealtimeCanvasAction(input: {
+  activeFlowId?: string | null;
+  activeSubflowId?: string | null;
+  argumentsJson: string;
+  projectRoot: string;
+}): Promise<ResearchCanvasAction> {
+  let action: unknown;
+  try {
+    action = JSON.parse(input.argumentsJson || "{}");
+  } catch {
+    throw new Error("Canvas control arguments must be valid JSON.");
+  }
+  const bundle = await loadProject(input.projectRoot);
+  return validateResearchCanvasAction(bundle, action, {
+    activeFlowId: input.activeFlowId,
+    activeSubflowId: input.activeSubflowId
+  });
 }
 
 async function rememberCodexRealtimeSecrets(
@@ -3004,12 +3069,21 @@ function registerIpc(): void {
     return prompt;
   });
   ipcMain.handle("archicode:call-codex-realtime-read-tool", (_event, input: {
+    activeFlowId?: string | null;
+    activeSubflowId?: string | null;
     argumentsJson: string;
     model?: string;
     projectRoot: string;
     providerToolName: string;
     researchSessionId: string;
+    selectedNodeIds?: string[];
   }) => callCodexRealtimeReadTool(input));
+  ipcMain.handle("archicode:validate-codex-realtime-canvas-action", (_event, input: {
+    activeFlowId?: string | null;
+    activeSubflowId?: string | null;
+    argumentsJson: string;
+    projectRoot: string;
+  }) => validateCodexRealtimeCanvasAction(input));
   ipcMain.handle("archicode:start-realtime-research-task", (_event, input: StartRealtimeResearchTaskInput) =>
     startRealtimeResearchTask(input, {
       onEvent: publishRealtimeResearchTask,

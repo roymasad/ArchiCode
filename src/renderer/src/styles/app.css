@@ -15528,7 +15528,10 @@ button.activity-maintenance-indicator {
   height: 14px;
 }
 
-.research-live-meter > span.is-active {
+.research-live-meter[data-active-bars="1"] > span:nth-child(-n + 1),
+.research-live-meter[data-active-bars="2"] > span:nth-child(-n + 2),
+.research-live-meter[data-active-bars="3"] > span:nth-child(-n + 3),
+.research-live-meter[data-active-bars="4"] > span:nth-child(-n + 4) {
   background: var(--success);
 }
 

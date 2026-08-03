@@ -137,4 +137,30 @@ describe("renderer presentation history", () => {
     expect(state.graphHistory.map((version) => version.versionNumber)).toEqual([2, 1]);
     expect(state.graphHistoryHasMore).toBe(false);
   });
+
+  it("does not start a duplicate graph-history refresh while one is loading", async () => {
+    const listGraphHistory = vi.fn();
+    vi.stubGlobal("window", { archicode: { listGraphHistory } });
+    let state = {
+      rootPath: "/tmp/history-loading",
+      graphHistory: [],
+      graphHistoryOpen: false,
+      graphHistoryCursor: null,
+      graphHistoryHasMore: false,
+      graphHistoryLoading: true,
+      error: null
+    } as unknown as ArchicodeState;
+    const set: StoreSet = (partial) => {
+      const statePatch = typeof partial === "function" ? partial(state) : partial;
+      state = { ...state, ...statePatch };
+    };
+    const get: StoreGet = () => state;
+    Object.assign(state, createHistorySlice(set, get));
+
+    state.toggleGraphHistory();
+    await state.refreshGraphHistory();
+
+    expect(state.graphHistoryOpen).toBe(true);
+    expect(listGraphHistory).not.toHaveBeenCalled();
+  });
 });

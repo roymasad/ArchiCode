@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, codebaseArchitectureTaskPrompt, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, extractionTaskPrompt, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
 import { buildAnthropicCompatibleBody, buildAnthropicResearchBody } from "../src/main/providers/anthropic";
-import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, antigravityStructuredResult, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
+import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, antigravityStructuredResult, antigravityTransportPrompt, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, recoverAntigravityTranscriptResponse, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
 import { buildOpenAICompatibleBody, buildOpenAIResearchChatCompletionsBody, buildOpenAIResponsesBody, buildOpenAIResearchResponsesBody } from "../src/main/providers/openai";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, defaultSubagentModelPolicies } from "../src/shared/schema";
@@ -31,6 +31,7 @@ function streamingChatCompletionResponse(text: string): Response {
 describe("provider health checks", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("advertises Mermaid rendering to the research agent", () => {
@@ -423,6 +424,128 @@ describe("provider health checks", () => {
     });
 
     expect(JSON.parse(antigravityStructuredResult(stdout, schema))).toEqual(corrected);
+  });
+
+  it("recovers a correlated completed Antigravity response without selecting another conversation", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-antigravity-recovery-"));
+    const correlationId = "transport-correlation-test";
+    const startedAtMs = Date.now();
+    const correlatedLogs = path.join(root, "conversation-correlated", ".system_generated", "logs");
+    const unrelatedLogs = path.join(root, "conversation-unrelated", ".system_generated", "logs");
+    await mkdir(correlatedLogs, { recursive: true });
+    await mkdir(unrelatedLogs, { recursive: true });
+    const recoveredEnvelope = JSON.stringify({
+      archicodeResearchTurn: {
+        answer: "Recovered from Antigravity's completed transcript.",
+        toolCalls: []
+      }
+    });
+    await writeFile(path.join(correlatedLogs, "transcript_full.jsonl"), [
+      JSON.stringify({ source: "USER_EXPLICIT", status: "DONE", content: antigravityTransportPrompt("Prompt", correlationId) }),
+      JSON.stringify({ source: "MODEL", status: "DONE", content: recoveredEnvelope })
+    ].join("\n"), "utf8");
+    await writeFile(path.join(unrelatedLogs, "transcript_full.jsonl"), [
+      JSON.stringify({ source: "USER_EXPLICIT", status: "DONE", content: "Different request" }),
+      JSON.stringify({ source: "MODEL", status: "DONE", content: "Wrong response" })
+    ].join("\n"), "utf8");
+
+    await expect(recoverAntigravityTranscriptResponse({
+      correlationId,
+      startedAtMs,
+      brainDirectory: root
+    })).resolves.toBe(recoveredEnvelope);
+  });
+
+  it("uses a completed Antigravity transcript when print mode exits successfully with empty stdout", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-antigravity-empty-stdout-recovery-"));
+    const brainDirectory = path.join(root, "brain");
+    const commandPath = path.join(root, "fake-antigravity-recovery.cjs");
+    await writeFile(commandPath, `#!/usr/bin/env node
+const fs = require("fs");
+const path = require("path");
+const args = process.argv.slice(2);
+const prompt = args[args.indexOf("--print") + 1] || "";
+const correlation = prompt.match(/ARCHICODE_TRANSPORT_CORRELATION_ID=([^\\s]+)/)?.[1];
+if (!correlation) process.exit(2);
+const logs = path.join(${JSON.stringify(brainDirectory)}, correlation, ".system_generated", "logs");
+fs.mkdirSync(logs, { recursive: true });
+const response = JSON.stringify({ archicodeResearchTurn: {
+  answer: "Recovered answer and tool call from the Antigravity transcript.",
+  toolCalls: [{ id: "memory-1", providerToolName: "archicode_update_memory", arguments: {} }]
+} });
+fs.writeFileSync(path.join(logs, "transcript_full.jsonl"), [
+  JSON.stringify({ source: "USER_EXPLICIT", status: "DONE", content: prompt }),
+  JSON.stringify({ source: "MODEL", status: "DONE", content: response })
+].join("\\n"));
+process.exit(0);
+`, "utf8");
+    await chmod(commandPath, 0o755);
+    vi.stubEnv("ARCHICODE_ANTIGRAVITY_BRAIN_DIR", brainDirectory);
+    const provider = {
+      ...createSeedProject(root).project.settings.providers.find((item) => item.kind === "codex-local")!,
+      id: "antigravity-recovery",
+      kind: "antigravity-local" as const,
+      label: "Antigravity recovery",
+      localCommand: commandPath
+    };
+    const toolCalls: string[] = [];
+
+    await expect(callResearchProvider(provider, "Prepare the update", {
+      projectRoot: root,
+      webSearchEnabled: false,
+      scopeContext: "{}",
+      messages: [],
+      mcpTools: [{
+        providerToolName: "archicode_update_memory",
+        serverId: "archicode-memory",
+        serverLabel: "Memory",
+        toolName: "update_memory"
+      }],
+      callMcpTool: async ({ providerToolName }) => {
+        toolCalls.push(providerToolName);
+        return "Memory updated.";
+      },
+      isTerminalTool: (providerToolName) => providerToolName === "archicode_update_memory"
+    })).resolves.toBe("Recovered answer and tool call from the Antigravity transcript.");
+
+    expect(toolCalls).toEqual(["archicode_update_memory"]);
+  });
+
+  it("retries Antigravity once when empty stdout has no recoverable transcript", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-antigravity-empty-stdout-retry-"));
+    const brainDirectory = path.join(root, "brain");
+    const commandPath = path.join(root, "fake-antigravity-retry.cjs");
+    const countPath = path.join(root, "count.txt");
+    await writeFile(commandPath, `#!/usr/bin/env node
+const fs = require("fs");
+let count = 0;
+try { count = Number(fs.readFileSync(${JSON.stringify(countPath)}, "utf8")) || 0; } catch {}
+count += 1;
+fs.writeFileSync(${JSON.stringify(countPath)}, String(count));
+if (count === 1) process.exit(0);
+process.stdout.write("Recovered after a fresh Antigravity retry.\\n");
+`, "utf8");
+    await chmod(commandPath, 0o755);
+    vi.stubEnv("ARCHICODE_ANTIGRAVITY_BRAIN_DIR", brainDirectory);
+    const provider = {
+      ...createSeedProject(root).project.settings.providers.find((item) => item.kind === "codex-local")!,
+      id: "antigravity-retry",
+      kind: "antigravity-local" as const,
+      label: "Antigravity retry",
+      localCommand: commandPath
+    };
+    const diagnostics: Array<{ rounds: number; rerolls: number; transientRetries: number }> = [];
+
+    await expect(callResearchProvider(provider, "Try again if transport is empty", {
+      projectRoot: root,
+      webSearchEnabled: false,
+      scopeContext: "{}",
+      messages: [],
+      onTurnDiagnostics: (entry) => diagnostics.push(entry)
+    })).resolves.toBe("Recovered after a fresh Antigravity retry.");
+
+    expect(await readFile(countPath, "utf8")).toBe("2");
+    expect(diagnostics).toEqual([{ rounds: 1, rerolls: 0, transientRetries: 1 }]);
   });
 
   it("parses Grok Build models and streaming events and maps phase access", () => {

@@ -179,10 +179,27 @@ async function countStoredGraphVersions(projectRoot: string): Promise<number | n
   return result.stdout.split(/\r?\n/).filter(Boolean).length;
 }
 
+async function branchHasCommittedGraphMetadata(projectRoot: string): Promise<boolean | null> {
+  const result = await runGit(projectRoot, [
+    "log",
+    "--first-parent",
+    "-n",
+    "1",
+    "--format=%H",
+    "--",
+    ".archicode/project.json"
+  ]);
+  if (!result.ok) return null;
+  return Boolean(result.stdout.trim());
+}
+
 export async function listGraphHistory(projectRoot: string, options: GraphHistoryPageOptions = {}): Promise<GraphHistoryPage> {
   const limit = Math.max(1, Math.min(MAX_GRAPH_HISTORY_PAGE_SIZE, Math.floor(options.limit ?? DEFAULT_GRAPH_HISTORY_PAGE_SIZE)));
   const format = "%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e";
   const cursor = options.cursor?.trim() || null;
+  if (!cursor && await branchHasCommittedGraphMetadata(projectRoot) === false) {
+    return { versions: [], nextCursor: null, hasMore: false, newestVersionNumber: 0 };
+  }
   const revisionArgs = cursor ? ["--skip=1", cursor] : [];
   const log = await runGit(projectRoot, ["log", "--first-parent", `--max-count=${limit + 1}`, `--format=${format}`, ...revisionArgs]);
   if (!log.ok) return { versions: [], nextCursor: null, hasMore: false, newestVersionNumber: null };

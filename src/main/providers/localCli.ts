@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createHash } from "node:crypto";
-import { constants, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, readdirSync, statSync, watch, type Dirent, type FSWatcher } from "node:fs";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -752,6 +752,117 @@ export function antigravityStructuredResult(stdout: string, schema?: Record<stri
   return trimmed;
 }
 
+const ANTIGRAVITY_TRANSCRIPT_RECOVERY_LOOKBACK_MS = 5_000;
+const ANTIGRAVITY_TRANSCRIPT_RECOVERY_LIMIT = 32;
+
+export function antigravityTransportPrompt(prompt: string, correlationId: string): string {
+  return [
+    `ARCHICODE_TRANSPORT_CORRELATION_ID=${correlationId}`,
+    "The correlation ID above is transport metadata. Ignore it when reasoning and do not include it in your answer.",
+    "",
+    prompt
+  ].join("\n");
+}
+
+export function antigravityBrainDirectory(): string {
+  const override = process.env.ARCHICODE_ANTIGRAVITY_BRAIN_DIR?.trim();
+  return override
+    ? path.resolve(override)
+    : path.join(homedir(), ".gemini", "antigravity-cli", "brain");
+}
+
+type AntigravityTranscriptRecord = {
+  source?: unknown;
+  status?: unknown;
+  content?: unknown;
+};
+
+async function recentAntigravityTranscriptPaths(brainDirectory: string, startedAtMs: number): Promise<string[]> {
+  let conversations: Dirent[];
+  try {
+    conversations = await readdir(brainDirectory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const recent: Array<{ path: string; mtimeMs: number }> = [];
+  for (const conversation of conversations) {
+    if (!conversation.isDirectory()) continue;
+    const logDirectory = path.join(brainDirectory, conversation.name, ".system_generated", "logs");
+    for (const filename of ["transcript_full.jsonl", "transcript.jsonl"]) {
+      const transcriptPath = path.join(logDirectory, filename);
+      try {
+        const transcriptStat = await stat(transcriptPath);
+        if (transcriptStat.mtimeMs + ANTIGRAVITY_TRANSCRIPT_RECOVERY_LOOKBACK_MS < startedAtMs) continue;
+        recent.push({ path: transcriptPath, mtimeMs: transcriptStat.mtimeMs });
+        break;
+      } catch {
+        // Try the compact transcript when the full transcript is unavailable.
+      }
+    }
+  }
+
+  return recent
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)
+    .slice(0, ANTIGRAVITY_TRANSCRIPT_RECOVERY_LIMIT)
+    .map((entry) => entry.path);
+}
+
+export async function recoverAntigravityTranscriptResponse(input: {
+  correlationId: string;
+  startedAtMs: number;
+  brainDirectory?: string;
+}): Promise<string | null> {
+  const transcriptPaths = await recentAntigravityTranscriptPaths(
+    input.brainDirectory ?? antigravityBrainDirectory(),
+    input.startedAtMs
+  );
+  const matches: string[] = [];
+
+  for (const transcriptPath of transcriptPaths) {
+    let transcript: string;
+    try {
+      transcript = await readFile(transcriptPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    let correlated = false;
+    let completedResponse = "";
+    for (const line of transcript.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let record: AntigravityTranscriptRecord;
+      try {
+        record = JSON.parse(line) as AntigravityTranscriptRecord;
+      } catch {
+        continue;
+      }
+      if (typeof record.content === "string" && record.content.includes(input.correlationId)) {
+        correlated = true;
+      }
+      if (
+        record.source === "MODEL" &&
+        (record.status === undefined || record.status === "DONE") &&
+        typeof record.content === "string" &&
+        record.content.trim()
+      ) {
+        completedResponse = record.content.trim();
+      }
+    }
+    if (correlated && completedResponse) matches.push(completedResponse);
+  }
+
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function antigravityEmptyStdoutError(stderr: string): Error {
+  const diagnostic = stderr.trim().slice(-4_000);
+  return new Error([
+    "Antigravity local research transport returned empty stdout after exit code 0.",
+    diagnostic ? `CLI diagnostics:\n${diagnostic}` : "No CLI diagnostics were emitted."
+  ].join("\n"));
+}
+
 function antigravityAttachmentReferences(options: Pick<ProviderCallOptions, "imageAttachments" | "textAttachments">): string {
   const paths = [...new Set([
     ...(options.imageAttachments ?? []).map((attachment) => attachment.path.trim()),
@@ -809,8 +920,11 @@ export async function callAntigravityLocalResearch(provider: Provider, userMessa
     async (prompt, onToken) => {
       const command = localCliCommand(provider);
       const attachmentReferences = antigravityAttachmentReferences(options);
-      const finalPrompt = attachmentReferences ? `${prompt}\n\n${attachmentReferences}` : prompt;
+      const correlationId = randomUUID();
+      const uncorrelatedPrompt = attachmentReferences ? `${prompt}\n\n${attachmentReferences}` : prompt;
+      const finalPrompt = antigravityTransportPrompt(uncorrelatedPrompt, correlationId);
       const args = buildAntigravityLocalArgs(provider, options.phase ?? "brainstorming", finalPrompt);
+      const startedAtMs = Date.now();
       const processResult = await runLocalProcess(command, args, "", options.projectRoot, onToken
         ? (event) => {
             if (event.stream === "stdout") onToken(event.text, "answer");
@@ -819,7 +933,11 @@ export async function callAntigravityLocalResearch(provider: Provider, userMessa
       if (processResult.exitCode !== 0) {
         throw new Error(`Antigravity local research provider failed with exit code ${processResult.exitCode}.\n${processResult.stderr || processResult.stdout}`);
       }
-      return processResult.stdout.trim() || "Antigravity local research provider returned no content.";
+      const stdout = processResult.stdout.trim();
+      if (stdout) return stdout;
+      const recovered = await recoverAntigravityTranscriptResponse({ correlationId, startedAtMs });
+      if (recovered) return recovered;
+      throw antigravityEmptyStdoutError(processResult.stderr);
     }
   );
   emitUnavailableUsage(provider, policy, options.onUsage);

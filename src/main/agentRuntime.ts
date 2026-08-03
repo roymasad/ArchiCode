@@ -81,7 +81,7 @@ export type AgentLoopOptions<RawTurn = unknown> = {
 const TRANSIENT_AGENT_ERROR_PATTERNS = [
   "terminated", "fetch failed", "socket hang up", "headers timeout", "body timeout",
   "econnreset", "etimedout", "eai_again", "enotfound", "econnrefused", "network timeout",
-  "und_err"
+  "und_err", "empty stdout"
 ];
 
 export function isTransientAgentTransportError(error: unknown): boolean {
