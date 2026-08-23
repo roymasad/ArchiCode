@@ -13,6 +13,7 @@ import { readImportResumeCandidate } from "../src/main/importer/importCheckpoint
 import { computeImportEvidenceBudget, fitImportEvidenceToBudget, hierarchyTitleCollisions, parseArchitectureResponse, requestCompiledLensRepairs, requestDerivedEdgeLabels, requestHierarchicalAnnotations, requestImportAnnotations } from "../src/main/importer/mapper";
 import { prepareModuleGraphForEmission } from "../src/main/importer/emit";
 import {
+  ARCHICODE_CANONICAL_IMPORT_OUTPUT_SCHEMA,
   ARCHICODE_HIERARCHY_OUTPUT_SCHEMA,
   ARCHICODE_IMPORT_OUTPUT_SCHEMA,
   ARCHICODE_LENS_OUTPUT_SCHEMA,
@@ -72,6 +73,15 @@ describe("native importer output contracts", () => {
       "component"
     ]));
     expect(lensPlan.additionalProperties).toBe(false);
+  });
+
+  it("bounds Antigravity's canonical hierarchy independently from perspective lenses", () => {
+    const importRoot = (ARCHICODE_CANONICAL_IMPORT_OUTPUT_SCHEMA.properties as Record<string, any>).archicodeImport;
+    expect(importRoot.required).toEqual(["analysis", "projectNode", "architecture", "edgeLabels", "summary"]);
+    expect(importRoot.properties).not.toHaveProperty("lenses");
+    expect(importRoot.properties).not.toHaveProperty("omittedLenses");
+    expect(importRoot.properties.architecture).toMatchObject({ minItems: 2, maxItems: 16 });
+    expect(importRoot.properties.architecture.items.properties.members.maxItems).toBe(10);
   });
 
   it("uses focused native contracts for hierarchy and lens correction stages", () => {
@@ -167,7 +177,7 @@ describe("model-aware import evidence budgeting", () => {
     expect(first.diagnostics.priorityItems.core.selected).toBeLessThan(first.diagnostics.priorityItems.core.total);
   });
 
-  it("reports deterministic evidence trimming for Antigravity's local prompt transport", () => {
+  it("uses Antigravity model context without a provider-specific evidence ceiling", () => {
     const evidence = {
       files: Array.from({ length: 400 }, (_, index) => ({
         p: `src/domain-${index}/feature-${index}.ts`,
@@ -186,11 +196,11 @@ describe("model-aware import evidence budgeting", () => {
 
     expect(result.diagnostics).toMatchObject({
       contextWindowTokens: 1_000_000,
-      transportEvidenceCharacterBudget: 160_000,
-      evidenceCharacterBudget: 160_000,
-      constrained: true
+      evidenceCharacterBudget: 2_435_400,
+      constrained: false
     });
-    expect(result.json.length).toBeLessThanOrEqual(160_000);
+    expect(result.json.length).toBeGreaterThan(160_000);
+    expect(result.json.length).toBeLessThanOrEqual(2_435_400);
   });
 
   it("removes supplemental evidence before architectural core and grounding evidence", () => {
@@ -775,6 +785,60 @@ describe("LLM-organized architecture transform", () => {
 });
 
 describe("organize mode end-to-end with a mock provider", () => {
+  it("keeps full Antigravity evidence while generating bounded structured stages", async () => {
+    const inputs = await flatAppInputs();
+    const moduleGraph = buildModuleGraph({
+      ...inputs,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      semanticLinks: []
+    });
+    const healthy = flatArchitectureEnvelope();
+    const prompts: string[] = [];
+    const schemas: Array<Record<string, any>> = [];
+
+    const result = await requestImportAnnotations({
+      projectRoot: FLAT_APP,
+      ...inputs,
+      moduleGraph,
+      levels: "2",
+      detail: "balanced",
+      granularity: "module",
+      codebaseHints: [],
+      provider: {
+        id: "antigravity",
+        kind: "antigravity-local",
+        model: "gemini-3.7-flash-medium",
+        contextWindowTokens: 1_000_000,
+        contextWindowSource: "known-model",
+        effectiveMaxOutputTokens: 48_000
+      },
+      callProvider: async (prompt, options) => {
+        prompts.push(prompt);
+        schemas.push(options?.structuredOutputSchema as Record<string, any>);
+        if (prompts.length === 1) {
+          const { lenses: _lenses, ...canonical } = healthy.archicodeImport;
+          return JSON.stringify({ archicodeImport: canonical });
+        }
+        const requested = prompt.match(/Requested lens ids: ([^.]+)\./)?.[1]?.split(", ") ?? [];
+        return JSON.stringify({
+          archicodeImport: {
+            lenses: healthy.archicodeImport.lenses.filter((lens) => requested.includes(lens.id)),
+            omittedLenses: []
+          }
+        });
+      }
+    });
+
+    const canonicalRoot = schemas[0].properties.archicodeImport;
+    expect(canonicalRoot.properties).not.toHaveProperty("lenses");
+    expect(prompts[0]).toContain("Do not return lenses or omittedLenses");
+    expect(schemas.slice(1).every((schema) => schema.properties.archicodeImport.properties.lenses.maxItems === 1)).toBe(true);
+    expect(result.lensPlans?.map((lens) => lens.id)).toEqual(["functional", "user-journey", "runtime", "code"]);
+    expect(result.diagnostics?.stageAttempts?.lenses).toEqual({ functional: 1, "user-journey": 1, runtime: 1, code: 1 });
+  });
+
   it("does not spend canonical hierarchy retries on invalid perspective lenses", async () => {
     const inputs = await flatAppInputs();
     const moduleGraph = buildModuleGraph({
@@ -1094,6 +1158,25 @@ describe("organize mode end-to-end with a mock provider", () => {
     expect(parsed.spec?.architecture[0].members).toHaveLength(137);
     expect(parsed.spec?.architecture[0].members.at(-1)).toBe("File136.c");
     expect(parsed.diagnostics.invalidOptionalFieldsIgnored).toBe(0);
+  });
+
+  it("recovers complete canonical nodes when Antigravity cuts off the final JSON node", () => {
+    const envelope = flatArchitectureEnvelope();
+    envelope.archicodeImport.architecture.push({
+      id: "unfinished-audio",
+      parentId: null,
+      title: "Audio Runtime",
+      type: "system",
+      description: "This final node is deliberately truncated by the provider.",
+      members: ["src/audio/"]
+    });
+    const raw = JSON.stringify(envelope);
+    const cutoff = raw.indexOf("deliberately truncated") + "deliberately".length;
+    const parsed = parseArchitectureResponse(raw.slice(0, cutoff));
+
+    expect(parsed.spec).not.toBeNull();
+    expect(parsed.spec?.architecture.map((node) => node.id)).toEqual(["frontend", "scene-engine"]);
+    expect(parsed.diagnostics.architectureNodesDropped).toBe(0);
   });
 
   it("rejects plumbing-shaped lenses with technology-neutral semantic gates", () => {

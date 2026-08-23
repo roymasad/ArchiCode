@@ -791,6 +791,20 @@ describe("renderer UI system", () => {
     expect(css).toContain(".project-menu-button");
   });
 
+  it("offers recovery when a known project's local metadata was removed", () => {
+    const store = readStoreSource();
+    const preload = readFileSync(resolve(repoRoot, "src/preload/index.ts"), "utf8");
+    const main = readFileSync(resolve(repoRoot, "src/main/index.ts"), "utf8");
+
+    expect(main).toContain("recoverKnownProjectWithMissingMetadata");
+    expect(main).toContain('buttons: ["Re-import as New", "Forget Project", "Cancel"]');
+    expect(main).toContain("removeProjectStateAndForget(normalizedRoot)");
+    expect(main).toContain("Your source code will not be deleted or overwritten");
+    expect(preload).toContain("Promise<OpenProjectFolderResult | null>");
+    expect(store).toContain("if (!result)");
+    expect(store).toContain("recentProjects: await window.archicode.listRecentProjects()");
+  });
+
   it("copies the project path through the Electron clipboard bridge", () => {
     const sidebar = readFileSync(resolve(repoRoot, "src/renderer/src/components/ProjectSidebar.tsx"), "utf8");
     const preload = readFileSync(resolve(repoRoot, "src/preload/index.ts"), "utf8");

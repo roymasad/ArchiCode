@@ -393,7 +393,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       if (architectureValidation?.evidenceBudget?.constrained) {
         const evidence = architectureValidation.evidenceBudget;
         degraded.push(
-          `The selected ${evidence.transportEvidenceCharacterBudget ? "provider transport" : "model context"} limited architecture generation to `
+          "The selected model context limited architecture generation to "
           + `${evidence.selectedEvidenceCharacters.toLocaleString()} of ${evidence.fullEvidenceCharacters.toLocaleString()} repository-evidence characters `
           + `(retained evidence items: architectural core ${Math.round(evidence.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidence.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidence.priorityCoverage.supplemental * 100)}%).`
         );
@@ -559,7 +559,7 @@ export async function runCodebaseImport(input: CodebaseImportInput): Promise<Cod
       const repairEvidence = repaired.diagnostics.evidenceBudget;
       if (repairEvidence?.constrained && !architectureValidation?.evidenceBudget?.constrained) {
         degraded.push(
-          `The selected ${repairEvidence.transportEvidenceCharacterBudget ? "provider transport" : "model context"} limited the compiled-lens correction to `
+          "The selected model context limited the compiled-lens correction to "
           + `${repairEvidence.selectedEvidenceCharacters.toLocaleString()} of ${repairEvidence.fullEvidenceCharacters.toLocaleString()} repository-evidence characters `
           + `(retained evidence items: architectural core ${Math.round(repairEvidence.priorityCoverage.core * 100)}%, grounding detail ${Math.round(repairEvidence.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(repairEvidence.priorityCoverage.supplemental * 100)}%).`
         );

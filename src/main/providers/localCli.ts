@@ -688,7 +688,12 @@ export function buildAntigravityLocalArgs(
   if (structuredOutputSchema) {
     args.push("--output-format", "json", "--json-schema", JSON.stringify(structuredOutputSchema));
   }
-  const model = resolvePhaseModelPolicy(provider, phase).modelOverride?.trim() || provider.model?.trim();
+  const configuredModel = resolvePhaseModelPolicy(provider, phase).modelOverride?.trim() || provider.model?.trim();
+  // agy 1.1.18 changed `agy models` from one display name per line to
+  // `<model-id>\t<display-name>`. Older ArchiCode builds persisted the whole
+  // row, so normalize here as well as in catalog parsing to keep those saved
+  // selections callable after upgrading.
+  const model = configuredModel?.split("\t", 1)[0]?.trim();
   if (model) args.push("--model", model);
   if (provider.localProfile?.trim()) args.push("--agent", provider.localProfile.trim());
   if (provider.localSandbox !== "danger-full-access") args.push("--sandbox");
@@ -714,12 +719,18 @@ export function antigravityStructuredResult(stdout: string, schema?: Record<stri
     return requiredRootKeys.length && requiredRootKeys.every((key) => key in record) ? record : null;
   };
   const structuredCandidate = (value: unknown): string | null => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const candidate = structuredCandidate(item);
+        if (candidate) return candidate;
+      }
+      return null;
+    }
     if (typeof value === "string") {
       const candidate = value.trim();
       if (!candidate) return null;
       try {
-        const envelope = requiredEnvelope(JSON.parse(candidate));
-        return envelope ? JSON.stringify(envelope) : null;
+        return structuredCandidate(JSON.parse(candidate));
       } catch {
         return null;
       }
@@ -750,6 +761,89 @@ export function antigravityStructuredResult(stdout: string, schema?: Record<stri
     if ("json_schema" in record) return "";
   }
   return trimmed;
+}
+
+function antigravityStructuredEnvelope(
+  value: unknown,
+  schema: Record<string, unknown>
+): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const requiredRootKeys = Array.isArray(schema.required)
+    ? schema.required.filter((key): key is string => typeof key === "string")
+    : [];
+  if (!requiredRootKeys.length) return value as Record<string, unknown>;
+  const record = value as Record<string, unknown>;
+  return requiredRootKeys.every((key) => key in record) ? record : null;
+}
+
+function antigravityValidatedStructuredResult(
+  content: string,
+  schema: Record<string, unknown>
+): string | null {
+  const candidate = antigravityStructuredResult(content, schema);
+  try {
+    const envelope = antigravityStructuredEnvelope(JSON.parse(candidate), schema);
+    return envelope ? JSON.stringify(envelope) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function antigravityConversationId(stdout: string): string | null {
+  try {
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    const value = typeof parsed.conversation_id === "string"
+      ? parsed.conversation_id
+      : typeof parsed.conversationId === "string"
+        ? parsed.conversationId
+        : "";
+    const conversationId = value.trim();
+    return /^[A-Za-z0-9_-]{1,128}$/.test(conversationId) ? conversationId : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function recoverAntigravityStructuredTranscript(input: {
+  conversationId: string;
+  schema: Record<string, unknown>;
+  brainDirectory?: string;
+}): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(input.conversationId)) return null;
+  const logDirectory = path.join(
+    input.brainDirectory ?? antigravityBrainDirectory(),
+    input.conversationId,
+    ".system_generated",
+    "logs"
+  );
+  for (const filename of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    let transcript: string;
+    try {
+      transcript = await readFile(path.join(logDirectory, filename), "utf8");
+    } catch {
+      continue;
+    }
+
+    let recovered: string | null = null;
+    for (const line of transcript.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let record: AntigravityTranscriptRecord;
+      try {
+        record = JSON.parse(line) as AntigravityTranscriptRecord;
+      } catch {
+        continue;
+      }
+      if (
+        record.source !== "MODEL" ||
+        (record.status !== undefined && record.status !== "DONE") ||
+        typeof record.content !== "string"
+      ) continue;
+      const candidate = antigravityValidatedStructuredResult(record.content, input.schema);
+      if (candidate) recovered = candidate;
+    }
+    if (recovered) return recovered;
+  }
+  return null;
 }
 
 const ANTIGRAVITY_TRANSCRIPT_RECOVERY_LOOKBACK_MS = 5_000;
@@ -906,8 +1000,18 @@ export async function callAntigravityLocal(provider: Provider, contextText: stri
     throw new Error(`Antigravity local provider failed with exit code ${result.exitCode}.\n${result.stderr || result.stdout}`);
   }
   emitUnavailableUsage(provider, policy, options.onUsage);
-  return antigravityStructuredResult(result.stdout, options.structuredOutputSchema)
-    || "Antigravity local provider returned no content.";
+  const structuredResult = antigravityStructuredResult(result.stdout, options.structuredOutputSchema);
+  if (options.structuredOutputSchema && !antigravityValidatedStructuredResult(structuredResult, options.structuredOutputSchema)) {
+    const conversationId = antigravityConversationId(result.stdout);
+    if (conversationId) {
+      const recovered = await recoverAntigravityStructuredTranscript({
+        conversationId,
+        schema: options.structuredOutputSchema
+      });
+      if (recovered) return recovered;
+    }
+  }
+  return structuredResult || "Antigravity local provider returned no content.";
 }
 
 export async function callAntigravityLocalResearch(provider: Provider, userMessage: string, options: ResearchProviderOptions, policy: PhaseModelPolicy): Promise<string> {
@@ -2708,11 +2812,18 @@ export async function checkOpenCodeLocal(provider: Provider, checkedAt: string):
 
 export function parseAntigravityModels(output: string): string[] {
   const ansi = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-  return [...new Set(output
+  const lines = output
     .replace(ansi, "")
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && line.length <= 200 && !/^[IEWF]\d{4}\s/.test(line)))]
+    .filter((line) => line.length > 0 && line.length <= 200 && !/^[IEWF]\d{4}\s/.test(line));
+  const tabularRows = lines.filter((line) => line.includes("\t"));
+  const catalogRows = tabularRows.length
+    ? tabularRows
+    : lines.filter((line) => !/^(?:fetching|available)\s+(?:available\s+)?models?\b/i.test(line));
+  return [...new Set(catalogRows
+    .map((line) => line.split("\t", 1)[0]?.trim() ?? "")
+    .filter(Boolean))]
     .sort((a, b) => a.localeCompare(b));
 }
 

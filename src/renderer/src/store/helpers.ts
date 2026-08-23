@@ -661,6 +661,18 @@ export async function reloadProjectStateAfterBranchChange(rootPath: string, gitL
   const result = window.archicode.openRecentProject
     ? await window.archicode.openRecentProject(rootPath)
     : { bundle: await window.archicode.loadProject(rootPath), initializedMetadata: false };
+  if (!result) {
+    return {
+      ...projectScopedResetState(),
+      rootPath: "",
+      bundle: null,
+      recentProjects: await window.archicode.listRecentProjects(),
+      activeFlowId: null,
+      projectReloadNonce,
+      loading: false,
+      error: null
+    };
+  }
   const { bundle } = result;
   const graphLocation = readStoredGraphLocation(bundle.rootPath, bundle);
   const recentProjects = await window.archicode.listRecentProjects();

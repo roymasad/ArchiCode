@@ -185,6 +185,18 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       // initial import gets the same freshly detected stack markers as its
       // first open, rather than rebuilding the dialog with an empty hint list.
       const restoredProject = await window.archicode.openRecentProject(rootPath);
+      if (!restoredProject) {
+        set({
+          ...projectScopedResetState(),
+          rootPath: "",
+          bundle: null,
+          recentProjects: await window.archicode.listRecentProjects(),
+          activeFlowId: null,
+          loading: false,
+          error: null
+        });
+        return;
+      }
       const { bundle } = restoredProject;
       const gitAttributesNotice = await offerGitAttributesSetup(rootPath);
       const patchProposals = await window.archicode.listPatchProposals(rootPath);
@@ -253,6 +265,18 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     }
     if (!rootPath) return get().load();
     const restoredProject = await window.archicode.openRecentProject(rootPath);
+    if (!restoredProject) {
+      set({
+        ...projectScopedResetState(),
+        rootPath: "",
+        bundle: null,
+        recentProjects: await window.archicode.listRecentProjects(),
+        activeFlowId: null,
+        loading: false,
+        error: null
+      });
+      return;
+    }
     const { bundle } = restoredProject;
     const gitAttributesNotice = await offerGitAttributesSetup(rootPath);
     const recentProjects = await window.archicode.listRecentProjects();
@@ -304,52 +328,59 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
       set({ error: "Project folder picking is available in the Electron app. Browser preview stays in memory." });
       return;
     }
-    const result = await window.archicode.openProjectFolder();
-    if (!result) return;
-    const { bundle } = result;
-    const gitAttributesNotice = await offerGitAttributesSetup(bundle.rootPath);
-    const recentProjects = await window.archicode.listRecentProjects();
-    const researchSessions = await window.archicode.listResearchChats(bundle.rootPath);
-    const { fileBrowser, gitStatus } = await readProjectFileBrowserState(bundle.rootPath);
-    const graphLocation = readStoredGraphLocation(bundle.rootPath, bundle);
-    set({
-      ...projectScopedResetState(),
-      rootPath: bundle.rootPath,
-      bundle,
-      recentProjects,
-      patchProposals: await window.archicode.listPatchProposals(bundle.rootPath),
-      researchSessions,
-      // Drop a chat selection carried over from a previously open project.
-      selectedResearchSessionId: selectedResearchSessionOrFallback(null, researchSessions),
-      researchBusySessionIds: [],
-      researchQueuedMessages: {},
-      researchBusy: false,
-      // Refresh project-scoped lists so the previous project's data does not leak.
-      runtimeServices: await window.archicode.listRuntimeServices(bundle.rootPath),
-      projectSkills: await window.archicode.listProjectSkills(bundle.rootPath),
-      mcpServers: await window.archicode.listMcpServers(bundle.rootPath),
-      gitStatus,
-      fileBrowser,
-      selectedFilePath: null,
-      filePreviewRequest: null,
-      filePreview: null,
-      fileDiff: null,
-      activeFlowId: graphLocation.activeFlowId,
-      selectedNodeId: null,
-      selectedNodeIds: [],
-      selectedEdgeId: null,
-      selectedRunId: null,
-      activeSubflowId: graphLocation.activeSubflowId,
-      canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
-      canvasViewportCenter: null,
-      codebaseOnboarding: restoreCodebaseOnboarding(
+    try {
+      const result = await window.archicode.openProjectFolder();
+      if (!result) {
+        set({ recentProjects: await window.archicode.listRecentProjects(), error: null });
+        return;
+      }
+      const { bundle } = result;
+      const gitAttributesNotice = await offerGitAttributesSetup(bundle.rootPath);
+      const recentProjects = await window.archicode.listRecentProjects();
+      const researchSessions = await window.archicode.listResearchChats(bundle.rootPath);
+      const { fileBrowser, gitStatus } = await readProjectFileBrowserState(bundle.rootPath);
+      const graphLocation = readStoredGraphLocation(bundle.rootPath, bundle);
+      set({
+        ...projectScopedResetState(),
+        rootPath: bundle.rootPath,
         bundle,
-        result.codebaseHints,
-        result.codebaseImportResume
-      ),
-      appNotice: gitAttributesNotice,
-      error: null
-    });
+        recentProjects,
+        patchProposals: await window.archicode.listPatchProposals(bundle.rootPath),
+        researchSessions,
+        // Drop a chat selection carried over from a previously open project.
+        selectedResearchSessionId: selectedResearchSessionOrFallback(null, researchSessions),
+        researchBusySessionIds: [],
+        researchQueuedMessages: {},
+        researchBusy: false,
+        // Refresh project-scoped lists so the previous project's data does not leak.
+        runtimeServices: await window.archicode.listRuntimeServices(bundle.rootPath),
+        projectSkills: await window.archicode.listProjectSkills(bundle.rootPath),
+        mcpServers: await window.archicode.listMcpServers(bundle.rootPath),
+        gitStatus,
+        fileBrowser,
+        selectedFilePath: null,
+        filePreviewRequest: null,
+        filePreview: null,
+        fileDiff: null,
+        activeFlowId: graphLocation.activeFlowId,
+        selectedNodeId: null,
+        selectedNodeIds: [],
+        selectedEdgeId: null,
+        selectedRunId: null,
+        activeSubflowId: graphLocation.activeSubflowId,
+        canvasViewport: result.initializedMetadata ? null : readStoredViewport(bundle.rootPath, graphLocation.activeFlowId, graphLocation.activeSubflowId),
+        canvasViewportCenter: null,
+        codebaseOnboarding: restoreCodebaseOnboarding(
+          bundle,
+          result.codebaseHints,
+          result.codebaseImportResume
+        ),
+        appNotice: gitAttributesNotice,
+        error: null
+      });
+    } catch (error) {
+      set({ error: error instanceof Error ? error.message : String(error) });
+    }
   },
 
   cloneGitRepository: async (remoteUrl) => {
@@ -409,6 +440,10 @@ export const createProjectSlice = (set: StoreSet, get: StoreGet): Pick<Archicode
     }
     try {
       const result = await window.archicode.openRecentProject(projectRoot);
+      if (!result) {
+        set({ recentProjects: await window.archicode.listRecentProjects(), error: null });
+        return;
+      }
       const { bundle } = result;
       const gitAttributesNotice = await offerGitAttributesSetup(bundle.rootPath);
       const recentProjects = await window.archicode.listRecentProjects();

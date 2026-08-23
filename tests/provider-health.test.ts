@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyOpenRouterSessionId, callProvider, callResearchProvider, checkProviderHealth, codebaseArchitectureTaskPrompt, createConsecutiveToolCallLoopDetector, createUsageAccumulator, extractLocalResearchTurn, extractionTaskPrompt, localResearchToolLoopInstructions, localResearchTurnValidationFeedback, researchHistoryThread, extractModelCapabilitiesFromModels, extractContextWindowFromModels, extractModelIdsFromModels, inferModelCapabilityProfile, researchResponseStyleDirective, researchSystemInstructions, type ResearchProviderContinuation, resolveProviderApiKey, resolvePhaseModelPolicy } from "../src/main/providers";
 import { buildAnthropicCompatibleBody, buildAnthropicResearchBody } from "../src/main/providers/anthropic";
-import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, antigravityStructuredResult, antigravityTransportPrompt, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, recoverAntigravityTranscriptResponse, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
+import { LOCAL_PROVIDER_INACTIVITY_TIMEOUT_MS, activeLocalProviderProcesses, antigravityStructuredResult, antigravityTransportPrompt, buildAntigravityLocalArgs, buildClaudeLocalArgs, buildClaudeLocalResearchArgs, buildCodexLocalArgs, buildCodexLocalResearchArgs, buildGrokLocalArgs, buildKimiLocalArgs, buildOpenCodeLocalArgs, codexLocalFinalMessage, grokCatalogLooksUnauthenticated, grokJsonEvent, kimiArchiCodePermissionConfig, kimiJsonEvent, openCodeJsonEvent, openCodeProcessEnv, parseAntigravityModels, parseGrokModels, parseKimiModels, parseOpenCodeModels, recoverAntigravityStructuredTranscript, recoverAntigravityTranscriptResponse, runLocalProcess, windowsBatchCommandLine, windowsExecutableCandidates } from "../src/main/providers/localCli";
 import { buildOpenAICompatibleBody, buildOpenAIResearchChatCompletionsBody, buildOpenAIResponsesBody, buildOpenAIResearchResponsesBody } from "../src/main/providers/openai";
 import { createSeedProject } from "../src/shared/fixtures";
 import { defaultPhaseModelPolicies, defaultSubagentModelPolicies } from "../src/shared/schema";
@@ -369,10 +369,20 @@ describe("provider health checks", () => {
     });
   });
 
-  it("keeps Antigravity model display names intact and builds safe one-shot modes", () => {
+  it("parses legacy Antigravity display names and current tab-delimited model IDs", () => {
     expect(parseAntigravityModels("Gemini 3.5 Flash (High)\nClaude Sonnet 4.6 (Thinking)\n")).toEqual([
       "Claude Sonnet 4.6 (Thinking)",
       "Gemini 3.5 Flash (High)"
+    ]);
+    expect(parseAntigravityModels([
+      "Fetching available models...",
+      "gemini-3.7-flash-high\tGemini 3.7 Flash (High)",
+      "gemini-3.7-flash-medium\tGemini 3.7 Flash (Medium)",
+      "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)"
+    ].join("\n"))).toEqual([
+      "claude-sonnet-4-6",
+      "gemini-3.7-flash-high",
+      "gemini-3.7-flash-medium"
     ]);
     const provider = {
       ...createSeedProject("/tmp/archicode").project.settings.providers.find((item) => item.kind === "codex-local")!,
@@ -389,6 +399,13 @@ describe("provider health checks", () => {
     expect(buildAntigravityLocalArgs({ ...provider, localSandbox: "workspace-write" }, "coding", "Build it")).toEqual([
       "--print", "Build it", "--print-timeout", "10m", "--mode", "accept-edits", "--model", "Gemini 3.5 Flash (High)", "--agent", "reviewer", "--sandbox", "--dangerously-skip-permissions"
     ]);
+    expect(buildAntigravityLocalArgs({
+      ...provider,
+      model: "gemini-3.7-flash-medium\tGemini 3.7 Flash (Medium)",
+      localSandbox: "read-only"
+    }, "planning", "Plan it")).toEqual(expect.arrayContaining([
+      "--model", "gemini-3.7-flash-medium"
+    ]));
     const structuredSchema = { type: "object", required: ["archicodeImport"] };
     expect(buildAntigravityLocalArgs(provider, "importing", "Map it", structuredSchema)).toEqual(
       expect.arrayContaining(["--output-format", "json", "--json-schema", JSON.stringify(structuredSchema)])
@@ -424,6 +441,98 @@ describe("provider health checks", () => {
     });
 
     expect(JSON.parse(antigravityStructuredResult(stdout, schema))).toEqual(corrected);
+
+    const arrayWrappedStdout = JSON.stringify({
+      status: "SUCCESS",
+      json_schema: schema,
+      response: "",
+      structured_output: [{
+        ...corrected,
+        toolAction: "Complete architecture import",
+        toolSummary: "Architecture import"
+      }]
+    });
+    expect(JSON.parse(antigravityStructuredResult(arrayWrappedStdout, schema))).toEqual({
+      ...corrected,
+      toolAction: "Complete architecture import",
+      toolSummary: "Architecture import"
+    });
+  });
+
+  it("recovers agy's completed structured finish payload from the exact conversation transcript", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-antigravity-structured-recovery-"));
+    const conversationId = "structured-conversation-test";
+    const logs = path.join(root, conversationId, ".system_generated", "logs");
+    await mkdir(logs, { recursive: true });
+    const schema = {
+      type: "object",
+      properties: { archicodeImport: { type: "object" } },
+      required: ["archicodeImport"]
+    };
+    const completed = {
+      archicodeImport: { analysis: "Recovered hierarchy", architecture: [] },
+      toolAction: "Importing architecture atlas",
+      toolSummary: "ArchiCode import complete"
+    };
+    await writeFile(path.join(logs, "transcript_full.jsonl"), [
+      JSON.stringify({ source: "MODEL", status: "DONE", content: JSON.stringify(completed) }),
+      JSON.stringify({ source: "MODEL", status: "DONE", content: "Task is complete. Summarize what you did." })
+    ].join("\n"), "utf8");
+
+    await expect(recoverAntigravityStructuredTranscript({
+      conversationId,
+      schema,
+      brainDirectory: root
+    })).resolves.toBe(JSON.stringify(completed));
+    await expect(recoverAntigravityStructuredTranscript({
+      conversationId: "../wrong-conversation",
+      schema,
+      brainDirectory: root
+    })).resolves.toBeNull();
+  });
+
+  it("uses agy's conversation transcript when successful JSON stdout only contains its final prose", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "archicode-antigravity-structured-call-"));
+    const brainDirectory = path.join(root, "brain");
+    const conversationId = "structured-call-test";
+    const logs = path.join(brainDirectory, conversationId, ".system_generated", "logs");
+    const commandPath = path.join(root, "fake-antigravity-structured.cjs");
+    const completed = {
+      archicodeImport: { analysis: "Recovered through provider call", architecture: [] },
+      toolAction: "Importing architecture atlas",
+      toolSummary: "ArchiCode import complete"
+    };
+    await mkdir(logs, { recursive: true });
+    await writeFile(path.join(logs, "transcript_full.jsonl"), [
+      JSON.stringify({ source: "MODEL", status: "DONE", content: JSON.stringify(completed) }),
+      JSON.stringify({ source: "MODEL", status: "DONE", content: "Task is complete. Summarize what you did." })
+    ].join("\n"), "utf8");
+    await writeFile(commandPath, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  conversation_id: ${JSON.stringify(conversationId)},
+  status: "SUCCESS",
+  response: "Task is complete. Summarize what you did.",
+  json_schema: JSON.parse(process.argv[process.argv.indexOf("--json-schema") + 1])
+}));
+`, "utf8");
+    await chmod(commandPath, 0o755);
+    vi.stubEnv("ARCHICODE_ANTIGRAVITY_BRAIN_DIR", brainDirectory);
+    const provider = {
+      ...createSeedProject(root).project.settings.providers.find((item) => item.kind === "codex-local")!,
+      id: "antigravity-structured-call",
+      kind: "antigravity-local" as const,
+      label: "Antigravity structured recovery",
+      localCommand: commandPath,
+      localSandbox: "read-only" as const
+    };
+    const schema = { type: "object", required: ["archicodeImport"] };
+
+    await expect(callProvider(provider, "Repository evidence", "Synthesize hierarchy", {
+      projectRoot: root,
+      phase: "importing",
+      bareExtraction: true,
+      structuredOutputSchema: schema
+    })).resolves.toBe(JSON.stringify(completed));
   });
 
   it("recovers a correlated completed Antigravity response without selecting another conversation", async () => {
@@ -723,8 +832,8 @@ else if (args.includes("-p")) {
     const commandPath = path.join(binDir, "mock-agy");
     await writeFile(commandPath, `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args.join(" ") === "--version") process.stdout.write("1.1.4\\n");
-else if (args.join(" ") === "models") process.stdout.write("Gemini 3.5 Flash (High)\\nClaude Sonnet 4.6 (Thinking)\\n");
+if (args.join(" ") === "--version") process.stdout.write("1.1.18\\n");
+else if (args.join(" ") === "models") process.stdout.write("Fetching available models...\\ngemini-3.7-flash-medium\\tGemini 3.7 Flash (Medium)\\nclaude-sonnet-4-6\\tClaude Sonnet 4.6 (Thinking)\\n");
 else if (args.includes("--print")) {
   const prompt = args[args.indexOf("--print") + 1] || "";
   if (prompt.includes("Focused import review")) {
@@ -744,13 +853,13 @@ else if (args.includes("--print")) {
       kind: "antigravity-local" as const,
       label: "Google Antigravity CLI",
       localCommand: "mock-agy",
-      model: "Gemini 3.5 Flash (High)",
+      model: "gemini-3.7-flash-medium",
       localSandbox: "read-only" as const
     };
     try {
       const health = await checkProviderHealth(provider);
       expect(health.ok).toBe(true);
-      expect(health.availableModels).toEqual(["Claude Sonnet 4.6 (Thinking)", "Gemini 3.5 Flash (High)"]);
+      expect(health.availableModels).toEqual(["claude-sonnet-4-6", "gemini-3.7-flash-medium"]);
       expect(health.modelListSource).toBe("agy models");
       await expect(callProvider(provider, "{}", "Antigravity test", {
         projectRoot: root,

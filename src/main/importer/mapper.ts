@@ -20,6 +20,7 @@ import {
   RepoScan
 } from "./types";
 import {
+  ARCHICODE_CANONICAL_IMPORT_OUTPUT_SCHEMA,
   ARCHICODE_EDGE_LABELS_OUTPUT_SCHEMA,
   ARCHICODE_HIERARCHY_OUTPUT_SCHEMA,
   ARCHICODE_IMPORT_OUTPUT_SCHEMA,
@@ -141,7 +142,6 @@ const DEFAULT_IMPORT_MAX_OUTPUT_TOKENS = 48_000;
 const MIN_IMPORT_PROMPT_RESERVE_TOKENS = 12_000;
 const EVIDENCE_CONTEXT_SAFETY_FACTOR = 0.9;
 const CONSERVATIVE_CODE_CHARS_PER_TOKEN = 3;
-const ANTIGRAVITY_IMPORT_EVIDENCE_CHARACTER_BUDGET = 160_000;
 
 export type ImportEvidenceBudgetDiagnostics = {
   contextWindowTokens: number;
@@ -150,7 +150,6 @@ export type ImportEvidenceBudgetDiagnostics = {
   promptReserveTokens: number;
   evidenceTokenBudget: number;
   evidenceCharacterBudget: number;
-  transportEvidenceCharacterBudget?: number;
   fullEvidenceCharacters: number;
   selectedEvidenceCharacters: number;
   constrained: boolean;
@@ -176,20 +175,13 @@ export function computeImportEvidenceBudget(provider?: CodebaseImportInput["prov
   const promptReserveTokens = Math.max(MIN_IMPORT_PROMPT_RESERVE_TOKENS, Math.ceil(contextWindowTokens * 0.05));
   const rawEvidenceTokens = contextWindowTokens - maxOutputTokens - promptReserveTokens;
   const evidenceTokenBudget = Math.floor(Math.max(0, rawEvidenceTokens) * EVIDENCE_CONTEXT_SAFETY_FACTOR);
-  const contextEvidenceCharacterBudget = evidenceTokenBudget * CONSERVATIVE_CODE_CHARS_PER_TOKEN;
-  const transportEvidenceCharacterBudget = provider?.kind === "antigravity-local"
-    ? ANTIGRAVITY_IMPORT_EVIDENCE_CHARACTER_BUDGET
-    : undefined;
   return {
     contextWindowTokens,
     contextWindowSource: provider?.contextWindowSource ?? (provider?.contextWindowTokens ? "configured" : "default"),
     maxOutputTokens,
     promptReserveTokens,
     evidenceTokenBudget,
-    evidenceCharacterBudget: transportEvidenceCharacterBudget
-      ? Math.min(contextEvidenceCharacterBudget, transportEvidenceCharacterBudget)
-      : contextEvidenceCharacterBudget,
-    ...(transportEvidenceCharacterBudget ? { transportEvidenceCharacterBudget } : {})
+    evidenceCharacterBudget: evidenceTokenBudget * CONSERVATIVE_CODE_CHARS_PER_TOKEN
   };
 }
 
@@ -560,7 +552,7 @@ function groundTruthContext(input: MapperInput): { json: string; diagnostics: Im
   return fitImportEvidenceToBudget(groundTruth, input.provider);
 }
 
-function organizePrompt(input: MapperInput): string {
+function organizePrompt(input: MapperInput, canonicalOnly = false): string {
   const totalLevels = Number(input.levels);
   return [
     "You are the architect for a visual map of an existing repository. Deterministic analysis already extracted the ground truth below: every code file (with its exported symbols), real import relationships between directories, detected catalogs/registries with their items, and entrypoints.",
@@ -586,13 +578,18 @@ function organizePrompt(input: MapperInput): string {
     "- Co-design before committing: mentally walk the main entrypoints through their runtime collaborators and verify that the proposed hierarchy gives Product, Journey, Data, Runtime, and Infrastructure lenses meaningful anchors. Do not finalize a hierarchy whose broad buckets erase the execution path or force a lens into disconnected file inventory.",
     "- Zoom coherence: a child's title must never restate its parent's (no \"Progress & Export\" parent containing \"Progress & Export Services\"); opening a node must reveal distinctly named parts. Sibling titles must be distinguishable at a glance — never two siblings whose names differ only by one abstract word.",
     "- Layering: UI dialogs, prompts, and widgets belong with the feature they serve, never inside persistence, configuration, or platform-service nodes.",
-    "- Also author lens-specific mental models in lenses. These are not alternate code graphs: each interpretive node must cite real evidenceMembers (exact repository files or directory prefixes) that resolve back to canonical code subjects. contextOnly is allowed only for actors or explanatory boundary notes.",
+    canonicalOnly
+      ? "- This call returns only the canonical hierarchy. Do not return lenses or omittedLenses; those perspectives are generated in separate bounded calls after this hierarchy passes validation."
+      : "- Also author lens-specific mental models in lenses. These are not alternate code graphs: each interpretive node must cite real evidenceMembers (exact repository files or directory prefixes) that resolve back to canonical code subjects. contextOnly is allowed only for actors or explanatory boundary notes.",
     "- Perspective drill-downs use node.parentId. Keep the top canvas near seven subjects for readability; when more useful detail exists, place it under a meaningful parent. A drill-down needs at least two children and a useful child-to-child relationship. Relationships may not cross canvases. Simple perspectives may remain flat.",
     "- Treat behavioralEvidenceHotspots as routed evidence: use route/UI/state snippets for journeys, human-facing rules and domain vocabulary for Product Capabilities, runtime contracts for Runtime/Infrastructure, and state/schema/read-write snippets for Data. They supplement—not override—file membership and observed relationships.",
     "- behavioralContracts with evidenceMode=declared come from prompts, policies, prose rules, or configured dialogue. They prove that the repository declares an intended behavior, but do NOT prove a database write, durable persistence, submitted order, registered rating, completed payment, deployed resource, external side effect, embedded catalog, or other implementation outcome.",
     "- Claim durable storage or completed external effects only when ground truth contains a concrete matching sink/channel such as a database/repository/schema/migration, shared write, matching HTTP/IPC/event operation, or catalog item. A generic application store/state module is transient unless stronger evidence proves otherwise.",
     "- Assess every semantic lens id: functional, user-journey, runtime, data, infrastructure, and code. Technology-specific hints are optional evidence adapters, never the definition of applicability.",
-    "- Return every supported perspective in lenses. For every unsupported or genuinely unresolved perspective, return an omittedLenses entry with status not-applicable or uncertain, a concrete reason, and exact repository evidenceMembers. Unknown technology is uncertain, never proof that a perspective is absent.",
+    canonicalOnly
+      ? "- Use perspective requirements only to ensure the canonical hierarchy preserves useful anchors; do not emit perspective nodes in this call."
+      : "- Return every supported perspective in lenses. For every unsupported or genuinely unresolved perspective, return an omittedLenses entry with status not-applicable or uncertain, a concrete reason, and exact repository evidenceMembers. Unknown technology is uncertain, never proof that a perspective is absent.",
+    canonicalOnly ? "- Return 2-16 high-value hierarchy nodes. Keep every description below 1,200 characters, include at most 6 acceptance criteria, and include at most 10 representative members per node." : "",
     "- Product Capabilities must be written as user/business value (what the product lets someone accomplish), not folders, screens, providers, widgets, or technical layers. A capability may anchor to files across several folders.",
     "- Derive Product Capabilities first from observable interfaces in architectureEvidence (routes, CLI commands, runtime entrypoints, and public API symbols), then enrich them with behavioralContracts and UI/domain evidence. Do not require prose contracts when implemented interfaces exist.",
     "- Product coverage must include each distinct user-visible/domain outcome evidenced by routes, UI actions, catalogs, long human-facing rules/prompts, or state actions. Do not reduce the product to its transport mechanism when domain behavior is present.",
@@ -628,7 +625,7 @@ function organizePrompt(input: MapperInput): string {
           { id: "core-domain", parentId: null, title: "<functional area name>", type: "system", description: "…", techStack: ["…"], acceptanceCriteria: ["…"], visual: { backgroundColor: "#4f83cc", shape: "rounded" }, groupName: "<optional group>", members: ["<dir>/"], catalogItems: [] },
           { id: "content-catalog", parentId: "core-domain", title: "<catalog name>", type: "catalog", description: "…", techStack: ["…"], acceptanceCriteria: ["…"], visual: { shape: "note" }, members: ["<file>"], catalogItems: ["<file>::*"] }
         ],
-        lenses: [
+        ...(canonicalOnly ? {} : { lenses: [
           {
             id: "functional",
             nodes: [
@@ -652,15 +649,15 @@ function organizePrompt(input: MapperInput): string {
             ],
             edges: [{ source: "person", target: "start-work", label: "starts the journey by" }]
           }
-        ],
-        omittedLenses: [
+        ] }),
+        ...(canonicalOnly ? {} : { omittedLenses: [
           {
             id: "infrastructure",
             status: "not-applicable",
             reason: "The repository contains application source but no evidenced build, delivery, hosting, or runtime-target chain.",
             evidenceMembers: ["package.json"]
           }
-        ],
+        ] }),
         edgeLabels: [{ source: "core-domain", target: "content-catalog", label: "…" }],
         summary: "One-line description of the map."
       }
@@ -749,7 +746,134 @@ function extractEnvelope(raw: string): Record<string, unknown> | null {
       continue;
     }
   }
-  return null;
+  return extractTruncatedCanonicalEnvelope(raw);
+}
+
+function jsonValueAfterKey(raw: string, key: string): unknown {
+  const keyIndex = raw.indexOf(JSON.stringify(key));
+  if (keyIndex < 0) return undefined;
+  const colonIndex = raw.indexOf(":", keyIndex + key.length + 2);
+  if (colonIndex < 0) return undefined;
+  let start = colonIndex + 1;
+  while (/\s/.test(raw[start] ?? "")) start += 1;
+  if (raw[start] === "\"") {
+    let escaped = false;
+    for (let index = start + 1; index < raw.length; index += 1) {
+      const character = raw[index];
+      if (escaped) {
+        escaped = false;
+      } else if (character === "\\") {
+        escaped = true;
+      } else if (character === "\"") {
+        try {
+          return JSON.parse(raw.slice(start, index + 1));
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    return undefined;
+  }
+  if (raw[start] !== "{" && raw[start] !== "[") return undefined;
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < raw.length; index += 1) {
+    const character = raw[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") inString = false;
+      continue;
+    }
+    if (character === "\"") {
+      inString = true;
+      continue;
+    }
+    if (character === "{" || character === "[") stack.push(character);
+    else if (character === "}" || character === "]") {
+      const expected = character === "}" ? "{" : "[";
+      if (stack.at(-1) !== expected) return undefined;
+      stack.pop();
+      if (!stack.length) {
+        try {
+          return JSON.parse(raw.slice(start, index + 1));
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function completeObjectItemsAfterArrayKey(raw: string, key: string): unknown[] {
+  const keyIndex = raw.indexOf(JSON.stringify(key));
+  if (keyIndex < 0) return [];
+  const arrayStart = raw.indexOf("[", keyIndex + key.length + 2);
+  if (arrayStart < 0) return [];
+  const items: unknown[] = [];
+  let objectStart = -1;
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let index = arrayStart + 1; index < raw.length; index += 1) {
+    const character = raw[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") inString = false;
+      continue;
+    }
+    if (character === "\"") {
+      inString = true;
+      continue;
+    }
+    if (character === "]" && objectStart < 0) break;
+    if (character === "{" || character === "[") {
+      if (objectStart < 0) {
+        if (character !== "{") continue;
+        objectStart = index;
+      }
+      stack.push(character);
+      continue;
+    }
+    if ((character === "}" || character === "]") && objectStart >= 0) {
+      const expected = character === "}" ? "{" : "[";
+      if (stack.at(-1) !== expected) break;
+      stack.pop();
+      if (!stack.length) {
+        try {
+          items.push(JSON.parse(raw.slice(objectStart, index + 1)));
+        } catch {
+          break;
+        }
+        objectStart = -1;
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * agy can mark a structured model step DONE while returning JSON cut off in
+ * the final array element. Recover only fully closed canonical nodes; the
+ * normal schema parser and repository projection still validate every item.
+ */
+function extractTruncatedCanonicalEnvelope(raw: string): Record<string, unknown> | null {
+  if (!raw.includes('"archicodeImport"') || !raw.includes('"architecture"')) return null;
+  const projectNode = jsonValueAfterKey(raw, "projectNode");
+  const architecture = completeObjectItemsAfterArrayKey(raw, "architecture");
+  if (!objectRecord(projectNode) || architecture.length < 2) return null;
+  return {
+    analysis: typeof jsonValueAfterKey(raw, "analysis") === "string" ? jsonValueAfterKey(raw, "analysis") : "",
+    projectNode,
+    architecture,
+    lenses: [],
+    edgeLabels: [],
+    subflowNames: [],
+    summary: ""
+  };
 }
 
 type ParsedArchitectureResponse = {
@@ -1462,7 +1586,8 @@ function architectureLensStagePrompt(input: {
 }
 
 export async function requestImportAnnotations(input: MapperInput): Promise<MapperResult> {
-  const prompt = organizePrompt(input);
+  const boundedAntigravityStages = input.provider?.kind === "antigravity-local";
+  const prompt = organizePrompt(input, boundedAntigravityStages);
   const evidenceContext = groundTruthContext(input);
   const stableContext = [
     "Immutable deterministic repository ground truth for architecture generation:",
@@ -1471,11 +1596,7 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   input.onProgress?.(
     "Prepared model-aware repository evidence",
     evidenceContext.diagnostics.constrained
-      ? `${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} evidence characters fit ${
-          evidenceContext.diagnostics.transportEvidenceCharacterBudget
-            ? `the selected provider transport's ${evidenceContext.diagnostics.transportEvidenceCharacterBudget.toLocaleString()}-character evidence allowance`
-            : `the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window`
-        }. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
+      ? `${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()} of ${evidenceContext.diagnostics.fullEvidenceCharacters.toLocaleString()} evidence characters fit the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window. Retained evidence items: architectural core ${Math.round(evidenceContext.diagnostics.priorityCoverage.core * 100)}%, grounding detail ${Math.round(evidenceContext.diagnostics.priorityCoverage.grounding * 100)}%, supplemental material ${Math.round(evidenceContext.diagnostics.priorityCoverage.supplemental * 100)}%. This exact evidence set will be reused for every retry.`
       : `The complete ${evidenceContext.diagnostics.selectedEvidenceCharacters.toLocaleString()}-character evidence set fits the selected model's ${evidenceContext.diagnostics.contextWindowTokens.toLocaleString()}-token context window and will be reused for every retry.`
   );
   const providerLensIds: ArchitectureLensPlan["id"][] = [...PROVIDER_SEMANTIC_LENS_IDS];
@@ -1517,7 +1638,11 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
         stableContext,
         stage: "canonical hierarchy",
         onProgress: input.onProgress,
-        options: { structuredOutputSchema: ARCHICODE_IMPORT_OUTPUT_SCHEMA }
+        options: {
+          structuredOutputSchema: boundedAntigravityStages
+            ? ARCHICODE_CANONICAL_IMPORT_OUTPUT_SCHEMA
+            : ARCHICODE_IMPORT_OUTPUT_SCHEMA
+        }
       });
       hierarchyProviderCalls += providerResult.attempts;
       raw = providerResult.raw;
@@ -1656,67 +1781,78 @@ export async function requestImportAnnotations(input: MapperInput): Promise<Mapp
   const lensAttempts: Partial<Record<ArchitectureLensPlan["id"], number>> = {};
   const lensFailures: string[] = [];
   let lensProviderCalls = 0;
-  for (const id of requiredLensIds) lensAttempts[id] = 1;
+  for (const id of requiredLensIds) lensAttempts[id] = boundedAntigravityStages ? 0 : 1;
   const initiallyMissingLensIds = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
-  if (initiallyMissingLensIds.length) {
-    const missingLensIds = initiallyMissingLensIds;
-    for (const id of missingLensIds) lensAttempts[id] = (lensAttempts[id] ?? 0) + 1;
-    input.onProgress?.(
-      "Correcting architecture lenses (2/2)",
-      `${missingLensIds.join(", ")} did not pass their initial validation. The accepted hierarchy and healthy lenses remain unchanged while these lenses receive one focused content correction.`
-    );
-    const lensPrompt = architectureLensStagePrompt({
-      requestedLensIds: missingLensIds,
-      acceptedLensIds: [...acceptedLensPlans.keys()],
-      hierarchy: frozenSpec,
-      failures: lensFailures
-    });
-    try {
-      const providerResult = await callArchitectureProviderWithTransportRetry({
-        callProvider: input.callProvider,
-        prompt: lensPrompt,
-        stableContext,
-        stage: "architecture lens correction",
-        onProgress: input.onProgress,
-        options: { structuredOutputSchema: architectureLensOutputSchema(missingLensIds) }
+  const lensBatches = boundedAntigravityStages
+    ? initiallyMissingLensIds.map((id) => [id])
+    : initiallyMissingLensIds.length ? [initiallyMissingLensIds] : [];
+  for (const batch of lensBatches) {
+    let pendingLensIds = batch.filter((id) => requiredLensIds.includes(id) && !acceptedLensPlans.has(id));
+    const contentAttempts = boundedAntigravityStages ? ARCHITECTURE_CONTENT_ATTEMPTS : 1;
+    for (let contentAttempt = 1; contentAttempt <= contentAttempts && pendingLensIds.length; contentAttempt += 1) {
+      for (const id of pendingLensIds) lensAttempts[id] = (lensAttempts[id] ?? 0) + 1;
+      input.onProgress?.(
+        boundedAntigravityStages
+          ? `${contentAttempt === 1 ? "Generating" : "Correcting"} ${pendingLensIds.join(", ")} architecture lens (${contentAttempt}/2)`
+          : "Correcting architecture lenses (2/2)",
+        boundedAntigravityStages
+          ? "The validated hierarchy remains frozen while this bounded perspective response is generated."
+          : `${pendingLensIds.join(", ")} did not pass their initial validation. The accepted hierarchy and healthy lenses remain unchanged while these lenses receive one focused content correction.`
+      );
+      const lensPrompt = architectureLensStagePrompt({
+        requestedLensIds: pendingLensIds,
+        acceptedLensIds: [...acceptedLensPlans.keys()],
+        hierarchy: frozenSpec,
+        failures: lensFailures
       });
-      lensProviderCalls += providerResult.attempts;
-      const parsed = parseArchitectureResponse(providerResult.raw);
-      mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, missingLensIds);
-      for (const [id, omission] of validatedLensOmissions(parsed.diagnostics.omittedLensIds, input.scan)) {
-        if (missingLensIds.includes(id) && !acceptedLensPlans.has(id)) {
-          acceptedOmissions.set(id, omission);
-          confirmedApplicableOmissionIds.add(id);
+      try {
+        const providerResult = await callArchitectureProviderWithTransportRetry({
+          callProvider: input.callProvider,
+          prompt: lensPrompt,
+          stableContext,
+          stage: boundedAntigravityStages ? `${pendingLensIds.join(", ")} architecture lens` : "architecture lens correction",
+          onProgress: input.onProgress,
+          options: { structuredOutputSchema: architectureLensOutputSchema(pendingLensIds) }
+        });
+        lensProviderCalls += providerResult.attempts;
+        const parsed = parseArchitectureResponse(providerResult.raw);
+        mergeAcceptedLensPlans(acceptedLensPlans, parsed.spec, pendingLensIds);
+        for (const [id, omission] of validatedLensOmissions(parsed.diagnostics.omittedLensIds, input.scan)) {
+          if (pendingLensIds.includes(id) && !acceptedLensPlans.has(id)) {
+            acceptedOmissions.set(id, omission);
+            confirmedApplicableOmissionIds.add(id);
+          }
         }
-      }
-      frozenTransform = {
-        ...frozenTransform,
-        moduleGraph: reconcileProviderLensApplicability({
-          graph: frozenTransform.moduleGraph,
-          plans: acceptedLensPlans,
-          omissions: acceptedOmissions,
-          confirmedApplicableOmissionIds
-        })
-      };
-      requiredLensIds = applicableLensIds();
-      const stillMissing = requiredLensIds.filter((id) => !acceptedLensPlans.has(id));
-      if (stillMissing.length) {
+        frozenTransform = {
+          ...frozenTransform,
+          moduleGraph: reconcileProviderLensApplicability({
+            graph: frozenTransform.moduleGraph,
+            plans: acceptedLensPlans,
+            omissions: acceptedOmissions,
+            confirmedApplicableOmissionIds
+          })
+        };
+        requiredLensIds = applicableLensIds();
+        const stillMissing = pendingLensIds.filter((id) => requiredLensIds.includes(id) && !acceptedLensPlans.has(id));
+        if (!stillMissing.length) break;
         const issues = lensValidationIssues(parsed, stillMissing);
         lensFailures.push(issues.join(" "));
         for (const id of stillMissing) {
           rejectedAttempts.push({
             stage: id,
-            attempt: lensAttempts[id] ?? ARCHITECTURE_CONTENT_ATTEMPTS,
+            attempt: lensAttempts[id] ?? contentAttempt,
             issues: issues.filter((issue) => issue.startsWith(`${id}:`))
           });
         }
-      }
-    } catch (error) {
-      const issue = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
-      lensProviderCalls += error instanceof ArchitectureProviderTransportExhaustedError ? error.attempts : 1;
-      lensFailures.push(issue);
-      for (const id of missingLensIds) {
-        rejectedAttempts.push({ stage: id, attempt: lensAttempts[id] ?? ARCHITECTURE_CONTENT_ATTEMPTS, issues: [issue] });
+        pendingLensIds = stillMissing;
+      } catch (error) {
+        const issue = `Provider call failed: ${error instanceof Error ? error.message : String(error)}`;
+        lensProviderCalls += error instanceof ArchitectureProviderTransportExhaustedError ? error.attempts : 1;
+        lensFailures.push(issue);
+        for (const id of pendingLensIds) {
+          rejectedAttempts.push({ stage: id, attempt: lensAttempts[id] ?? contentAttempt, issues: [issue] });
+        }
+        break;
       }
     }
   }

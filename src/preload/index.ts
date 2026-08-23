@@ -360,7 +360,7 @@ const api = {
   openProjectFolder: (): Promise<OpenProjectFolderResult | null> => ipcRenderer.invoke("archicode:open-project-folder"),
   cloneGitRepository: (remoteUrl: string): Promise<OpenProjectFolderResult | null> =>
     ipcRenderer.invoke("archicode:clone-git-repository", remoteUrl),
-  openRecentProject: (projectRoot: string): Promise<OpenProjectFolderResult> => ipcRenderer.invoke("archicode:open-recent-project", projectRoot),
+  openRecentProject: (projectRoot: string): Promise<OpenProjectFolderResult | null> => ipcRenderer.invoke("archicode:open-recent-project", projectRoot),
   revealProjectFolder: (projectRoot: string): Promise<boolean> => ipcRenderer.invoke("archicode:reveal-project-folder", projectRoot),
   openProjectPath: (projectRoot: string, relativePath: string): Promise<boolean> =>
     ipcRenderer.invoke("archicode:open-project-path", projectRoot, relativePath),

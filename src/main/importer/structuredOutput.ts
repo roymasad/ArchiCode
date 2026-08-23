@@ -231,6 +231,48 @@ export const ARCHICODE_IMPORT_OUTPUT_SCHEMA: Record<string, unknown> = {
   additionalProperties: false
 };
 
+/**
+ * Antigravity's headless structured-output path can end otherwise valid large
+ * responses before the JSON envelope closes. Keep repository evidence intact,
+ * but request the canonical hierarchy separately from perspective lenses so
+ * each response remains independently parseable.
+ */
+export const ARCHICODE_CANONICAL_IMPORT_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    archicodeImport: {
+      type: "object",
+      properties: {
+        analysis: { type: "string", maxLength: 1_200 },
+        projectNode,
+        architecture: {
+          type: "array",
+          minItems: 2,
+          maxItems: 16,
+          items: {
+            ...architectureNode,
+            properties: {
+              ...architectureNode.properties,
+              description: { type: "string", maxLength: 1_200 },
+              techStack: { ...stringArray, maxItems: 12 },
+              acceptanceCriteria: { ...stringArray, maxItems: 6 },
+              members: { ...stringArray, minItems: 1, maxItems: 10 },
+              catalogItems: { ...stringArray, maxItems: 24 }
+            }
+          }
+        },
+        edgeLabels: { type: "array", items: directionalEdge, maxItems: 80 },
+        subflowNames: { ...stringArray, maxItems: 8 },
+        summary: { type: "string", maxLength: 600 }
+      },
+      required: ["analysis", "projectNode", "architecture", "edgeLabels", "summary"],
+      additionalProperties: false
+    }
+  },
+  required: ["archicodeImport"],
+  additionalProperties: false
+};
+
 export const ARCHICODE_LENS_OUTPUT_SCHEMA: Record<string, unknown> = architectureLensOutputSchema([
   ...PROVIDER_SEMANTIC_LENS_IDS
 ]);

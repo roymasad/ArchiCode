@@ -989,12 +989,43 @@ async function forgetProjectRoot(projectRoot: string): Promise<void> {
   });
 }
 
+async function removeProjectStateAndForget(projectRoot: string): Promise<void> {
+  const normalizedRoot = path.resolve(projectRoot);
+  const state = await readAppState();
+  if (state.lastProjectRoot && path.resolve(state.lastProjectRoot) === normalizedRoot) {
+    await stopExternalMcpHost();
+  }
+  await deleteProjectState(projectRoot);
+  syncProjectSleepBlocker(projectRoot, []);
+  await forgetProjectRoot(projectRoot);
+}
+
+async function recoverKnownProjectWithMissingMetadata(projectRoot: string): Promise<"reimport" | "forget" | "cancel"> {
+  const options = {
+    type: "warning" as const,
+    title: "Missing ArchiCode Project Data",
+    message: "This folder is still registered with ArchiCode, but its local .archicode/project.json file is missing.",
+    detail: "Re-import as new removes any orphaned ArchiCode data for this folder and creates fresh local metadata. Forget project removes the orphaned local and app-level ArchiCode data without opening the folder. Your source code will not be deleted or overwritten; normal initialization may update .gitignore and .gitattributes.",
+    buttons: ["Re-import as New", "Forget Project", "Cancel"],
+    defaultId: 0,
+    cancelId: 2,
+    noLink: true
+  };
+  const win = BrowserWindow.getFocusedWindow();
+  const result = win
+    ? await dialog.showMessageBox(win, options)
+    : await dialog.showMessageBox(options);
+  if (result.response === 0) return "reimport";
+  if (result.response === 1) return "forget";
+  return "cancel";
+}
+
 async function openProjectRoot(projectRoot: string): Promise<{
   bundle: ProjectBundle;
   initializedMetadata: boolean;
   codebaseHints: string[];
   codebaseImportResume: ImportResumeCandidate | null;
-}> {
+} | null> {
   const normalizedRoot = path.resolve(projectRoot);
   if (!existsSync(normalizedRoot)) {
     await forgetProjectRoot(normalizedRoot);
@@ -1008,9 +1039,10 @@ async function openProjectRoot(projectRoot: string): Promise<{
       .filter((candidate): candidate is string => Boolean(candidate))
       .map((candidate) => path.resolve(candidate));
     if (knownProjectRoots.includes(normalizedRoot)) {
-      throw new Error(
-        "ArchiCode metadata is missing from a known project. The project was not reinitialized; recover .archicode or explicitly import it as a new project."
-      );
+      const recovery = await recoverKnownProjectWithMissingMetadata(normalizedRoot);
+      if (recovery === "cancel") return null;
+      await removeProjectStateAndForget(normalizedRoot);
+      if (recovery === "forget") return null;
     }
   }
   const codebaseHints = await detectCodebaseHints(normalizedRoot);
@@ -2924,11 +2956,8 @@ function registerIpc(): void {
     syncBundleSleepBlocker(await repairProject(projectRoot))
   );
   ipcMain.handle("archicode:delete-project-state", async (_event, projectRoot: string) => {
-    await stopExternalMcpHost();
-    const result = await deleteProjectState(projectRoot);
-    syncProjectSleepBlocker(projectRoot, []);
-    await forgetProjectRoot(projectRoot);
-    return result;
+    await removeProjectStateAndForget(projectRoot);
+    return true;
   });
   ipcMain.handle("archicode:add-note", async (_event, projectRoot, note) => addNote(projectRoot, note));
   ipcMain.handle("archicode:update-note-resolved", async (_event, projectRoot, noteId, resolved) =>
